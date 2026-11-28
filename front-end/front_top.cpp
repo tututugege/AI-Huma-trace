@@ -131,16 +131,11 @@ void FrontControl::control() {
 }
 
 // The read enables of the Unified FTQ / inst_fifo and the S2 write enable (no ptab_bypass, no front2back_fifo).
-static inline bool fe_icache_pipe() {
-  static const bool on = (!std::getenv("FE_ICACHE_PIPE") || std::atoi(std::getenv("FE_ICACHE_PIPE")) != 0);
-  return on;
-}
-
 void FrontControl::enables() {
   const bpuf::OutputPayload &bpu_output = *in.bpu_output;
 
   const bool icache_ready = icache->read_ready(in.in->ctrl.itlb_flush || in.in->ctrl.fence_i, out.global_reset);
-  const int f1_inflight = fe_icache_pipe() ? int(in.rd->q.ic_f1_v) : 0;
+  const int f1_inflight = int(in.rd->q.ic_f1_v);   // the group in the ICache F1 register still needs an inst_fifo slot
   const bool inst_fifo_room = int(in.rd->fifo_rd_snapshot.size) + int(in.rd->q.pend_valid) + f1_inflight < INSTRUCTION_FIFO_SIZE;
   out.s2_wr_en = bpu_output.PTAB_write_enable && !out.global_reset && !out.global_refetch;
   out.fetch_addr_read_enable = icache_ready && ftq && !ftq->fa_empty() &&
@@ -199,12 +194,9 @@ void FrontControl::finish() {
   out.front_state.d.fdip_s2_en = out.global_reset ? false : bool(bpu_output.PTAB_write_enable);
   out.front_state.d.fdip_s2_va = out.global_reset ? 0 : bpu_output.predict_next_fetch_address;
   out.front_state.d.fdip_s2_clear = out.global_reset ? false : (out.global_refetch || out.pipe_dec.ovr);
-  if (fe_icache_pipe()) {
-    out.front_state.d.ic_f1_v = !out.global_reset && !out.global_refetch && !predecode_flush && ic_out.icache_read_complete;
-    out.front_state.d.ic_f1_entry = *in.f1_next_entry;
-  } else {
-    out.front_state.d.ic_f1_v = false;
-  }
+  // ICache F0 -> F1 register: the group assembled in F0 is written into inst_fifo one cycle later
+  out.front_state.d.ic_f1_v = !out.global_reset && !out.global_refetch && !predecode_flush && ic_out.icache_read_complete;
+  out.front_state.d.ic_f1_entry = *in.f1_next_entry;
 
   FrontTopOut &fo = *out.out;
   fo = {};
@@ -410,19 +402,15 @@ void InstPort::comb_read() {
 
 void InstPort::comb_write() {
   const bool global_reset = *in.global_reset, global_refetch = *in.global_refetch;
-  const bool pipe_ic = fe_icache_pipe();
   const ICacheOut &ic_out = *in.ic_out;
 
-  if (pipe_ic) {
-    out.f1_next_entry = {};
-    if (in.rd->q.ic_f1_v && !in.rd->q.fifo_full && !global_reset && !global_refetch) {
-      out.fifo_in.wdata = in.rd->q.ic_f1_entry;
-      fifo->write(out.fifo_in, out.fifo_rd, out.fifo_req);
-    }
-    if (!ic_out.icache_read_complete || global_reset || global_refetch) return;
-  } else {
-    if (in.rd->q.fifo_full || !ic_out.icache_read_complete || global_reset || global_refetch) return;
+  // F1: write last cycle's group into inst_fifo; F0: assemble this cycle's group into the F1 register
+  out.f1_next_entry = {};
+  if (in.rd->q.ic_f1_v && !in.rd->q.fifo_full && !global_reset && !global_refetch) {
+    out.fifo_in.wdata = in.rd->q.ic_f1_entry;
+    fifo->write(out.fifo_in, out.fifo_rd, out.fifo_req);
   }
+  if (!ic_out.icache_read_complete || global_reset || global_refetch) return;
   InstFifoEntry entry{};
   // Same-Page Line-Straddle 2-Fetch: when a 32B block crosses a 64B cache-line boundary within the same 4KB page,
   // read the next sequential 64B line (always a different ICache bank, same physical page -> zero 2nd ITLB lookup!).
@@ -525,12 +513,7 @@ void InstPort::comb_write() {
   } else
   entry.seq_next_pc = sequential_next_pc(ic_out.fetch_pc, ic_out.inst_valid);
 
-  if (pipe_ic) {
-    out.f1_next_entry = entry;
-  } else {
-    out.fifo_in.wdata = entry;
-    fifo->write(out.fifo_in, out.fifo_rd, out.fifo_req);
-  }
+  out.f1_next_entry = entry;
 }
 
 // The front end's BPU phase (front-end/BPU/BPU_pipe.h).
