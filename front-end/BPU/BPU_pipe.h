@@ -517,8 +517,6 @@ class BpuPipe {
         restore(pd_rec, n.spec, n.sras);
         hp("PDFIX", 0, 0, in.pd.nbits, in.pd.bits);
         push_bits(in.pd.nbits, in.pd.bits, in.pd.ras_op, in.pd.ras_val, n.spec, n.sras);
-        if (in.pd.ras_op2 == 1) n.sras.push(in.pd.ras_val2);
-        else if (in.pd.ras_op2 == 2) n.sras.pop();
       } else if (!(in.rf_valid && repair_blk(in, n))) {
         hp("RARCH", in.rf_pc, in.refetch_address, 0, 0);
         n.spec = n.arch; n.sras = RasQ::from_commit(n.aras); n.epoch = epoch0 + 1;
@@ -660,7 +658,7 @@ class BpuPipe {
                      t.do_ftb1_wr, t.ftb1_wr, t.next_ftb1_wb);
 
     const bool new_clr = in.pd.valid && in.pd.nb_valid && pd_have;
-    const pc_t new_clr_base = in.pd.nb_base ? in.pd.nb_base : pd_rec.base;
+    const pc_t new_clr_base = pd_rec.base;
     const pc_t new_clr_pc = in.pd.nb_pc;
     if (new_clr) {
       t.do_clr_ftb0 = true;
