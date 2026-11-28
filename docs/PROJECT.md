@@ -22,7 +22,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 指令/PTE/LLC 读数据来自 pmem。
 
 当前微架构(`include/config.h` 与 `front-end/BPU/*.h` 的默认值;RTL 包取相同的值;2026-11-28 对着代码核对):
-- 前端(`front-end/`):16 槽(32 B,RVC=1)按块取指,2-taken 双块融合;**单套 2-Ahead BPU**(`front-end/BPU/BpuFtb.h` / `BPU_pipe.h` / `BpuSc.h`,RTL 描述 `rtl/docs/modules/bpu.md`):
+- 前端(`front-end/`):16 槽(32 B,RVC=1)按块取指,同页跨行时第二行由 I-cache B 口同拍读出(同页 2-Fetch,EXP-070;EXP-051 的 2-taken 双块融合自 EXP-070 起不再产生,残留代码待删);**单套 2-Ahead BPU**(`front-end/BPU/BpuFtb.h` / `BPU_pipe.h` / `BpuSc.h`,RTL 描述 `rtl/docs/modules/bpu.md`):
   S0 uFTB 256 项(`FTB_S0_N`,64 组 × 4 路,触发器)→ S1 主 FTB 4096 项(`FTB_S1_N`,1024 组 × 4 路,2-bank 1RW)→ S2 选择与快速覆盖(`MAIN_LAT` 2),
   方向由 2 路 6 表 Ahead ExBlockTage(`EX_TN` 6、`EX_TAGE_N` 4096)给出,间接跳转由 4 表 × 512 的 Ahead ITT(`FTB_ITT_N`)给出;全局历史环 `HR_BITS` 256 位,`brq` 16(`FTB_BRQ_N`)、`ftb_rec` 512(`FTB_REC_N`)、PTAB 检查点 64(`PQ`)。
   FTQ 64 项(`FTQ_SIZE`)、指令 FIFO 16 项(`INSTRUCTION_FIFO_SIZE`)、pre-IDU buffer 64(`CFG_IBUF_SIZE`);
@@ -49,7 +49,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 - 发射队列:`CFG_MEM_IQ_SIZE` 64、`CFG_STD_IQ_SIZE` 16、`CFG_BR_IQ_SIZE` 64、`CFG_FP_IQ_SIZE` 32;入队宽度 `CFG_STD_IQ_ENQ_WIDTH` 4、`CFG_BR_IQ_ENQ_WIDTH` 5;
 - 发射口:`CFG_PLAIN_ALU_PORTS` 2、`CFG_LD_PORTS` 4、`CFG_STA_PORTS` 3、`CFG_STD_PORTS` 3、`CFG_BR_PORTS` 2、`CFG_LSU_AGU_SHARED` 2;
 - 队列:`CFG_LDQ_SIZE` 64、`CONFIG_STQ_SIZE` 64;D-cache `CFG_DCACHE_MSHR` 16;
-- move elimination:`CFG_MOVE_ELIM_REFS` 7(见下);
+- move elimination:总是开,没有引用计数上界(见下);
 - LSU:`CFG_LSU_MDP_BITS` 6、`CFG_LSU_MDP_CLR` 2000、`CFG_LSU_PIPE_WBUF` 4,以及 `_WBMAX` 2、`_WBINS` 4、`_WBSCAN` 4、`_DRAIN` 2、`_DCAND` 4、`_RP` 4;
 - 存储:`CONFIG_CPU_FREQ_MHZ` 2000(`gmake CPU_FREQ_MHZ=...`)、`CONFIG_AXI_LLC_*`、`CONFIG_DDR_*_LATENCY_NS`(合计 32 ns 固定非核延迟)。
 
@@ -107,19 +107,19 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 - 长时间运行放后台并设置 `SIM_MAX_CYCLES`。
 - 本地批量仿真:最多 4 个并行任务(每个模拟器最多占约 3 GB RSS)。
 
-## Move elimination(EXP-012;config.h 里的 `CFG_MOVE_ELIM`、`CFG_MOVE_ELIM_REFS`)
+## Move elimination(EXP-012,EXP-065 起没有引用计数上界)
 - `addi rd, rs, 0`(rd、rs 为真实寄存器)在 Ren 里被改名消掉:rd 直接取 rs 的物理寄存器,不占 free-list 槽位,不产生 uop,
   ROB 项在 dispatch 时即完成。当没有任何 arch_RAT 项指向某物理寄存器时才释放它(`arch_cnt`,在 commit 时计数,
   因此 flush 时从不需要回滚计数器)。恢复机制不变:被消除的 move 不分配任何东西,所以 free-list
   的分支 checkpoint 不受影响。
-- 计数器上界(`Ren::elim_refs_ok`):只有当 move 的源直接来自推测 RAT(同组内没有更老的指令写它),并且(指向它的推测 RAT 项数)+(同组内更老的有目的寄存器的指令数)+ 1 <= `CFG_MOVE_ELIM_REFS`
-  (默认 7 = 3 位计数器)时才消除。move 提交后的体系结构状态等于它 rename 之后立刻的推测 RAT,所以体系结构计数不会超过上界。
+- 消除条件(`Ren::elim_refs_ok`,`back-end/include/util.h` 的 `is_move_shape`):形状是 `addi rd, rs, 0`,并且 rs 不是由同一 rename 组里更老的、已被消除的 move 写的("1 跳")。
+  EXP-065 去掉了引用计数上界(原 `CFG_MOVE_ELIM_REFS` 7),RTL 的计数器是 6 位(`ren_pkg::CNT_W`),足以表示 32 个体系结构寄存器全指向同一个物理寄存器。
 - rv64:`addiw rd, rs, 0` 是符号扩展而不是 move,不消除。
 - 未处理:`add rd, rs, x0`(工具链不会生成压缩的 `c.mv`)。带目的寄存器的提交与 mispredict 在同一周期发生时,在 ME 模式下会断言
   (基线的 free-list 自检已把它视为不可达;gate、大程序、Linux 和 SPEC quick 里从未触发)。
 
 ## F/D 浮点(EXP-030;默认开启;Zfinx 已删除)
-F/D 是默认构建(`FP=1`;function-model 的 `librefcpu.a` 必须用相同的 `FP` 构建:`RefCpuState` 带 `fpr[32]` 和 `fcsr`)。`FP=0` 是完全没有浮点的 core(也没有 Zfinx:旧的 `UOP_FP` / `FuKind::FPU` 路径以及测试 `zfinx*`、`matmul_fpu` 都已删除;`tests/extra/fd-*` 是它们的 F/D 版本)。整数代码在有无 F/D 时周期完全相同。
+F/D 总是编进去(Makefile 没有 `FP` 选项;function-model 的 `librefcpu` 由 Makefile 按 `FP=1` 构建:`RefCpuState` 带 `fpr[32]` 和 `fcsr`)。原来的 `FP=0` 无浮点构建已删除(Zfinx 也已删除:旧的 `UOP_FP` / `FuKind::FPU` 路径以及测试 `zfinx*`、`matmul_fpu` 都已删除;`tests/extra/fd-*` 是它们的 F/D 版本)。整数代码在有无 F/D 时周期完全相同。
 rv32:FLEN 也是 64;`fld` / `fsd` 是 8 字节访存(LSU 的宽度辅助函数在 F/D 下对 funct3 3 返回 8),`fcvt.l/lu` 和 `fmv.x.d/fmv.d.x` 不存在(function model 会 trap 它们,所以模型也如此),`mstatus.SD` 是第 31 位。
 - **寄存器与 tag。** 独立的 FP 物理寄存器堆(`CFG_FPRF_NUM` 96,体系结构寄存器 32),`Ren` 里有 FP RAT / free list / 每个分支的 RAT checkpoint。模型里物理寄存器 tag 是同一个数字空间(整数 `0..PRF_NUM-1`,FP `FP_TAG_BASE..`;`TAG_NUM`、`PRF_IDX_WIDTH` 随之),所以发射队列项、
   dispatch busy 表、唤醒总线和访存推测的 taint 表都不变;RTL 有两个寄存器堆、一个域位和分域的唤醒总线。

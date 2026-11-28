@@ -275,12 +275,8 @@ constexpr int REN_CKPT_NUM = CFG_REN_CKPT_NUM;
 constexpr int REN_CKPT_INTERVAL = CFG_REN_CKPT_INTERVAL;
 // Move elimination (EXP-012): `addi rd, rs, 0` is renamed away (rd shares rs's physical register, no uop, no free-list
 // slot, ROB entry complete at dispatch); a register is freed when no architectural RAT entry names it.
-// Upper bound of architectural RAT entries naming one physical register (the reference counters are
-// bit_width_for_count(MOVE_ELIM_MAX_REFS + 1) bits wide); a move is only eliminated when the bound holds.
-#ifndef CFG_MOVE_ELIM_REFS
-#define CFG_MOVE_ELIM_REFS 7
-#endif
-constexpr int MOVE_ELIM_MAX_REFS = CFG_MOVE_ELIM_REFS;
+// No reference-count bound (EXP-065): a move is eliminated unless its source comes from a move eliminated earlier in
+// the same rename group (Ren::elim_refs_ok, "1 hop").
 // Staged LSU (RealLsuPipe.cpp, docs/LSU_PIPE.md). Its critical-path cuts are fixed (the former masks CUT 127 / L2 115; RTL: LP_CUT 262143 /
 // LP_L2 1907); the variants, the legacy LSU and the run-time LSU knobs were deleted 2026-11-15 (exp/tm-cleanup).
 // Memory-dependence speculation (EXP-018): loads pass older stores whose address is unknown. Such a load writes its result back at once
@@ -809,8 +805,6 @@ constexpr int PRF_IDX_WIDTH = clog2(TAG_NUM);
 constexpr int ROB_IDX_WIDTH = clog2(ROB_NUM);
 constexpr int STQ_IDX_WIDTH = clog2(STQ_SIZE);
 constexpr int LDQ_IDX_WIDTH = clog2(LDQ_SIZE);
-constexpr int BR_TAG_WIDTH = clog2(MAX_BR_NUM);
-constexpr int BR_MASK_WIDTH = MAX_BR_NUM;
 constexpr int CSR_IDX_WIDTH = 12; // Standard RISC-V CSR address width
 constexpr int FTQ_IDX_WIDTH = clog2(FTQ_SIZE);
 constexpr int FTQ_OFFSET_WIDTH = clog2(BACKEND_FETCH_WIDTH);
@@ -847,21 +841,7 @@ constexpr uint32_t SIM_CACHE_ADDR_1_MAX = 0x50000000;
 constexpr uint32_t SIM_CACHE_ADDR_2_MIN = 0x80000000;  // up to the end of the 32-bit space
 // ---- RTL-only parameters --------------------------------------------------------------------------------------------
 // Exported to the RTL by rtl/harness/tools/gen_cfg_pkg.py (rtl/common/ttg_cfg_pkg.sv); the model does not read them.
-// The model implements only the default of each variant switch (move elimination, memory speculation);
-// `bash scripts/gen_cfg.sh -DCFG_X=..` in the RTL still builds the other RTL variants, without a model reference.
 constexpr int XLEN_BITS = XLEN;
-#ifndef CFG_MOVE_ELIM
-#define CFG_MOVE_ELIM 1
-#endif
-#ifndef CFG_LSU_MEMSPEC
-#define CFG_LSU_MEMSPEC 1
-#endif
-constexpr int MOVE_ELIM = CFG_MOVE_ELIM;
-constexpr int LSU_MEMSPEC = CFG_LSU_MEMSPEC;
-constexpr int BPU_SCL_META_NTABLE = 8;
-constexpr int BPU_SCL_META_IDX_BITS = 16;
-constexpr int BPU_LOOP_META_IDX_BITS = 16;
-constexpr int BPU_LOOP_META_TAG_BITS = 16;
 constexpr int IQ_MEM_SIZE = CFG_MEM_IQ_SIZE;
 constexpr int IQ_STD_SIZE = CFG_STD_IQ_SIZE;
 constexpr int IQ_BR_SIZE = CFG_BR_IQ_SIZE;
