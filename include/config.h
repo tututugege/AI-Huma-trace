@@ -714,7 +714,7 @@ constexpr int MAX_IQ_SIZE = calculate_max_iq_size();
 constexpr int IQ_READY_NUM_WIDTH = bit_width_for_count(MAX_IQ_SIZE + 1);
 
 
-constexpr int LSU_PEPLAY_WAIT_CYCLES = 4;
+constexpr int LSU_REPLAY_WAIT_CYCLES = 4;
 constexpr int LSU_WAIT_MSHR_FILL = 1;
 
 
@@ -847,6 +847,6 @@ constexpr int IQ_STD_SIZE = CFG_STD_IQ_SIZE;
 constexpr int IQ_BR_SIZE = CFG_BR_IQ_SIZE;
 constexpr int LSU_LOAD_WINDOW_WIDTH = LSU_LDU_COUNT * 5;
 constexpr int LSU_STORE_WINDOW_WIDTH = LSU_STA_COUNT * 5;
-constexpr int LSU_REPLAY_WAIT_CYCLES_WIDTH = clog2(LSU_PEPLAY_WAIT_CYCLES + 1);
+constexpr int LSU_REPLAY_WAIT_CYCLES_WIDTH = clog2(LSU_REPLAY_WAIT_CYCLES + 1);
 
 #include "types.h"

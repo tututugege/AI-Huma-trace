@@ -49,7 +49,7 @@ inline Rel range_rel(uint32_t lo, uint32_t lw, uint32_t so, uint32_t sw, int bit
 }
 
 inline uint32_t replay_wait(ReplayType r) {
-  return r == ReplayType::MSHR_HIT || r == ReplayType::MSHR_FULL ? LSU_PEPLAY_WAIT_CYCLES : 0;
+  return r == ReplayType::MSHR_HIT || r == ReplayType::MSHR_FULL ? LSU_REPLAY_WAIT_CYCLES : 0;
 }
 
 // Wait table (Alpha 21264 style, EXP-018/019): 2^CFG_LSU_MDP_BITS one-bit entries indexed by a PC hash, set when a load of that PC
