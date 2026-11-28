@@ -95,7 +95,7 @@ struct ICacheOut {
   wire<1> page_fault_inst[FETCH_WIDTH];
   wire<1> inst_valid[FETCH_WIDTH];
   pc_t fetch_pc; // PC address of the cache line (the address used to fetch instructions from icache)
-  pc_t fetch_paddr;           // FE_PAIR: physical address of fetch_pc
+  pc_t fetch_paddr;           // physical address of fetch_pc (the same-page line-straddle 2-fetch reads the next line with it)
   wire<1> fetch_single_word;
 };
 
@@ -119,21 +119,6 @@ struct InstFifoOut {
   uint16_t raw16[FETCH_WIDTH] = {};   // RVC=1: the first halfword of the window at each slot, as fetched (before expansion)
   uint16_t up16 = 0;                  // RVC=1: the upper halfword of the window of the group's last slot (before the carry mask) ...
   wire<1> up_ok = 0;                  // ... and whether it is in the same cache line as the slot (the fetch can deliver it with the group)
-  // S2-confirmed A/B mux fallback (intact block A preserved if S2 overrides A so B is cancelled)
-  wire<1> has_alt_a = 0;
-  inst_word_t alt_instructions[FETCH_WIDTH] = {};
-  pc_t alt_pc[FETCH_WIDTH] = {};
-  wire<1> alt_page_fault_inst[FETCH_WIDTH] = {};
-  wire<1> alt_inst_valid[FETCH_WIDTH] = {};
-  predecode_type_t alt_predecode_type[FETCH_WIDTH] = {};
-  target_addr_t alt_predecode_target_address[FETCH_WIDTH] = {};
-  pc_t alt_seq_next_pc = 0;
-  wire<1> alt_is_rvc[FETCH_WIDTH] = {};
-  wire<1> alt_start_a[FETCH_WIDTH] = {};
-  wire<1> alt_start_b[FETCH_WIDTH] = {};
-  uint16_t alt_raw16[FETCH_WIDTH] = {};
-  uint16_t alt_up16 = 0;
-  wire<1> alt_up_ok = 0;
 };
 
 
@@ -144,7 +129,6 @@ struct PtabOut {
   wire<1> predict_dir[FETCH_WIDTH];
   fetch_addr_t predict_next_fetch_address;
   pc_t predict_base_pc[FETCH_WIDTH];
-  wire<1> is_pair = 0;
   PredMeta meta;
 };
 
@@ -162,20 +146,6 @@ struct InstFifoEntry {
   uint16_t raw16[FETCH_WIDTH] = {};   // RVC=1: the first halfword of the window at each slot, as fetched (before expansion)
   uint16_t up16 = 0;                  // RVC=1: the upper halfword of the window of the group's last slot (before the carry mask) ...
   wire<1> up_ok = 0;                  // ... and whether it is in the same cache line as the slot (the fetch can deliver it with the group)
-  wire<1> has_alt_a = 0;
-  inst_word_t alt_instructions[FETCH_WIDTH] = {};
-  pc_t alt_pc[FETCH_WIDTH] = {};
-  wire<1> alt_page_fault_inst[FETCH_WIDTH] = {};
-  wire<1> alt_inst_valid[FETCH_WIDTH] = {};
-  predecode_type_t alt_predecode_type[FETCH_WIDTH] = {};
-  target_addr_t alt_predecode_target_address[FETCH_WIDTH] = {};
-  pc_t alt_seq_next_pc = 0;
-  wire<1> alt_is_rvc[FETCH_WIDTH] = {};
-  wire<1> alt_start_a[FETCH_WIDTH] = {};
-  wire<1> alt_start_b[FETCH_WIDTH] = {};
-  uint16_t alt_raw16[FETCH_WIDTH] = {};
-  uint16_t alt_up16 = 0;
-  wire<1> alt_up_ok = 0;
 };
 
 template <class Entry> struct FifoIn {
@@ -192,7 +162,6 @@ struct FetchAddrFifoOut {
   wire<1> empty;
   wire<1> read_valid;      // an address was popped from Unified FTQ-64 at ifu_ptr this cycle
   fetch_addr_t fetch_address;
-  FetchPair pair;
 };
 
 #endif

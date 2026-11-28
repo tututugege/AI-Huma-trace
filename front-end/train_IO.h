@@ -33,9 +33,8 @@ struct FrontRegs {
   wire<1> lh_valid = false;     // RVC=1: the next group begins with the second half of an instruction that started in the last slot of the group before
   pc_t lh_pc = 0;               // ... that group starts at this pc
   uint16_t lh_data = 0;         // ... and the carried first halfword (C910-style carry)
-  wire<1> pend_valid = false;   // FE_PAIR: the ICache request in flight and the second block that belongs to it
+  wire<1> pend_valid = false;   // the ICache request in flight (it still needs an inst_fifo slot)
   fetch_addr_t pend_addr = 0;
-  FetchPair pend_pair{};
   wire<1> fdip_s2_en = false, fdip_s2_clear = false;  // Cut B1: 1-cycle registered BPU S2 -> FDIP pipe
   pc_t fdip_s2_va = 0;
   wire<1> ic_f1_v = false;      // F0 -> F1 2-stage pipelined ICache register
