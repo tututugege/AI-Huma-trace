@@ -1,7 +1,7 @@
 # trace-model
 
 AI-Huma 项目(function-model + trace-model + rtl)的时序模型与架构探索平台。
-它是 cycle-accurate、RTL 风格的乱序 RISC-V core 模型（`rv64gc` + `Sv39`，8 宽译码/提交、256 项 ROB / 256 项 INT PRF、块级 2-taken、单套 2-Ahead FTB + ExBlockTage + ITT 的 BPU、分级 LSU + L2 推测唤醒、L1I/L1D + 统一 L2 TLB/PWC、Berti L1D 预取、共享 SRRIP LLC + BOP/Bingo、DRAMsim3 DDR4-3200）。想法先在这里测量（周期、IPC、SPEC06 386 点、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。
+它是 cycle-accurate、RTL 风格的乱序 RISC-V core 模型（`rv64gc` + `Sv39`，8 宽译码/提交、256 项 ROB / 256 项 INT PRF、块级取指(同页跨行 2-Fetch)、单套 2-Ahead FTB + ExBlockTage + ITT 的 BPU、分级 LSU + L2 推测唤醒、L1I/L1D + 统一 L2 TLB/PWC、Berti L1D 预取、共享 SRRIP LLC + BOP/Bingo、DRAMsim3 DDR4-3200）。想法先在这里测量（周期、IPC、SPEC06 386 点、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。
 
 模型不计算值。分支方向/目标、地址、store 数据和 CSR 写数据来自 trace bridge(`bridge/TraceBridge.*`)提供的 fact;
 bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(同级的 `function-model` 仓库,编成 `librefcpu`;
