@@ -20,7 +20,7 @@ public:
   const PreIduQueue *ftq = nullptr;      // read-only Unified FTQ-64 registers (pd_ptr prediction view)
   struct Out {
     InstFifoIn fifo_in{};
-    InstFifoEntry f1_next_entry{};    // FE_ICACHE_PIPE=1: F0 assembled entry latched into FrontRegs::ic_f1_entry
+    InstFifoEntry f1_next_entry{};    // F0 assembled entry latched into FrontRegs::ic_f1_entry
     InstFifoReadData fifo_rd{};
     InstFifoOut fifo_head{};          // the group at the head as the checker sees it (fixed: FE_PAIR cut, RVC carry)
     InstructionCombOut fifo_req{};

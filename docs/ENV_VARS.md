@@ -20,6 +20,12 @@
 | `DS3_OUT` | `ds3_out` | DRAMsim3 输出目录（并行运行时每个运行一个） | `axi-interconnect-kit/sim_ddr/include/SimDDR_DS3.h` |
 | `DS3_CONFIG` | 编译期默认 `.ini` | DRAMsim3 配置文件路径覆盖（跨机静态二进制在集群运行时使用） | `axi-interconnect-kit/sim_ddr/include/SimDDR_DS3.h` |
 
+## 已删除（2026-11-28，exp/fe-2ahead）
+
+fe-2ahead 开发期间加的 20 个前端开关，固定为 RTL 配置，非默认分支删除（第二套预测器 aftb / atage / S2 ExBlockTage / S2 ITT、1-Ahead A、`ovr_pend` 慢覆盖、S3 级、`FE_TRAIN_LAT` 0/2、ICache 单级）；77 个 RTL 门禁程序和 62 + 68 门禁周期与删除前逐个相同：
+- `FE_PRED_ARCH`（2）、`FE_AH_MODE`（3）、`FE_SINGLE_PRED`（0）、`FE_BPU_S3`（0）、`FE_FAST_OVR`（1）、`FE_TRAIN_LAT`（1）、`FE_S2_SUP_TAGE`（0）、`FE_AH_EX_TAGE`（0，`FE_PRED_ARCH=2` 时本来就用 ExBlockTage）、`FE_AH_WAYS`（2）、`FE_ATAGE_N`（`EX_TAGE_N`）、`FE_AH_CUR_TAG`（1）、`FE_AH_SEC_TAG`（1）、`FE_AH_SELF0`（1）、`FE_ITT_CFG`（1：4 表 × 512）、`FE_UFTB_N`（256）、`FE_UFTB_FAST_FILL`（1）、`FE_NO_WRB`（0）、`FE_AFTB_N` / `FE_AFTB_W`（aftb 删除）、`FE_ICACHE_PIPE`（1：F0 → F1 两级）。
+- FastWarm 的块切分原来用 S2 ExBlockTage 的预测（单套设计里从不训练，恒为不跳），改成直接不按预测切分，预热结果不变。
+
 ## 已删除（2026-11-21，EXP-051 里程碑 B 合入）
 
 - `FE_PAIR`、`FE_IPF`、`FE_IPF_LAT`（连同 `FrontIpf` / `PendingIpf`）：2-taken 双块融合与实 AXI/LLC/DRAM S2 确认 2-slot FDIP 成为唯一默认实现，旧模型专用实验开关及理想预取代码已删除（完整 DSE 开关保留在 `exp/fe-2fetch-2taken` 分支）。
