@@ -66,24 +66,24 @@ inline int cfg_env_int(const char *name, int def) {
   const char *v = std::getenv(name);
   return (v && *v) ? std::atoi(v) : def;
 }
-inline int cfg_fe_ah_mode() { static const int v = cfg_env_int("FE_AH_MODE", 0); return v; }
+inline int cfg_fe_ah_mode() { static const int v = cfg_env_int("FE_AH_MODE", 3); return v; }
 inline bool cfg_fe_single_pred() { static const bool v = cfg_env_int("FE_SINGLE_PRED", 0) != 0; return v; }
 inline bool cfg_fe_bpu_s3() { static const bool v = cfg_env_int("FE_BPU_S3", 0) != 0; return v; }
 inline bool cfg_fe_ah_ex_tage() { static const bool v = cfg_env_int("FE_AH_EX_TAGE", 0) != 0; return v; }
 inline int cfg_fe_aftb_n() { static const int v = cfg_env_int("FE_AFTB_N", 2048); return v; }
 inline int cfg_fe_aftb_w() { static const int v = cfg_env_int("FE_AFTB_W", 8); return v; }
-inline int cfg_fe_uftb_n() { static const int v = cfg_env_int("FE_UFTB_N", 64); return v; }
-inline int cfg_fe_itt_cfg() { static const int v = cfg_env_int("FE_ITT_CFG", 0); return v; }
-inline int cfg_fe_train_lat() { static const int v = cfg_env_int("FE_TRAIN_LAT", 0); return v; }
+inline int cfg_fe_uftb_n() { static const int v = cfg_env_int("FE_UFTB_N", 256); return v; }
+inline int cfg_fe_itt_cfg() { static const int v = cfg_env_int("FE_ITT_CFG", 1); return v; }
+inline int cfg_fe_train_lat() { static const int v = cfg_env_int("FE_TRAIN_LAT", 1); return v; }
 inline bool cfg_fe_no_wrb() { static const bool v = cfg_env_int("FE_NO_WRB", 0) != 0; return v; }
-inline int cfg_fe_pred_arch() { static const int v = cfg_env_int("FE_PRED_ARCH", 0); return v; }
-inline bool cfg_fe_fast_ovr() { static const bool v = cfg_env_int("FE_FAST_OVR", 0) != 0; return v; }
-inline bool cfg_fe_ah_cur_tag() { static const bool v = cfg_env_int("FE_AH_CUR_TAG", 0) != 0; return v; }
+inline int cfg_fe_pred_arch() { static const int v = cfg_env_int("FE_PRED_ARCH", 2); return v; }
+inline bool cfg_fe_fast_ovr() { static const bool v = cfg_env_int("FE_FAST_OVR", 1) != 0; return v; }
+inline bool cfg_fe_ah_cur_tag() { static const bool v = cfg_env_int("FE_AH_CUR_TAG", 1) != 0; return v; }
 inline int cfg_fe_s2_sup_tage() { static const int v = cfg_env_int("FE_S2_SUP_TAGE", 0); return v; }
-inline bool cfg_fe_ah_self0() { static const bool v = cfg_env_int("FE_AH_SELF0", 0) != 0; return v; }
-inline int cfg_fe_ah_ways() { static const int v = (cfg_env_int("FE_AH_WAYS", 1) >= 2) ? 2 : 1; return v; }
-inline bool cfg_fe_ah_sec_tag() { static const bool v = cfg_env_int("FE_AH_SEC_TAG", 0) != 0; return v; }
-inline bool cfg_fe_uftb_fast_fill() { static const bool v = cfg_env_int("FE_UFTB_FAST_FILL", 0) != 0; return v; }
+inline bool cfg_fe_ah_self0() { static const bool v = cfg_env_int("FE_AH_SELF0", 1) != 0; return v; }
+inline int cfg_fe_ah_ways() { static const int v = (cfg_env_int("FE_AH_WAYS", 2) >= 2) ? 2 : 1; return v; }
+inline bool cfg_fe_ah_sec_tag() { static const bool v = cfg_env_int("FE_AH_SEC_TAG", 1) != 0; return v; }
+inline bool cfg_fe_uftb_fast_fill() { static const bool v = cfg_env_int("FE_UFTB_FAST_FILL", 1) != 0; return v; }
 inline uint8_t cfg_fe_sup_tbl_mask() {
   const int m = cfg_fe_s2_sup_tage();
   if (m == 1) return 0x05u;  // {T0, T2}: 2 x 1K
