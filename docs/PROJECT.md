@@ -11,9 +11,9 @@ AI-Huma 是整个项目(AI 与人协作;也是对 Rem 魔法的致意),由三部
 全部运行期环境变量:[ENV_VARS.md](ENV_VARS.md)。
 
 两个阶段。(1) 基础阶段,2026-11-04 完成:从 tututugege/simulator(RTL 风格、execution-driven、cycle-accurate 的 OoO RISC-V)蒸馏出 trace-driven 时序模型,
-与原模型周期完全一致,代码量约一半且更快(计划与步骤记录:`docs/history/`)。(2) 此后是我们自己的优化:架构改动先在这里探索
+与原模型周期完全一致,代码量约一半且更快(计划与步骤记录在 d67b8f5 之前的 git 历史里)。(2) 此后是我们自己的优化:架构改动先在这里探索
 (探索记录 EXP-xxx 在 AI-Huma 仓库的 `docs/EXPLORATION.md`),合入后再搬到 RTL。
-正确性:function model 是 trace bridge 的核心并提供每一个值(fact);运行必须跑到程序结尾("Success"),`TB_CHECK=1` 比较模型仍然自己决定的部分(地址、分支、异常)。没有提交级 difftest,也只有一个 function-model core。Gate:周期数等于 `results/baseline/baseline.csv`,
+正确性:function model 是 trace bridge 的核心并提供每一个值(fact);运行必须跑到程序结尾("Success")。没有提交级 difftest,也只有一个 function-model core。Gate:周期数等于 `results/baseline/baseline.csv`,
 只有合入 main 的有意配置变更才会改它(其余任何改动都必须保持周期数不变)。
 
 ## 架构概述
@@ -21,65 +21,67 @@ AI-Huma 是整个项目(AI 与人协作;也是对 Rem 魔法的致意),由三部
 bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefcpu,function-model)。功能内存在 ROB commit 时按 fact 写入;
 指令/PTE/LLC 读数据来自 pmem。
 
-当前微架构(`include/config.h` 的默认值;RTL 包取相同的值):
-- 前端(`front-end/`):16 槽(32 B, RVC=1)按块取指,EXP-051 里程碑 B **2-taken 双块融合**（`NT=1` 严格不截断 + 4-Bank 1R1W ICache + 2 读口只读 ITLB peek）+ **1-Ahead A（`aftb 2K×8 / atage 1K×4×4 / aitt 256×3`）+ 2-Ahead B（`aftb2 1K×8 / atage2 512×4×4 / aitt2 256×3`）+ S2 Block-TAGE/ITT** 流水 BPU（`HistRing 1024b` + 1-branch/cycle `brq[16]` + `ftb_rec[512]` + 内部 `rec_q[256]`，源码在 `front-end/BPU/BpuFtb.h` / `BPU_pipe.h`，RTL 描述 `rtl/docs/modules/bpu.md`）,取指地址 FIFO / PTAB / 指令 FIFO 各 16 项,pre-IDU buffer,
-  32 KiB 8 路 4-Bank I-cache(64 B 行,SRRIP 替换)配 **S2 确认 2-slot 实 AXI FDIP**（`txid 8..9`,8 项 VA 队列,1-pop/cycle,周期初 L1D+WB 脏行窥探）,redirect 快速路径 `CFG_FE_RFAST` 15(EXP-019/023;`CFG_FE_BFAST` 0)。
-- 后端(`back-end/`):8 宽 decode / rename / dispatch / commit,move elimination(见下),`CFG_PRF_NUM` 256,`CFG_ROB_NUM` 256 且为 compact ROB
-  (`CFG_ROB_COMPACT` 1,EXP-028),`CFG_MAX_BR_NUM` 32,发射队列 INT 64 / LD 64 / STA 64 / STD 16 / BR 32,入队宽度 7/6/4/4/5(EXP-017)。
-- 发射口:6 个整数 ALU 口(其中 4 个带 MUL/DIV/FP/CSR 能力,`CFG_PLAIN_ALU_PORTS` 2 个为纯 ALU),`CFG_BR_PORTS` 2,`CFG_LD_PORTS` 4,`CFG_STA_PORTS` 3,`CFG_STD_PORTS` 3。
-  乘法器 2 周期(XLEN=64 为 3),除法器 16(32)。
-- LSU(`back-end/Lsu/RealLsuPipe.cpp`,[LSU_PIPE.md](archive/LSU_PIPE.md)):分级 load/store 流水(唯一的 LSU;`RealLsu.cpp` 放它的 setup),LDQ/STQ 各 64 项,访存依赖推测(`CFG_LSU_MEMSPEC` 1)与值通路 `CFG_LSU_MS_DATA` 1(wait-table 预测器
-  `CFG_LSU_MDP_BITS` 6),4 个 replay 寄存器,已提交 store 经 4 项 write buffer 排空(`CFG_LSU_PIPE_WBUF` 4,EXP-024)。
-- 存储系统(`MemSubSystem/`、`axi-interconnect-kit/`):64 KiB 4 路 L1D(64 B 行,8 个 MSHR)配 L1D 预取器 h1(`PF_ENABLE` 1),共享 LLC
-  `CONFIG_AXI_LLC_SIZE_BYTES` 4 MiB 16 路,8 个 MSHR,查找延迟 3,SimDDR 之后是 DRAMsim3 DDR4-3200(EXP-006)外加 60 ns 的固定非核延迟,核频 1 GHz,
-  无 AXI 子系统分频(`CONFIG_AXI_SUBSYSTEM_FREQ_DIV` 1)。可缓存区:0x40000000-0x4fffffff 与 0x80000000-0xffffffff,其余都是 MMIO。
+当前微架构(`include/config.h` 与 `front-end/BPU/*.h` 的默认值;RTL 包取相同的值;2026-11-28 对着代码核对):
+- 前端(`front-end/`):16 槽(32 B,RVC=1)按块取指,2-taken 双块融合;**单套 2-Ahead BPU**(`front-end/BPU/BpuFtb.h` / `BPU_pipe.h` / `BpuSc.h`,RTL 描述 `rtl/docs/modules/bpu.md`):
+  S0 uFTB 256 项(`FTB_S0_N`,64 组 × 4 路,触发器)→ S1 主 FTB 4096 项(`FTB_S1_N`,1024 组 × 4 路,2-bank 1RW)→ S2 选择与快速覆盖(`MAIN_LAT` 2),
+  方向由 2 路 6 表 Ahead ExBlockTage(`EX_TN` 6、`EX_TAGE_N` 4096)给出,间接跳转由 4 表 × 512 的 Ahead ITT(`FTB_ITT_N`)给出;全局历史环 `HR_BITS` 256 位,`brq` 16(`FTB_BRQ_N`)、`ftb_rec` 512(`FTB_REC_N`)、PTAB 检查点 64(`PQ`)。
+  FTQ 64 项(`FTQ_SIZE`)、指令 FIFO 16 项(`INSTRUCTION_FIFO_SIZE`)、pre-IDU buffer 64(`CFG_IBUF_SIZE`);
+  64 KiB 4 路 I-cache(`ICACHE_SET_NUM` 256 × `ICACHE_WAY_NUM` 4 × 64 B 行,F0 → F1 两级,SRRIP 替换)配实 AXI 的 S2 确认 FDIP 指令预取。
+- 后端(`back-end/`):8 宽 decode / rename / dispatch / commit,move elimination(见下),`CFG_PRF_NUM` 256,`CFG_ROB_NUM` 256(compact ROB,EXP-028,唯一实现),`CFG_MAX_BR_NUM` 32。
+  发射队列:两个 INT 队列各 32 项、各 4 个入队口(`IQ_INT_SIZE`、`IQ_INT_ENQ_WIDTH`;IQ_INT 服务口 0、1、4,IQ_INT1 服务口 2、3、5),
+  一个 load 与 STA 合并的访存队列 64 项(`CFG_MEM_IQ_SIZE`,入队 `IQ_MEM_ENQ_WIDTH` 6),STD 16(入队 4),BR 64(`CFG_BR_IQ_SIZE`,入队 5),FP 32(`CFG_FP_IQ_SIZE`)。
+- 发射口:6 个整数 ALU 口(其中 4 个带 MUL/DIV/FP/CSR 能力,`CFG_PLAIN_ALU_PORTS` 2 个为纯 ALU),`CFG_BR_PORTS` 2,`CFG_LD_PORTS` 4,`CFG_STA_PORTS` 3(其中 `CFG_LSU_AGU_SHARED` 2 个 AGU 与 load 口共用),`CFG_STD_PORTS` 3。
+  乘法器 `CONFIG_MUL_LATENCY` 3 周期;除法器最长 `CONFIG_DIV_LATENCY` 17 周期(radix-16 提前结束)。
+- LSU(`back-end/Lsu/`,分级 load/store 流水,唯一的 LSU):LDQ/STQ 各 64 项,访存依赖推测(值通路 MsData,wait-table 预测器 `CFG_LSU_MDP_BITS` 6),
+  4 个 replay 寄存器(`CFG_LSU_PIPE_RP`),已提交 store 经 4 项 write buffer 排空(`CFG_LSU_PIPE_WBUF` 4,EXP-024)。
+- 存储系统(`MemSubSystem/`、`axi-interconnect-kit/`):64 KiB 4 路 L1D(64 B 行,`CFG_DCACHE_MSHR` 16 个 MSHR)配 L1D 预取器 Berti 硬件版(`PF_KIND` 4,`PF_ENABLE` 1),共享 LLC
+  `CONFIG_AXI_LLC_SIZE_BYTES` 4 MiB 16 路,`CONFIG_AXI_LLC_MSHR_NUM` 16,查找延迟 3,SRRIP 替换,LLC 预取 BOP + Bingo(`LLC_BOP` / `LLC_BINGO` 1);
+  之后是 DRAMsim3 DDR4-3200(EXP-006)外加 32 ns 固定非核延迟(`CONFIG_DDR_{SOC,CDC,CTL,PHY}_LATENCY_NS` 6 + 6 + 8 + 12),核频 `CONFIG_CPU_FREQ_MHZ` 2000,
+  无 AXI 子系统分频。可缓存区:0x40000000-0x4fffffff 与 0x80000000-0xffffffff,其余都是 MMIO。
 - PMU / TMA(`back-end/Pmu*.cpp`,`PMU=1`,EXP-013;AI-Huma 仓库的 `docs/PMU.md`)。
 
 ## 配置开关(include/config.h)
 尺寸是 `CFG_*` 宏,可用 `-D` 覆盖(`gmake EXTRA_CXXFLAGS="-D..." BUILD_DIR=build_area/<name>`);RTL 包生成器
-(`rtl/scripts/gen_cfg.sh`)用相同的默认值并接受相同的覆盖。多数开关还有运行期环境变量覆盖,见 [ENV_VARS.md](ENV_VARS.md)。`XLEN` 由 Makefile 设置(默认 64:`gmake XLEN=64`)并导出为 `XLEN_BITS`。
-- 宽度与窗口:`CFG_BACKEND_FETCH_WIDTH`(8)、`CFG_MAX_BR_NUM`(32)、`CFG_ROB_NUM`(256)、`CFG_PRF_NUM`(256)、`CFG_IBUF_SIZE`(64);
-- ROB 组织:`CFG_ROB_COMPACT`(1;仅编译期)——0:每个 8 项 ROB 行放一个 dispatch 组,整行一起提交;1:compact ROB(EXP-028):在同样的 8 bank x 16 行上顺序分配,
-  从队头起最长的已完成前缀可提交(最多 8 条),并受已寄存的 BPU commit credit 限制
-  (BPU update-queue / uBTB train-queue 占用减去上一拍的提交数);flush、fence、WFI 和中断在队头单独提交;
-- 发射队列:`CFG_INT_IQ_SIZE` 64、`CFG_LD_IQ_SIZE` 64、`CFG_STA_IQ_SIZE` 64、`CFG_STD_IQ_SIZE` 16、`CFG_BR_IQ_SIZE` 32(也导出为 `IQ_*_SIZE`);
-  入队宽度 `CFG_INT_IQ_ENQ_WIDTH` 7、`CFG_LD_IQ_ENQ_WIDTH` 6、`CFG_STA_IQ_ENQ_WIDTH` 4、`CFG_STD_IQ_ENQ_WIDTH` 4、`CFG_BR_IQ_ENQ_WIDTH` 5;
-- 发射口:`CFG_PLAIN_ALU_PORTS` 2(排在四个 ALU+MUL/DIV/FP/CSR 口之后)、`CFG_LD_PORTS` 4、`CFG_STA_PORTS` 3、`CFG_STD_PORTS` 3、`CFG_BR_PORTS` 2;
-- 队列:`CFG_LDQ_SIZE` 64、`CONFIG_STQ_SIZE` 64;D-cache `CFG_DCACHE_MSHR` 8;
-- move elimination:`CFG_MOVE_ELIM` 1、`CFG_MOVE_ELIM_REFS` 7(见下);
-- LSU:`CFG_LSU_PIPE` 1、`CFG_LSU_PIPE_CUT` 127、`CFG_LSU_PIPE_L2` 115、`CFG_LSU_MEMSPEC` 1、`CFG_LSU_MS_DATA` 1、`CFG_LSU_MDP_BITS` 6、`CFG_LSU_MDP_CLR` 2000、
-  `CFG_LSU_MDP_MODE` 0、`CFG_LSU_MDP_HW` 2、`CFG_LSU_MS_SLOTS` 0、`CFG_LSU_PIPE_WBUF` 4,以及 `_WBMAX` 2、`_WBINS` 4、`_WBSCAN` 4、`_DRAIN` 2、`_DCAND` 4、`_RP` 4;
-- 前端:`CFG_FE_RFAST` 15、`CFG_FE_BFAST` 0;FIFO 在 `front-end/config/frontend_feature_config.h`:`FRONT2BACK_FIFO_SIZE`、`PTAB_SIZE` 16、`INSTRUCTION_FIFO_SIZE` 16、`FETCH_ADDR_FIFO_SIZE` 16;
-- 存储:`CONFIG_CPU_FREQ_MHZ` 1000(`gmake CPU_FREQ_MHZ=...`)、`CONFIG_AXI_LLC_*`、`CONFIG_SIM_DDR_LATENCY` 60(固定非核延迟,单位 ns:SOC 20 + CDC 12 + CTL 15 + PHY 13;运行期可用 `DS3_EXTRA_NS` 覆盖)。
+(`rtl/scripts/gen_cfg.sh`)用相同的默认值并接受相同的覆盖。`CFG_*` 宏没有运行期覆盖;运行期变量(预取器、替换策略、DSE)见 [ENV_VARS.md](ENV_VARS.md)。`XLEN` 由 Makefile 设置(默认 64)并导出为 `XLEN_BITS`。
+不带 `CFG_` 前缀的 `constexpr`(如 `IQ_INT_SIZE`、`IQ_MEM_ENQ_WIDTH`、`FTB_*`)是固定值,要改得改代码。
+- 宽度与窗口:`CFG_BACKEND_FETCH_WIDTH`(= `FETCH_WIDTH`)、`CFG_MAX_BR_NUM`(32)、`CFG_ROB_NUM`(256)、`CFG_PRF_NUM`(256)、`CFG_IBUF_SIZE`(64);
+- ROB 组织:compact ROB(EXP-028):在 8 bank × 32 行上顺序分配,从队头起最长的已完成前缀可提交(最多 8 条),并受已寄存的 BPU commit credit 限制;flush、fence、WFI 和中断在队头单独提交;
+- 发射队列:`CFG_MEM_IQ_SIZE` 64、`CFG_STD_IQ_SIZE` 16、`CFG_BR_IQ_SIZE` 64、`CFG_FP_IQ_SIZE` 32;入队宽度 `CFG_STD_IQ_ENQ_WIDTH` 4、`CFG_BR_IQ_ENQ_WIDTH` 5;
+- 发射口:`CFG_PLAIN_ALU_PORTS` 2、`CFG_LD_PORTS` 4、`CFG_STA_PORTS` 3、`CFG_STD_PORTS` 3、`CFG_BR_PORTS` 2、`CFG_LSU_AGU_SHARED` 2;
+- 队列:`CFG_LDQ_SIZE` 64、`CONFIG_STQ_SIZE` 64;D-cache `CFG_DCACHE_MSHR` 16;
+- move elimination:`CFG_MOVE_ELIM_REFS` 7(见下);
+- LSU:`CFG_LSU_MDP_BITS` 6、`CFG_LSU_MDP_CLR` 2000、`CFG_LSU_PIPE_WBUF` 4,以及 `_WBMAX` 2、`_WBINS` 4、`_WBSCAN` 4、`_DRAIN` 2、`_DCAND` 4、`_RP` 4;
+- 存储:`CONFIG_CPU_FREQ_MHZ` 2000(`gmake CPU_FREQ_MHZ=...`)、`CONFIG_AXI_LLC_*`、`CONFIG_DDR_*_LATENCY_NS`(合计 32 ns 固定非核延迟)。
 
 ## 来源与历史
 - 从 tututugege/simulator 的 2f31e8d 分叉(`baseline.lock`)。这里的 `main` 就是原来的 `trace-distill` 分支。
 - `axi-interconnect-kit/`(来自 dyh1807/axi-interconnect-kit,本地提交到 382cb6f)以普通目录方式 vendored。`function-model/` 是指向 `../function-model` 的符号链接
   (与本仓库同级检出的 function-model 仓库;2026-11-04 之前它是 git submodule)。
-- 合并前的 patch-queue 仓库(补丁 0001..0061、步骤文档)是 `../tututugege-trace`(如果存在);其文档在 `docs/history/`,
+- 合并前的 patch-queue 仓库(补丁 0001..0061、步骤文档)是 `../tututugege-trace`(如果存在);其文档在 d67b8f5 之前的 git 历史里,
   其测试/脚本在 `tests/` 和 `scripts/`。
 - 原始模型保留为基线可执行文件(`~/personal/llm4trace/third_party/tututugege/baseline-sim/src`,2f31e8d + 精确的 kit 补丁);
   2026-11-04 原模型的周期数已不再是目标(每次合入 main 的配置变更都会重新生成基线,见 `docs/MAIN_RECORDS.md`)。
 
 ## rv64(EXP-029,2026-11-12 合入)
 `XLEN` 是 function-model、trace-model 和 RTL 包共同的编译期参数(`XLEN_BITS`;现在默认 64)。
-`XLEN=64` 覆盖 rv64imab:寄存器宽度的 PC 与地址、Sv39 页表遍历 / TLB、64 位 CSR、8 字节访存、OP-IMM-32 / OP-32,乘法器 3 周期、除法器 32 周期(`*W` 除法 16);
+`XLEN=64` 覆盖 rv64imab:寄存器宽度的 PC 与地址、Sv39 页表遍历 / TLB、64 位 CSR、8 字节访存、OP-IMM-32 / OP-32,乘法器 3 周期(当时除法器 32 周期,现在是 radix-16 提前结束、最长 17 周期);
 `addiw rd, rs, 0` 不是 move(不做消除)。构建:见 [../README.md](../README.md)。通过 RTL gate 验证(cpu-tests、Linux 到 `rv64 login:`;`docs/MAIN_RECORDS.md`,2026-11-12)。
 未做:SPEC rv64 流程。FastWarm 重放的 TLB 只支持 Sv39(不再有 Sv32);重放期间参考核打开设备和中断投递并推进 mtime(否则内核收不到时钟中断,重放出的是另一条指令流,预热结果完全不对)。验证(2026-11-19,同一二进制):本地 rv64 Linux 检查点 +0.7% 到 +6.1%;eda 上 SPEC06 rv64gc 的 bzip2 / gcc / mcf / hmmer 各 2 个点,fast-warmup 与精确预热(10M 详细预热)的周期差在 -1.1% 到 +0.5%。
 
 ## Gate(每次改动后运行)
 所有脚本都以仓库根作为 `<simulator-repo>`,例如 `scripts/run_gate.sh build/simulator results/gate`。
-1. `gmake LDFLAGS="-lz" -j4`(macOS 没有 -lstdc++fs,所以要覆盖 `LDFLAGS`)。DRAMsim3 默认开启(EXP-006):它是固定版本的 git submodule `third_party/DRAMsim3`(克隆后执行 `git submodule update --init third_party/DRAMsim3`),由 Makefile 编进 `build_dramsim3/libdramsim3.a`(`gmake dramsim3`;不用 cmake,没有动态库)。`gmake DS3=0` 构建旧的固定延迟 SimDDR。核频:`gmake CPU_FREQ_MHZ=...`(默认 1000)或运行期的 `CPU_FREQ_MHZ` 环境变量。改过编译选项后用干净的 `BUILD_DIR`。
-1b. 新检出后先 `gmake -C function-model librefcpu.a LDFLAGS="-lz"`(构建 `../function-model`;构建产物,不入库)。需要 function-model 仓库与本仓库同级。
+1. `gmake LDFLAGS="-lz" -j4`(macOS 没有 -lstdc++fs,所以要覆盖 `LDFLAGS`)。DRAMsim3 默认开启(EXP-006):它是固定版本的 git submodule `third_party/DRAMsim3`(克隆后执行 `git submodule update --init third_party/DRAMsim3`),由 Makefile 编进 `build_dramsim3/libdramsim3.a`(`gmake dramsim3`;不用 cmake,没有动态库)。核频:`gmake CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。改过编译选项后用干净的 `BUILD_DIR`。
+1b. function-model 由 Makefile 按固定版本 `FM_REV` 自动构建(见 [../README.md](../README.md) 构建一节),需要 function-model 仓库与本仓库同级。
 2. `scripts/build_tests.sh . build/tests`,再加 `scripts/build_tests.sh . build/tests memory-stress-small smc-addi smc-div pf-stress`
    (Homebrew LLVM,riscv64;额外程序默认不构建)。
-3. `scripts/run_gate.sh build/simulator results/gate`:62 个测试(cpu-tests 与 `tests/extra` 的额外程序;`memory-stress`、`load-store` 和 `smc-*` 被脚本排除,见其 `grep -v`;`baseline.csv` 也列出它们),通过 = 周期数等于 `results/baseline/baseline.csv`
+3. `scripts/run_gate.sh build/simulator results/gate`:62 个测试(cpu-tests 与 `tests/extra` 的额外程序;`memory-stress`、`load-store` 和 `smc-*` 被脚本排除,见其 `grep -v`),通过 = 周期数等于 `results/baseline/baseline.csv`
    (2026-11-19 以新默认配置(= RTL 配置:两个 INT 队列、合并访存队列、`FLUSH_REG` 等 13 个 `CFG_*` 默认值,EXP-044)重新生成,62 个程序周期都变了,几何平均 +1.96%;更早:2026-11-11 以 compact ROB(EXP-028)为默认,2026-11-09 带 write buffer(EXP-024);`baseline_nopf.csv` 是同一基线的关预取版本:`PF_ENABLE=0` 可复现,2026-11-19 同时重新生成)。
-   全部以 difftest Success 结束,TB_CHECK 不一致数为 0。默认配置即等于 RTL 配置,与 RTL 比周期无需任何环境变量。
+   全部以 difftest Success 结束。关预取版:`PF_ENABLE=0 BASELINE=results/baseline/baseline_nopf.csv bash scripts/run_gate.sh ...`。2026-11-28(exp/fe-2ahead)删 20 个 `FE_*` 开关时三张基线以新默认配置重写。默认配置即等于 RTL 配置,与 RTL 比周期无需任何环境变量。
    **旧设计回归**(旧 LSU + 旧 BPU):两者都已删除(BPU_PIPE 0..2 在 exp/rvc-carry,旧 LSU / `LSU_PIPE=0` 与 `legacy_lsu_baseline*.csv` 于 2026-11-15 删除);要用请查历史。
 4. 大程序(源码和二进制在 `AI-Huma/rtl/programs/big`;clang + 桩 libc 头文件;缩短版构建自 2026-11-04 起固定为标准)。**当前默认值(2026-11-28,EXP-073 后端五墙合一时序切分;`docs/MAIN_RECORDS.md`):**
    dhrystone 64 次 102,117 (IPC 2.530);coremark 2 次迭代 280,555 (IPC 2.252);memory-stress-small 311,806 (IPC 3.363)。
    上一版 EXP-072(2026-11-28):dhrystone 93,749 (2.756);coremark 267,717 (2.360);memory-stress-small 310,480 (3.378);更早 EXP-070(2026-11-27):dhrystone 93,928 (2.751);coremark 267,370 (2.363);memory-stress-small 310,550 (3.377);更早 EXP-069(2026-11-26):dhrystone 88,338 (2.925);coremark 206,578 (3.059);memory-stress-small 312,146 (3.360)。
+   exp/fe-2ahead(2026-11-28,单套 2-Ahead BPU,trace-model bfb47f6,与 `rtl/scripts/ref_cycles.txt` 一致):dhrystone 101,277;coremark 285,752;memory-stress-small 311,812。
    更早的配置列在 `docs/MAIN_RECORDS.md`(每次合并一行)。
    这些周期数以 EXP-066 的存储系统为前提:DRAMsim3 `DDR4_8Gb_x8_3200` 加 32 ns 固定非核延迟,核频 2 GHz。
 5. 小 LLC 检查(`scripts/llc_small_check.sh $PWD <baseline-sim/src 的绝对路径>`(必须用绝对路径)):默认 4 MiB LLC 在小测试里从不发生替换,所以脚本用 64 KiB LLC 构建两个模拟器,在会发生替换的程序上比较周期。
@@ -90,12 +92,12 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 - 周期 gate(`scripts/run_gate.sh` 配 `baseline.csv`,`scripts/run_gate_c.sh` 配 `baseline_c.csv`)是回归检查:凡是要保持时序的改动,
   每个程序的周期都必须完全一致。逐模块的 lockstep shadow 以及与原模块冻结副本的随机 differential(`tests/*_ref`、`<MOD>_SHADOW` 构建、`*_diff`)
   曾证明每个模块的重写正确,已于 2026-11-15(exp/tm-cleanup)删除;它们在那次提交之前的历史里。
-- 对照 function model 与 RTL:`TB_CHECK=1`(值比较,`scripts/check_run.sh`)、`TB_TRACE_COMMIT=1` 配 RTL 的 `SOC_TB_COMMIT`、`LSU_PIPE_EVT=1` 配 `SOC_TB_LSUEVT`(见 [ENV_VARS.md](ENV_VARS.md))。
+- 对照 function model 与 RTL:`TB_TRACE_COMMIT=1` 配 RTL 的 `SOC_TB_COMMIT`、`LSU_PIPE_EVT=1` 配 `SOC_TB_LSUEVT`(见 [ENV_VARS.md](ENV_VARS.md))。
 - 教训:测试覆盖不到许多 trap / S 态 / FTQ 满的路径,所以 lockstep 要配随机激励 harness。
 - 只按覆盖率删代码的做法被否决了(它曾把 DDR 写路径删掉);应优先重写加 differential 测试。
 
 ## 状态
-2026-11-03 的蒸馏数字(84k -> 43k 行、提速手段)在 `docs/history/`。当前状态:见 `docs/MAIN_RECORDS.md`(最新几行)以及 AI-Huma 仓库的 TODO / EXPLORATION。
+2026-11-03 的蒸馏数字(84k -> 43k 行、提速手段)在 d67b8f5 之前的 git 历史里。当前状态:见 `docs/MAIN_RECORDS.md`(最新几行)以及 AI-Huma 仓库的 TODO / EXPLORATION。
 蒸馏以来没动过:MemSubSystem 外设(PeripheralModel.h、MemPtwBlock.h;没有测试覆盖)、旧格式的 checkpoint 恢复。
 
 ## 常见坑
@@ -109,10 +111,9 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 - `addi rd, rs, 0`(rd、rs 为真实寄存器)在 Ren 里被改名消掉:rd 直接取 rs 的物理寄存器,不占 free-list 槽位,不产生 uop,
   ROB 项在 dispatch 时即完成。当没有任何 arch_RAT 项指向某物理寄存器时才释放它(`arch_cnt`,在 commit 时计数,
   因此 flush 时从不需要回滚计数器)。恢复机制不变:被消除的 move 不分配任何东西,所以 free-list
-  头部 checkpoint 与 `free_head_commit`(跳过被消除的 move)保持一致。
+  的分支 checkpoint 不受影响。
 - 计数器上界(`Ren::elim_refs_ok`):只有当 move 的源直接来自推测 RAT(同组内没有更老的指令写它),并且(指向它的推测 RAT 项数)+(同组内更老的有目的寄存器的指令数)+ 1 <= `CFG_MOVE_ELIM_REFS`
   (默认 7 = 3 位计数器)时才消除。move 提交后的体系结构状态等于它 rename 之后立刻的推测 RAT,所以体系结构计数不会超过上界。
-- `ME_CHECK=1`(运行期环境变量):每个周期检查 arch_cnt 等于指向各寄存器的 arch_RAT 项数,且没有物理寄存器泄漏;打印见到的最大引用数。
 - rv64:`addiw rd, rs, 0` 是符号扩展而不是 move,不消除。
 - 未处理:`add rd, rs, x0`(工具链不会生成压缩的 `c.mv`)。带目的寄存器的提交与 mispredict 在同一周期发生时,在 ME 模式下会断言
   (基线的 free-list 自检已把它视为不可达;gate、大程序、Linux 和 SPEC quick 里从未触发)。
@@ -138,10 +139,10 @@ rv32:FLEN 也是 64;`fld` / `fsd` 是 8 字节访存(LSU 的宽度辅助函数�
 - **检查。** `scripts/fp_check.sh <sim> <workdir>`:function model 的定向 FP 测试、trap/状态测试、编译器生成的 kernel 和 23 个官方 riscv-tests
   `rv64uf`/`rv64ud` 都跑到结尾(difftest Success,每条指令都提交);`tests/fp/fpmicro.c` 微基准显示配置的延迟(4 条相关 fadd.d:16 周期,
   8 条独立:4 周期 = 两个 FMA 流水都用上,相关 fdiv.d 20,fcvt.l.d + addi + fcvt.d.l 7)。小配置 `CFG_FPRF_NUM=36`、`CFG_FP_IQ_SIZE=8`、`CFG_FP_FMA_LAT=8` 下无死锁运行
-  (FP free-list 不变式每周期断言)。`TB_TRACE_PATCH=1` 打印模型打补丁回 function model 的每一次 CSR 读(FP 测试里为 0)。
+  (FP free-list 不变式每周期断言)。
 - **未做。** 串行化的 fcsr/frm 访问、FP 域的 move elimination、除定向测试外的 FS-off trap 覆盖、RTL、校准的延迟、用于调这些开关的 FP workload(PolyBench / SPECfp)、FP 消费者的 `MsData` taint(未建模)。
 
-### FP 寄存器堆端口研究(EXP-032,分支 `exp/fp-wb`)
+### FP 寄存器堆端口研究(EXP-032,只在分支 `exp/fp-wb`;main 上没有这些代码和变量)
 `FP_WB_PORTS=<n>`(环境变量,默认 2,0 = 不限):每周期 FP 单元(FMA、带 FP 目的的 MISC、FDIV、I2F)最多写 n 次 FP 寄存器。写周期在发射时已知
 (`issue + latency`),所以 `Isu::comb_issue` 在一张 busy 表里预留它(`back-end/include/FpStats.h`,类似 XiangShan 的 WbFuBusyTable;一个 `IssueQueue::grant_gate` 钩子),
 发现该周期已满的 uop 留在发射队列里(被 squash 的 uop 的预留不释放,略偏悲观)。FP load 通过 LSU 写,不受限制,只计数。退出时的统计 `[FP_PORTS]`:每周期 FU 写次数、每周期 FP load 写回次数、
@@ -151,5 +152,5 @@ FP 队列已发射 uop 每周期的 FP 读次数、每周期 FP store-data 读�
 
 main 只支持 rv64。`XLEN` 默认 64(Makefile、`include/config.h`),测试脚本默认 `riscv64 / rv64ima / lp64 / medany`,四个 Sv32
 分页测试(`baremetal/vm-*`)及其脚本、rv32 预编译 ELF 和旧 LSU 基线都已删除,`results/baseline/baseline.csv`、
-`baseline_nopf.csv`、`baseline_c.csv` 已在 rv64 上重新生成(62 / 62 / 67 个程序,全部 difftest Success;`fdoff`、`matmul_soft` 和 `string` 不属于
+`baseline_nopf.csv`、`baseline_c.csv` 已在 rv64 上重新生成(当时 62 / 62 / 67 个程序,现在 `baseline_c.csv` 是 68 个;全部 difftest Success;`fdoff`、`matmul_soft` 和 `string` 不属于
 gate)。`rv32-legacy` 分支保留之前的 main。上面各文档里引用的旧 rv32 周期数是历史数据。

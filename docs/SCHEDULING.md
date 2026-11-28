@@ -7,10 +7,10 @@
 `SimCpu::cycle()`（SimCpu.cpp）分三段：
 
 1. **拍头**：I-cache 端口寄存器（`icache_port_regs_seq`）、周期计数。
-2. **comb 阶段**：`// BEGIN GENERATED ... // END GENERATED` 之间的 48 行，每行是一个模块的一个 comb 阶段（`back.rob->comb_commit()`、`front.core->icache.comb_fetch()`……）。这一段由 `scripts/comb/gen_top_order.py` 从各模块的契约生成，**不要手改**。前端的 `FrontCore::comb()` 也是同样生成的。随后是 `back.pmu_sample()`。
+2. **comb 阶段**：`// BEGIN GENERATED ... // END GENERATED` 之间的 约 40 行，每行是一个模块的一个 comb 阶段（`back.rob->comb_commit()`、`front.core->icache.comb_fetch()`……）。这一段由 `scripts/comb/gen_top_order.py` 从各模块的契约生成，**不要手改**。前端的 `FrontCore::comb()` 也是同样生成的。随后是 `back.pmu_sample()`。
 3. **时钟沿**：各 top 的 `seq()`（`front.seq_core`、`b2f`、`f2b`、`back`、`csr`、`mem_subsystem`、`axi`）。
 
-comb 阶段只算本拍的输出和线信号；寄存器在 seq 里更新（写法见 README 的"代码风格与建模方式"）。
+comb 阶段只算本拍的输出和线信号；寄存器在 seq 里更新（写法见 README 的"建模方式"和"代码风格"两节）。
 
 ## 2. 被调度的前提：模块写法
 

@@ -1,7 +1,7 @@
 # trace-model
 
 AI-Huma 项目(function-model + trace-model + rtl)的时序模型与架构探索平台。
-它是 cycle-accurate、RTL 风格的乱序 RISC-V core 模型（`rv64gc` + `Sv39`，8 宽译码/提交、256 项 ROB / 256 项 INT PRF、块级 2-taken FTB+TAGE BPU、分级 LSU + L2 推测唤醒、L1I/L1D + 统一 L2 TLB/PWC、共享 SRRIP LLC + BOP/Bingo、DRAMsim3 DDR4-3200）。想法先在这里测量（周期、IPC、SPEC06 386 点、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。
+它是 cycle-accurate、RTL 风格的乱序 RISC-V core 模型（`rv64gc` + `Sv39`，8 宽译码/提交、256 项 ROB / 256 项 INT PRF、块级 2-taken、单套 2-Ahead FTB + ExBlockTage + ITT 的 BPU、分级 LSU + L2 推测唤醒、L1I/L1D + 统一 L2 TLB/PWC、Berti L1D 预取、共享 SRRIP LLC + BOP/Bingo、DRAMsim3 DDR4-3200）。想法先在这里测量（周期、IPC、SPEC06 386 点、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。
 
 模型不计算值。分支方向/目标、地址、store 数据和 CSR 写数据来自 trace bridge(`bridge/TraceBridge.*`)提供的 fact;
 bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(同级的 `function-model` 仓库,编成 `librefcpu`;
@@ -17,7 +17,7 @@ ISA：`rv64gc`（`XLEN=64`、`FP=1`、`RVC=1` 默认开启，与 RTL 一致）�
 ## 建模方式
 
 * **只算时序，不算值。** 指令的结果、分支方向和目标、访存地址、store 数据、CSR 写入值都是功能模型给出的事实（trace bridge）。
-  模型只决定"哪一拍发生什么"。例外是 RTL 的时序确实依赖、而事实给不出的值：访存推测时 load 读到的旧值（LSU_MS_DATA，
+  模型只决定"哪一拍发生什么"。例外是 RTL 的时序确实依赖、而事实给不出的值：访存推测时 load 读到的旧值（MsData，
   `back-end/include/MsData.h`），以及设备寄存器的值（外设模型，`IoBacking`）。
 * **形状照着 RTL。** 模块和 RTL 的模块一一对应，信号有声明的位宽（`wire<N>` / `reg<N>`）；合入 main 时 RTL 必须逐程序复现本模型的周期数。
   整理代码时周期必须完全不变（门禁、FPR、TB / LSU 逐拍轨迹、Linux 检查点和 Linux 窗口逐字节比较）。
@@ -36,7 +36,7 @@ ISA：`rv64gc`（`XLEN=64`、`FP=1`、`RVC=1` 默认开启，与 RTL 一致）�
   seq 用这些线信号和本拍输入原地改寄存器。D-cache、MSHR、写缓冲、PTW、LSU（`pcur_` / `pnxt`）和 FrontControl
   仍是 q / d 两份，因为它们的 d 在同一拍里被多个步骤读写；BPU 的寄存器在 `comb_front` 里原地写（这一拍之后没有阶段再读它）。
 * **每拍默认值只清 valid / 使能位**，其它字段只在 valid 下读；写 valid 的一方写满整个条目。
-* **没有文件级的可变状态**，例外和它们为什么顺序安全列在 docs/SCHEDULING.md 第 5 节；环境变量只经 `sim_env()` 读。
+* **没有文件级的可变状态**，例外和它们为什么顺序安全列在 docs/SCHEDULING.md 第 5 节；运行与 RTL 对照用的环境变量经 `include/env.h` 的 `sim_env()` 读，设计空间参数和调试打印在用到的地方就地读（都列在 docs/ENV_VARS.md）。
 * **命名**：类型 CamelCase，函数和变量 snake_case，comb 阶段叫 `comb_<做什么>`，时钟沿叫 `seq`，辅助函数按它算什么命名。
 * **错误**：模型不变量用 `Assert` / `fatal`；代码注释用英文，项目文档用中文；不留注释掉的代码。
 
@@ -49,15 +49,15 @@ ISA：`rv64gc`（`XLEN=64`、`FP=1`、`RVC=1` 默认开启，与 RTL 一致）�
 | [docs/PROJECT.md](docs/PROJECT.md) | 架构、配置开关(`include/config.h`)、gate、验证手段、常见坑 |
 | [docs/SCHEDULING.md](docs/SCHEDULING.md) | 一拍的调度：模块契约、自动生成的 `SimCpu::cycle()`、改了模块之后怎么做、工具看不见的共享状态 |
 | [docs/STYLE.md](docs/STYLE.md) | 代码风格的完整规则 |
-| [docs/ENV_VARS.md](docs/ENV_VARS.md) | 全部运行期环境变量及默认值（默认配置 = RTL 配置，与 RTL 比周期不需要任何环境变量） |
-| [docs/LSU_PIPE.md](docs/LSU_PIPE.md), [docs/LSU_PIPE_IPC.md](docs/LSU_PIPE_IPC.md) | 分级 LSU：规格、近似、结果、IPC 研究 |
+| [docs/ENV_VARS.md](docs/ENV_VARS.md) | 运行期环境变量及默认值：运行与 RTL 对照、设计空间参数、调试打印三类（默认配置 = RTL 配置，与 RTL 比周期不需要任何环境变量） |
+| [docs/archive/LSU_PIPE.md](docs/archive/LSU_PIPE.md), [docs/archive/LSU_PIPE_IPC.md](docs/archive/LSU_PIPE_IPC.md) | 分级 LSU 的早期规格与 IPC 研究（历史，已归档；现状以代码和 `rtl/docs/modules/lsu.md` 为准） |
 | [front-end/](front-end/), [axi-interconnect-kit/](axi-interconnect-kit/) | 前端编码规范，vendored 的 AXI/LLC/DDR kit |
 
 ## 构建
 
 需要 C++20 编译器、zlib,以及与本仓库同级的 `function-model` 仓库(`function-model` 符号链接)。DRAMsim3 是 git
 submodule `third_party/DRAMsim3`(`git submodule update --init third_party/DRAMsim3`);Makefile 把它编进
-`build_dramsim3/libdramsim3.a`(`gmake DS3=0` 改用旧的固定延迟 SimDDR)。
+`build_dramsim3/libdramsim3.a`(固定延迟的旧 SimDDR 已删除)。
 
 rv64(main 上唯一的配置;rv32 在分支 `rv32-legacy`):
 
@@ -71,7 +71,7 @@ function-model(`librefcpu`)由 Makefile 自己构建:取 `../function-model` 仓
 (rtl 的 `scripts/env.sh` 里同名变量一起改)。`REFCPU_LIB` / `REFCPU_INC` 仍可显式指定(服务器上的静态构建),这时由使用者保证配置一致。
 
 改过编译选项后用干净的 `BUILD_DIR`。配置宏(`CFG_*`,见 `include/config.h`)用
-`gmake EXTRA_CXXFLAGS="-DCFG_...=..." BUILD_DIR=build_x` 覆盖。核频:`gmake CPU_FREQ_MHZ=...` 或环境变量 `CPU_FREQ_MHZ`。
+`gmake EXTRA_CXXFLAGS="-DCFG_...=..." BUILD_DIR=build_x` 覆盖。核频:`gmake CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。其它 Makefile 变量:`DEBUG=1`(调试构建)、`FM_GIT` / `FM_REV`(function-model 的来源与固定版本)、`SOFTFLOAT_LIB`、`DS3_DIR` / `DS3_LIB`(用别处构建好的 DRAMsim3)。
 
 ## 运行
 
@@ -91,14 +91,15 @@ scripts/build_tests.sh . build/tests                   # Homebrew LLVM,riscv64;�
 bash scripts/run_gate.sh build/simulator results/gate  # 并行;通过 = 周期数等于 results/baseline/baseline.csv
 ```
 
-`scripts/run_gate.sh` 接受模拟器、输出目录和可选的任务数(默认 8;本地最多用 4),任何失败都以非零退出;`BASELINE=<csv>` 选择另一个基线。`scripts/run_gate_on.sh <sim> <out> . [jobs]` 只检查 difftest Success(用于改变时序的配置),`scripts/check_run.sh`
-以 `TB_CHECK=1` 运行程序,`scripts/gate.sh` 把一组二进制的结果跑进 csv,`scripts/compare.sh` 比较两个结果目录。细节(旧设计回归开关、大程序周期数、小 LLC 检查、lockstep shadow 与 differential 测试):
+`scripts/run_gate.sh` 接受模拟器、输出目录和可选的任务数(默认 8;本地最多用 4),任何失败都以非零退出;`BASELINE=<csv>` 选择另一个基线。`scripts/run_gate_on.sh <sim> <out> . [jobs]` 只检查 difftest Success(用于改变时序的配置),`scripts/gate.sh` 把一组二进制的结果跑进 csv,`scripts/compare.sh` 比较两个结果目录。关预取门禁:`PF_ENABLE=0 BASELINE=results/baseline/baseline_nopf.csv bash scripts/run_gate.sh build/simulator results/gate_nopf`。
+有意的配置变更合入 main 时重写基线:`scripts/write_baseline.sh <sim> <新目录> results/baseline/baseline.csv`(关预取版前面加 `PF_ENABLE=0`),C 基线用 `run_gate_c.sh` 加 `WRITE=<csv>`。
+细节(大程序周期数、小 LLC 检查):
 [docs/PROJECT.md](docs/PROJECT.md)。
 
 ### C 扩展(`RVC=1`,EXP-038)
 
 `RVC=1`(2026-11-19 起默认,与 RTL 一致)让前端按 2 字节位置取指(每 32 字节块 16 个槽)并接受 16 位压缩指令;`RVC=0` 是旧的 4 字节前端,
-即使程序里没有压缩指令周期也不同。它需要用相同的 `XLEN`、`FP`、`RVC` 从 `function-model` 构建的 `librefcpu.a`(`make FP=1 RVC=1 librefcpu.a`)。
+即使程序里没有压缩指令周期也不同。它需要用相同的 `XLEN`、`FP`、`RVC` 构建的 `librefcpu`,Makefile 按 `FM_REV` 自动构建(见上面构建一节)。
 `results/baseline/baseline.csv`、`baseline_nopf.csv` 是 RVC=1 构建在 `build_tests.sh` 程序(rv64ima,不含压缩指令)上的周期,`baseline_c.csv` 是 C 编译的程序。
 
 ```bash
@@ -109,7 +110,6 @@ bash scripts/run_gate_c.sh build_rvc/simulator results/gate_c        # 周期数
 
 设计(XiangShan 风格,见顶层仓库 `docs/EXPLORATION.md` 的 EXP-038):逐槽预解码并做 RVC 展开,指令起点来自两条
 链(`start_a` / `start_b`),由上一组的"最后半字"进位选择,带空洞的有效槽掩码,每条指令向后端传 `is_rvc`。
-`RVC_DBG=1` / `BPU_OVR_DBG=1` 打印预解码 flush / uBTB 覆盖的诊断信息。
 
 ## 与其他仓库的关系
 
@@ -121,5 +121,5 @@ bash scripts/run_gate_c.sh build_rvc/simulator results/gate_c        # 周期数
 ## 来源
 
 从 tututugege/simulator 的 2f31e8d 分叉(`baseline.lock`),2026-11-04 蒸馏成与原模型周期完全一致的 trace-driven 模型
-(`docs/history/`);此后模型是我们自己的设计。上游 README、原(execution-driven)模块的设计文档、上游 CI 与 review 工作流、SPEC 打分脚本和 vendored 的 riscv-tests
+(当时的计划与步骤文档在 d67b8f5 之前的 git 历史里);此后模型是我们自己的设计。上游 README、原(execution-driven)模块的设计文档、上游 CI 与 review 工作流、SPEC 打分脚本和 vendored 的 riscv-tests
 副本都已于 2026-11-04 删除;它们保留在 git 历史里。
