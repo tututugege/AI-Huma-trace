@@ -36,8 +36,8 @@ constexpr int RP_MAX = 4;              // replay registers (runtime value 1..4, 
 constexpr int DRAIN_MAX = STA;         // store drain ports at most (runtime value CFG_LSU_PIPE_DRAIN / LSU_PIPE_DRAIN, <= STA)
 constexpr int RETIRE_PORTS = 4;        // STQ head entries freed per cycle
 constexpr int EPOCH_W = 4;             // per-LDQ-entry request epoch (stale-response filter), never reset
-constexpr int RWAIT_W = 3;             // replay countdown (0..LSU_PEPLAY_WAIT_CYCLES)
-static_assert(LSU_PEPLAY_WAIT_CYCLES < (1 << RWAIT_W), "replay countdown width");
+constexpr int RWAIT_W = 3;             // replay countdown (0..LSU_REPLAY_WAIT_CYCLES)
+static_assert(LSU_REPLAY_WAIT_CYCLES < (1 << RWAIT_W), "replay countdown width");
 static_assert(LDQ_SIZE <= 64 && STQ_SIZE <= 128, "LDQ 64-bit masks, STQ 128-bit masks");
 
 // LDQ entry state (4 bits)

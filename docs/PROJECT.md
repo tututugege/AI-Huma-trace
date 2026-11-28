@@ -22,7 +22,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 指令/PTE/LLC 读数据来自 pmem。
 
 当前微架构(`include/config.h` 与 `front-end/BPU/*.h` 的默认值;RTL 包取相同的值;2026-11-28 对着代码核对):
-- 前端(`front-end/`):16 槽(32 B,RVC=1)按块取指,同页跨行时第二行由 I-cache B 口同拍读出(同页 2-Fetch,EXP-070;EXP-051 的 2-taken 双块融合自 EXP-070 起不再产生,残留代码已于 2026-11-29 删除);**单套 2-Ahead BPU**(`front-end/BPU/BpuFtb.h` / `BPU_pipe.h` / `BpuSc.h`,RTL 描述 `rtl/docs/modules/bpu.md`):
+- 前端(`front-end/`):16 槽(32 B,RVC=1)按块取指,同页跨行时第二行由 I-cache B 口同拍读出(同页 2-Fetch,EXP-070;EXP-051 的 2-taken 双块融合自 EXP-070 起不再产生,残留代码已于 2026-11-29 删除);**单套 3-block ahead BPU**(`front-end/BPU/BpuFtb.h` / `BPU_pipe.h` / `BpuSc.h`,RTL 描述 `rtl/docs/modules/bpu.md`):
   S0 uFTB 256 项(`FTB_S0_N`,64 组 × 4 路,触发器)→ S1 主 FTB 4096 项(`FTB_S1_N`,1024 组 × 4 路,2-bank 1RW)→ S2 选择与快速覆盖(`MAIN_LAT` 2),
   方向由 2 路 6 表 Ahead ExBlockTage(`EX_TN` 6、`EX_TAGE_N` 4096)给出,间接跳转由 4 表 × 512 的 Ahead ITT(`FTB_ITT_N`)给出;全局历史环 `HR_BITS` 256 位,`brq` 16(`FTB_BRQ_N`)、`ftb_rec` 512(`FTB_REC_N`)、PTAB 检查点 64(`PQ`)。
   FTQ 64 项(`FTQ_SIZE`)、指令 FIFO 16 项(`INSTRUCTION_FIFO_SIZE`)、pre-IDU buffer 64(`CFG_IBUF_SIZE`);
@@ -81,7 +81,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 4. 大程序(源码和二进制在 `AI-Huma/rtl/programs/big`;clang + 桩 libc 头文件;缩短版构建自 2026-11-04 起固定为标准)。**当前默认值(2026-11-28,EXP-073 后端五墙合一时序切分;`docs/MAIN_RECORDS.md`):**
    dhrystone 64 次 102,117 (IPC 2.530);coremark 2 次迭代 280,555 (IPC 2.252);memory-stress-small 311,806 (IPC 3.363)。
    上一版 EXP-072(2026-11-28):dhrystone 93,749 (2.756);coremark 267,717 (2.360);memory-stress-small 310,480 (3.378);更早 EXP-070(2026-11-27):dhrystone 93,928 (2.751);coremark 267,370 (2.363);memory-stress-small 310,550 (3.377);更早 EXP-069(2026-11-26):dhrystone 88,338 (2.925);coremark 206,578 (3.059);memory-stress-small 312,146 (3.360)。
-   exp/fe-2ahead(2026-11-28,单套 2-Ahead BPU,trace-model bfb47f6,与 `rtl/scripts/ref_cycles.txt` 一致):dhrystone 101,277;coremark 285,752;memory-stress-small 311,812。
+   exp/fe-2ahead(2026-11-28,单套 3-block ahead BPU,trace-model bfb47f6,与 `rtl/scripts/ref_cycles.txt` 一致):dhrystone 101,277;coremark 285,752;memory-stress-small 311,812。
    更早的配置列在 `docs/MAIN_RECORDS.md`(每次合并一行)。
    这些周期数以 EXP-066 的存储系统为前提:DRAMsim3 `DDR4_8Gb_x8_3200` 加 32 ns 固定非核延迟,核频 2 GHz。
 5. 小 LLC 检查(`scripts/llc_small_check.sh $PWD <baseline-sim/src 的绝对路径>`(必须用绝对路径)):默认 4 MiB LLC 在小测试里从不发生替换,所以脚本用 64 KiB LLC 构建两个模拟器,在会发生替换的程序上比较周期。
