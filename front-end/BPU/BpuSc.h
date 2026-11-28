@@ -1,11 +1,8 @@
 #pragma once
-// Hardware-faithful Stage 2 6-table Long-History Block-TAGE (Clean BPU v11: Plan A).
-//   - Deep Multi-Bank 1RW SRAMs (ZERO T0 read ports):
-//     * u_ftb1:    2-Bank 1RW (512-deep x 4w -> 3 x 512x72 macros/way = 24 macros total)
-//     * u_s2_tage: 6 tables x 8-Bank 1RW (512x64b -> 512x72 macros = 48 macros) + 4-Bank Base (1024x8b)
-//     * u_s2_itt:  3 tables x 2-Bank 1RW (128x52b -> 128x64 macros)
-//     * u_aftb:    2-Bank 1RW (128x8w), u_atage: 4 tables x 2-Bank 1RW (512x60b), u_aitt: 3 tables x 2-Bank 1RW
-//   - Unified single folded-history engine ex_fh[3][6] (lengths {5, 11, 22, 44, 89, 178}); NO StatCorrector / IMLI / 2-Ahead B.
+// 6-table long-history block TAGE (ExBlockTage), used as the 2-way 2-Ahead direction predictor of the single-set BPU
+// (u_ah_ex_tage; rtl/docs/modules/bpu.md), and the shared 1RW bank geometry.
+//   - u_ftb1: 2-bank 1RW Main FTB; u_ah_ex_tage / u_aitt: multi-bank 1RW, zero T0 read (meta + WRBypass)
+//   - Unified single folded-history engine ex_fh[3][6] (lengths {5, 11, 22, 44, 89, 178}).
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -14,15 +11,12 @@
 
 namespace bpuf {
 
-// Deep-macro 1RW bank geometry (single-block 1-Taken -> ZERO intra-cycle A-vs-B conflicts!)
-constexpr int BPU_FTB1_BANKS    = 2;  // 2-Bank 1RW (512-deep per bank -> 512x72 macros)
-constexpr int BPU_S2_BASE_BANKS = 4;  // 4-Bank 1RW (1024x8b -> 2 x 512x8 macros)
-constexpr int BPU_S2_TAGE_BANKS = 8;  // 8-Bank 1RW (512-deep per bank -> 512x72 macros)
-constexpr int BPU_ITT_BANKS     = 2;  // 2-Bank 1RW (128x52 macros)
-constexpr int BPU_AH1_BANKS     = 2;  // 2-Bank 1RW (aftb 128-deep, atage 512-deep, aitt 128-deep)
+// 1RW bank geometry
+constexpr int BPU_FTB1_BANKS    = 2;  // Main FTB: 2-bank 1RW (512-deep per bank -> 512x72 macros)
+constexpr int BPU_S2_TAGE_BANKS = 8;  // ExBlockTage default bank count (the 2-Ahead instance passes its own)
+constexpr int BPU_AH1_BANKS     = 2;  // Ahead ITT: 2-bank 1RW
 
 inline uint32_t s2_bank_of_w(uint32_t w)  { return (w ^ (w >> 10)) & uint32_t(BPU_FTB1_BANKS - 1); }
-inline uint32_t ah1_bank_of_w(uint32_t w) { return (w ^ (w >> 8))  & uint32_t(BPU_AH1_BANKS - 1); }
 
 // 38-bit Sv39 VA target compression (stores pc[38:1], sign-extends bit 38 to [63:39], bit 0 = 0)
 inline uint64_t sv39_va_roundtrip(uint64_t pc) {
@@ -50,52 +44,6 @@ struct ExTageIdx {
   uint16_t tag[EX_TN] = {};
 };
 
-inline ExTageIdx make_ex_tage_index(uint32_t w, const uint16_t ex_fh[EX_FH_K][EX_TN]) {
-  ExTageIdx ix;
-  ix.w = w;
-  ix.base_idx = (w ^ (w >> 12)) & uint32_t(EX_TAGE_BASE_N - 1);
-  for (int t = 0; t < EX_TN; t++) {
-    ix.idx[t] = (w ^ (w >> 11) ^ uint32_t(ex_fh[0][t])) & uint32_t(EX_TAGE_N - 1);
-    ix.tag[t] = static_cast<uint16_t>((w ^ (w >> 11) ^ uint32_t(ex_fh[1][t]) ^ (uint32_t(ex_fh[2][t]) << 1)) & EX_TAGE_TAG_MASK);
-  }
-  return ix;
-}
-
-// Tiny 8-entry FF WRBypass for TAGE counters (eliminates T0 SRAM reads!)
-inline int cfg_env_int(const char *name, int def) {
-  const char *v = std::getenv(name);
-  return (v && *v) ? std::atoi(v) : def;
-}
-inline int cfg_fe_ah_mode() { static const int v = cfg_env_int("FE_AH_MODE", 3); return v; }
-inline bool cfg_fe_single_pred() { static const bool v = cfg_env_int("FE_SINGLE_PRED", 0) != 0; return v; }
-inline bool cfg_fe_bpu_s3() { static const bool v = cfg_env_int("FE_BPU_S3", 0) != 0; return v; }
-inline bool cfg_fe_ah_ex_tage() { static const bool v = cfg_env_int("FE_AH_EX_TAGE", 0) != 0; return v; }
-inline int cfg_fe_aftb_n() { static const int v = cfg_env_int("FE_AFTB_N", 2048); return v; }
-inline int cfg_fe_aftb_w() { static const int v = cfg_env_int("FE_AFTB_W", 8); return v; }
-inline int cfg_fe_uftb_n() { static const int v = cfg_env_int("FE_UFTB_N", 256); return v; }
-inline int cfg_fe_itt_cfg() { static const int v = cfg_env_int("FE_ITT_CFG", 1); return v; }
-inline int cfg_fe_train_lat() { static const int v = cfg_env_int("FE_TRAIN_LAT", 1); return v; }
-inline bool cfg_fe_no_wrb() { static const bool v = cfg_env_int("FE_NO_WRB", 0) != 0; return v; }
-inline int cfg_fe_pred_arch() { static const int v = cfg_env_int("FE_PRED_ARCH", 2); return v; }
-inline bool cfg_fe_fast_ovr() { static const bool v = cfg_env_int("FE_FAST_OVR", 1) != 0; return v; }
-inline bool cfg_fe_ah_cur_tag() { static const bool v = cfg_env_int("FE_AH_CUR_TAG", 1) != 0; return v; }
-inline int cfg_fe_s2_sup_tage() { static const int v = cfg_env_int("FE_S2_SUP_TAGE", 0); return v; }
-inline bool cfg_fe_ah_self0() { static const bool v = cfg_env_int("FE_AH_SELF0", 1) != 0; return v; }
-inline int cfg_fe_ah_ways() { static const int v = (cfg_env_int("FE_AH_WAYS", 2) >= 2) ? 2 : 1; return v; }
-inline bool cfg_fe_ah_sec_tag() { static const bool v = cfg_env_int("FE_AH_SEC_TAG", 1) != 0; return v; }
-inline bool cfg_fe_uftb_fast_fill() { static const bool v = cfg_env_int("FE_UFTB_FAST_FILL", 1) != 0; return v; }
-inline uint8_t cfg_fe_sup_tbl_mask() {
-  const int m = cfg_fe_s2_sup_tage();
-  if (m == 1) return 0x05u;  // {T0, T2}: 2 x 1K
-  if (m == 2) return 0x0au;  // {T1, T3}: 2 x 2K
-  if (m == 3) return 0x15u;  // {T0, T2, T4}: 3 x 1K
-  return 0x3fu;
-}
-inline int cfg_fe_atage_n() {
-  static const int v = cfg_env_int("FE_ATAGE_N", (cfg_fe_ah_ex_tage() || cfg_fe_pred_arch() == 2) ? EX_TAGE_N : 1024);
-  return v;
-}
-
 inline ExTageIdx make_ahead_ex_tage_index(uint64_t key_base, uint64_t cur_base,
                                           const uint16_t ex_fh[EX_FH_K][EX_TN],
                                           int sets = EX_TAGE_N,
@@ -106,8 +54,8 @@ inline ExTageIdx make_ahead_ex_tage_index(uint64_t key_base, uint64_t cur_base,
   const uint32_t wk = static_cast<uint32_t>(key_base >> 1);
   const uint32_t wc = static_cast<uint32_t>(cur_base >> 1);
   const uint32_t m = static_cast<uint32_t>(sets - 1);
-  const uint16_t (*tfh)[EX_TN] = (cfg_fe_ah_cur_tag() && tag_ex_fh != nullptr) ? tag_ex_fh : ex_fh;
-  const uint32_t sec = (!is_self0 && cfg_fe_ah_sec_tag() && prev_base != 0)
+  const uint16_t (*tfh)[EX_TN] = (tag_ex_fh != nullptr) ? tag_ex_fh : ex_fh;
+  const uint32_t sec = (!is_self0 && prev_base != 0)
                            ? (static_cast<uint32_t>(prev_base >> 1) ^ static_cast<uint32_t>(prev_base >> 7))
                            : 0u;
   const uint32_t self_xor = is_self0 ? 0x555u : 0u;
@@ -137,7 +85,6 @@ struct TageWrBypass {
     ptr = 0;
   }
   bool lookup(uint8_t tbl, uint8_t sl, uint16_t idx, uint8_t &cnt_out, uint8_t &u_out) const {
-    if (cfg_fe_no_wrb()) return false;
     for (int i = 0; i < BPU_WRB_N; i++) {
       if (e[i].valid && e[i].tbl == tbl && e[i].sl == sl && e[i].idx == idx) {
         cnt_out = e[i].cnt;
@@ -148,7 +95,6 @@ struct TageWrBypass {
     return false;
   }
   void insert(uint8_t tbl, uint8_t sl, uint16_t idx, uint8_t cnt, uint8_t u) {
-    if (cfg_fe_no_wrb()) return;
     for (int i = 0; i < BPU_WRB_N; i++) {
       if (e[i].valid && e[i].tbl == tbl && e[i].sl == sl && e[i].idx == idx) {
         e[i].cnt = cnt;
