@@ -12,7 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 
-// The four FIFOs of the front end. The fetch-address FIFO (addresses, FE_PAIR second blocks, BPU_PIPE ages) and the
+// The four FIFOs of the front end. The fetch-address FIFO (addresses, BPU_PIPE ages) and the
 // three entry FIFOs of the front end (instruction FIFO, PTAB, front-to-back FIFO): one registered ring of N entries, one push
 // and one pop per cycle; a read of an empty FIFO in the cycle of a write returns the written entry (bypass); reset / refetch empty it.
 // read() (first: clear / pop, the head out) and write() (push) fill the cycle's request from the registered read data and
@@ -35,17 +35,6 @@ struct InstFifo {
       o.start_a[i] = e.start_a[i]; o.start_b[i] = e.start_b[i]; o.raw16[i] = e.raw16[i];
     }
     o.up16 = e.up16; o.up_ok = e.up_ok; o.seq_next_pc = e.seq_next_pc;
-    o.has_alt_a = e.has_alt_a;
-    if (e.has_alt_a) {
-      for (int i = 0; i < FETCH_WIDTH; i++) {
-        o.alt_instructions[i] = e.alt_instructions[i]; o.alt_pc[i] = e.alt_pc[i];
-        o.alt_page_fault_inst[i] = e.alt_page_fault_inst[i]; o.alt_inst_valid[i] = e.alt_inst_valid[i];
-        o.alt_predecode_type[i] = e.alt_predecode_type[i]; o.alt_predecode_target_address[i] = e.alt_predecode_target_address[i];
-        o.alt_is_rvc[i] = e.alt_is_rvc[i]; o.alt_start_a[i] = e.alt_start_a[i];
-        o.alt_start_b[i] = e.alt_start_b[i]; o.alt_raw16[i] = e.alt_raw16[i];
-      }
-      o.alt_up16 = e.alt_up16; o.alt_up_ok = e.alt_up_ok; o.alt_seq_next_pc = e.alt_seq_next_pc;
-    }
     o.FIFO_valid = true;
   }
 };

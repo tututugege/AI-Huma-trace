@@ -4,7 +4,7 @@
 
 // Front end -> back end (the RTL's core_front2back.sv): the fetch group the back end gets this cycle. When the front
 // end may deliver (can_read: the back end did not stall last cycle, or a redirect is pending) it is the front end's
-// output cut after the first predicted-taken instruction (FE_PAIR: a second block may follow it); otherwise the group
+// output cut after the first predicted-taken instruction; otherwise the group
 // held from the cycle the back end stalled. The front end's commit credits go through every cycle. The hold register:
 // when the back end stalls without a redirect, the group it saw minus the lanes it took.
 // Comb phases in its own ports (SimCpu::init binds them):
