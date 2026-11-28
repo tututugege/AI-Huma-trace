@@ -81,25 +81,16 @@ struct PredMetaT {
   }
 };using PredMeta = PredMetaT<FETCH_WIDTH>;
 
-// FE_PAIR: a fetch entry may carry a second fetch block that is read in the same cycle (fetch across a predicted-taken branch).
-struct FetchPair {
-  bool valid = false;
-  pc_t addr2 = 0;
-  uint8_t a_len = 0, b_len = 0;
-};
-
 // Unified FTQ-64 frontend write requests (applied in PreIduQueue::seq() at the clock edge)
 struct FtqFrontS0Req {
   wire<1> wr_en = false;
   fetch_addr_t addr = 0;
-  FetchPair pair{};
   uint8_t drop_tail_n = 0;
   wire<1> ifu_pop = false;
 };
 
 struct FtqFrontS2Req {
   wire<1> wr_en = false;
-  wire<1> is_pair = false;
   pc_t slot_pc[FETCH_WIDTH] = {};
   wire<1> pred_dir[FETCH_WIDTH] = {};
   fetch_addr_t next_pc = 0;
@@ -114,7 +105,6 @@ struct FtqFrontPdReq {
   wire<1> is_rvc[FETCH_WIDTH] = {};
   wire<1> pred_dir[FETCH_WIDTH] = {};
   fetch_addr_t next_pc = 0;
-  uint8_t nslots = 0;
 };
 
 

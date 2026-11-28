@@ -145,7 +145,6 @@ void FrontControl::enables() {
     const FTQEntry &e = ftq->ifu_head();
     out.fetch_addr_head.read_valid = true;
     out.fetch_addr_head.fetch_address = e.fetch_addr;
-    out.fetch_addr_head.pair = e.fetch_pair;
   }
   out.f2b_read_enable = in.in->ctrl.fifo_read_enable;
   out.fifo_read_enable = out.f2b_read_enable && !in.rd->q.fifo_empty && ftq && !ftq->s2_empty() &&
@@ -170,13 +169,13 @@ void FrontControl::finish() {
 
   out.front_state.valid = true;
   const ICacheOut &ic_last = predecode_flush ? ic_k : ic_out;   // the I-cache's outputs of its last step
-  {   // FE_PAIR: remember the second block of the ICache request that is still in flight
-    bool nv = in.rd->q.pend_valid; fetch_addr_t na = in.rd->q.pend_addr; FetchPair np = in.rd->q.pend_pair;
+  {   // remember the ICache request that is still in flight (it still needs an inst_fifo slot)
+    bool nv = in.rd->q.pend_valid; fetch_addr_t na = in.rd->q.pend_addr;
     const bool head_done = ic_last.icache_read_complete && fetch_addr_head.read_valid && fetch_addr_head.fetch_address == ic_last.fetch_pc;
     if (ic_last.icache_read_complete && nv && in.rd->q.pend_addr == ic_last.fetch_pc) nv = false;
-    if (fetch_addr_head.read_valid && !head_done) { nv = true; na = fetch_addr_head.fetch_address; np = fetch_addr_head.pair; }
+    if (fetch_addr_head.read_valid && !head_done) { nv = true; na = fetch_addr_head.fetch_address; }
     if (out.global_refetch || out.global_reset) nv = false;
-    out.front_state.d.pend_valid = nv; out.front_state.d.pend_addr = na; out.front_state.d.pend_pair = np;
+    out.front_state.d.pend_valid = nv; out.front_state.d.pend_addr = na;
   }
   {   // RVC=1 last-half state
     bool nv = lh_updated ? lh_new_valid : in.rd->q.lh_valid;
@@ -212,23 +211,16 @@ void FrontControl::finish() {
   if (bpu_output.icache_read_valid && bpu_can_run && !out.global_reset) {
     fo.ftq_s0.wr_en = true;
     fo.ftq_s0.addr = bpu_output.fetch_address;
-    if (bpu_output.pair_valid) {
-      fo.ftq_s0.pair.valid = true;
-      fo.ftq_s0.pair.addr2 = bpu_output.pair_addr2;
-      fo.ftq_s0.pair.a_len = bpu_output.pair_a_len;
-      fo.ftq_s0.pair.b_len = bpu_output.pair_b_len;
-    }
   }
   fo.ftq_s0.ifu_pop = out.fetch_addr_read_enable;
 
   // Unified FTQ-64 S2 fill (prediction + ftq_meta written once at s2_ptr)
   if (out.s2_wr_en) {
     fo.ftq_s2.wr_en = true;
-    fo.ftq_s2.is_pair = bpu_output.ptab_pcs_valid;
     fo.ftq_s2.next_pc = bpu_output.predict_next_fetch_address;
     for (int i = 0; i < FETCH_WIDTH; i++) {
       fo.ftq_s2.pred_dir[i] = bpu_output.out_pred_dir[i];
-      fo.ftq_s2.slot_pc[i] = bpu_output.ptab_pcs_valid ? bpu_output.out_pred_pc[i] : bpu_output.out_pred_base_pc + (i * SLOT_BYTES);
+      fo.ftq_s2.slot_pc[i] = bpu_output.out_pred_base_pc + (i * SLOT_BYTES);
     }
     fo.ftq_s2.meta = bpu_output.meta;
     fo.ftq_s2.meta.mask();
@@ -240,14 +232,7 @@ void FrontControl::finish() {
     bool no_taken = true;
     int nslots = 0;
     for (int i = 0; i < FETCH_WIDTH; i++) {
-      const bool raw_v = fifo_head.inst_valid[i] && i < int(checker_out.keep_n);
-      const bool prev_raw_v = (i > 0) && fifo_head.inst_valid[i - 1] && (i - 1) < int(checker_out.keep_n);
-      if (i > 0 && !no_taken && prev_raw_v && raw_v &&
-          grp_ptab.predict_base_pc[i] != grp_ptab.predict_base_pc[i - 1] + ilen_of(fifo_head.is_rvc[i - 1]) &&
-          checker_out.predict_dir_corrected[i - 1]) {
-        no_taken = true;
-      }
-      const bool v = no_taken && raw_v;
+      const bool v = no_taken && fifo_head.inst_valid[i];
       if (v && checker_out.predict_dir_corrected[i]) no_taken = false;
       fo.inst_valid[i] = v;
       fo.instructions[i] = fifo_head.instructions[i];
@@ -269,7 +254,6 @@ void FrontControl::finish() {
     fo.ftq_pd.flush = predecode_flush;
     fo.ftq_pd.empty_blk = (nslots == 0);
     fo.ftq_pd.next_pc = checker_out.predict_next_fetch_address_corrected;
-    fo.ftq_pd.nslots = static_cast<uint8_t>(nslots);
   }
 
   fo.commit_stall = bpu_output.update_queue_full;
@@ -321,23 +305,20 @@ void ICacheTop::comb_invalidate() {
 
 // ---- the instruction FIFO port (front-end/front_fifo_ports.h) ----
 
-// The head of the instruction FIFO as the checker sees it: FE_PAIR keeps only the slots that agree with the Unified FTQ
-// pd_ptr entry; RVC=1 joins the carried half of a straddling instruction (rvc_head_fix).
+// The head of the instruction FIFO as the checker sees it: only the slots that agree with the Unified FTQ pd_ptr entry
+// are kept; RVC=1 joins the carried half of a straddling instruction (rvc_head_fix).
 void InstPort::comb_read() {
   const bool global_reset = *in.global_reset, global_refetch = *in.global_refetch;
   out.fifo_in = {};
   out.fifo_rd = in.rd->fifo_rd_snapshot;
   out.fifo_head = {};
   out.fifo_req.clear_fifo = out.fifo_req.push_en = out.fifo_req.pop_en = false;
-  out.multi = false;
-  for (int i = 0; i < FETCH_WIDTH; i++) out.grp_in_range[i] = out.grp_seg_first[i] = false;
   out.rvc_n = 0;
   out.rvc_straddle = false;
   out.carry_low = 0;
   out.grp_ptab = {};
   if (ftq && !ftq->s2_empty()) {
     const FTQEntry &pe = ftq->pd_head();
-    out.grp_ptab.is_pair = pe.s2_is_pair;
     out.grp_ptab.predict_next_fetch_address = pe.next_pc;
     for (int i = 0; i < FETCH_WIDTH; i++) {
       out.grp_ptab.predict_dir[i] = pe.pred_taken_mask[i];
@@ -351,24 +332,6 @@ void InstPort::comb_read() {
   out.fifo_in.read_enable = *in.fifo_read_enable;
   fifo->read(out.fifo_in, out.fifo_rd, out.fifo_head, out.fifo_req);
   if (*in.fifo_read_enable) {
-    // S2-confirmed A/B mux: if S2 overrode A (d.pair=false), restore intact block A instead of cutting A at a_len
-    if (out.fifo_head.has_alt_a && !out.grp_ptab.is_pair) {
-      for (int i = 0; i < FETCH_WIDTH; i++) {
-        out.fifo_head.instructions[i] = out.fifo_head.alt_instructions[i];
-        out.fifo_head.pc[i] = out.fifo_head.alt_pc[i];
-        out.fifo_head.page_fault_inst[i] = out.fifo_head.alt_page_fault_inst[i];
-        out.fifo_head.inst_valid[i] = out.fifo_head.alt_inst_valid[i];
-        out.fifo_head.predecode_type[i] = out.fifo_head.alt_predecode_type[i];
-        out.fifo_head.predecode_target_address[i] = out.fifo_head.alt_predecode_target_address[i];
-        out.fifo_head.is_rvc[i] = out.fifo_head.alt_is_rvc[i];
-        out.fifo_head.start_a[i] = out.fifo_head.alt_start_a[i];
-        out.fifo_head.start_b[i] = out.fifo_head.alt_start_b[i];
-        out.fifo_head.raw16[i] = out.fifo_head.alt_raw16[i];
-      }
-      out.fifo_head.up16 = out.fifo_head.alt_up16;
-      out.fifo_head.up_ok = out.fifo_head.alt_up_ok;
-      out.fifo_head.seq_next_pc = out.fifo_head.alt_seq_next_pc;
-    }
     // Only the slots whose pc agrees with the PTAB entry are usable
     bool cut = false, dropped_valid = false;
     for (int i = 0; i < FETCH_WIDTH; i++) {
@@ -378,7 +341,6 @@ void InstPort::comb_read() {
         out.fifo_head.inst_valid[i] = false; out.fifo_head.predecode_type[i] = PREDECODE_NON_BRANCH; out.fifo_head.predecode_target_address[i] = 0;
       }
     }
-    for (int i = 1; i < FETCH_WIDTH; i++) if (out.fifo_head.inst_valid[i] && out.fifo_head.pc[i] != out.fifo_head.pc[i - 1] + SLOT_BYTES) out.multi = true;
     if (dropped_valid) {  // the group lost valid slots: restore up16 from the unmasked new last slot & fix seq_next_pc
       int last = -1;
       for (int i = 0; i < FETCH_WIDTH; i++) if (out.fifo_head.inst_valid[i]) last = i;
@@ -387,10 +349,6 @@ void InstPort::comb_read() {
         out.fifo_head.up16 = uint16_t(out.fifo_head.instructions[last] >> 16);
         out.fifo_head.up_ok = true;
       }
-    }
-    for (int i = 0; i < FETCH_WIDTH; i++) {
-      out.grp_in_range[i] = out.fifo_head.inst_valid[i];
-      out.grp_seg_first[i] = i > 0 && out.fifo_head.inst_valid[i] && out.fifo_head.inst_valid[i - 1] && out.fifo_head.pc[i] != out.fifo_head.pc[i - 1] + SLOT_BYTES;
     }
     if constexpr (kRvc) {
       const RvcHeadFix hf = rvc_head_fix(out.fifo_head, out.grp_ptab, in.rd->q.lh_valid, in.rd->q.lh_pc, in.rd->q.lh_data);
@@ -462,7 +420,7 @@ void InstPort::comb_write() {
         rvc_up16 = uint16_t(grp[nv - 1] >> 16);
         rvc_up_ok = !ic_out.fetch_single_word && ((gpc[nv - 1] + SLOT_BYTES) & (ICACHE_LINE_SIZE - 1u)) != 0;
       }
-      grp[nv - 1] &= 0xffffu;   // (an inner FE_PAIR block end keeps its window: the upper half is in the same fetched line)
+      grp[nv - 1] &= 0xffffu;
     }
   }
   entry.up16 = rvc_up16; entry.up_ok = rvc_up_ok;
@@ -490,23 +448,18 @@ void InstPort::comb_write() {
     }
   }
   if constexpr (kRvc) {   // instruction starts: from slot 0 (start_a) or, when slot 0 is the second half of the previous block's last instruction, from slot 1 (start_b)
-    // FE_PAIR: the group may hold two fetch blocks; each block's first slot is an instruction start and a block's last instruction (a 32-bit branch whose
-    // window is complete) does not run into the next block's first slot.
     int n = 0;
     while (n < FETCH_WIDTH && gv[n]) n++;
-    auto boundary = [&](int k) { return k > 0 && k < n && gpc[k] != gpc[k - 1] + SLOT_BYTES; };
     for (int pass = 0; pass < 2; pass++) {
       wire<1> *st = pass ? entry.start_b : entry.start_a;
       int pos = pass;
       while (pos < n) {
         st[pos] = true;
-        int nxt = pos + (entry.is_rvc[pos] ? 1 : 2);
-        for (int k = pos + 1; k < nxt && k < n; k++) if (boundary(k)) { nxt = k; break; }
-        pos = nxt;
+        pos += entry.is_rvc[pos] ? 1 : 2;
       }
     }
   }
-  if (want_pair) {   // 2-taken pair: next pc after the last valid slot
+  if (want_pair) {   // line straddle: next pc after the last valid slot (the group continues into the next line)
     int last = -1;
     for (int i = 0; i < FETCH_WIDTH; i++) if (entry.inst_valid[i]) last = i;
     entry.seq_next_pc = entry.pc[last] + SLOT_BYTES;   // the position after the last slot (RVC=1: a straddling last instruction continues there)
@@ -588,8 +541,6 @@ void FrontChecker::comb() {
   const bool fifo_read_enable = *in.fifo_read_enable;
   const InstFifoOut &fifo_head = *in.fifo_head;
   const PtabOut &grp_ptab = *in.grp_ptab;
-  const bool multi = *in.multi;
-  const wire<1> *grp_in_range = in.grp_in_range, *grp_seg_first = in.grp_seg_first;
   const int rvc_n = *in.rvc_n;
   const bool rvc_straddle = *in.rvc_straddle;
   const uint16_t carry_low = *in.carry_low;
@@ -597,8 +548,6 @@ void FrontChecker::comb() {
   if (!fifo_read_enable) return;
   PredecodeCheckerIn checker_in;
   checker_input(fifo_head, grp_ptab, checker_in);
-  checker_in.multi = multi;
-  for (int i = 0; i < FETCH_WIDTH; i++) { checker_in.pc[i] = fifo_head.pc[i]; checker_in.inst_valid[i] = fifo_head.inst_valid[i]; checker_in.in_range[i] = grp_in_range[i]; checker_in.seg_first[i] = grp_seg_first[i]; checker_in.is_rvc[i] = fifo_head.is_rvc[i]; }
   predecode_check(checker_in, out.checker_out);
   if (out.checker_out.predecode_flush_enable) {
     out.predecode_flush = true;
@@ -606,9 +555,7 @@ void FrontChecker::comb() {
   }
   if constexpr (kRvc) {   // the next group starts with the second half of this group's last instruction if it straddles and the fetch continues sequentially
     bool any_taken = false;
-    int last_seg = 0;   // FE_PAIR: only the last block of the group decides whether the fetch continues sequentially (a taken branch that ends the first block does not)
-    for (int i = 0; i < FETCH_WIDTH; i++) if (grp_seg_first[i]) last_seg = i;
-    for (int i = last_seg; i < FETCH_WIDTH; i++) if (fifo_head.inst_valid[i] && out.checker_out.predict_dir_corrected[i]) any_taken = true;
+    for (int i = 0; i < FETCH_WIDTH; i++) if (fifo_head.inst_valid[i] && out.checker_out.predict_dir_corrected[i]) any_taken = true;
     out.lh_updated = true;
     out.lh_new_pc = fifo_head.pc[rvc_n > 0 ? rvc_n - 1 : 0] + (rvc_n > 0 ? SLOT_BYTES : 0);   // the position after the group's last slot
     // a predecode flush that continues sequentially (corrected target = the end of this group) keeps the carry: the refetched group still begins with the
@@ -621,35 +568,23 @@ void FrontChecker::comb() {
     out.pd_next.valid = true;
     out.pd_next.flush = out.predecode_flush;
     if (out.predecode_flush) {
-      pc_t seg_base = grp_ptab.predict_base_pc[0];
       for (int i = 0; i < FETCH_WIDTH; i++) {   // a taken prediction on an instruction that is not a branch (a dropped slot is not one: the carried instruction may be)
-        if (grp_seg_first[i]) seg_base = grp_ptab.predict_base_pc[i];
         if (fifo_head.inst_valid[i] && grp_ptab.predict_dir[i] && fifo_head.predecode_type[i] == PREDECODE_NON_BRANCH) {
-          out.pd_next.nb_valid = true; out.pd_next.nb_pc = fifo_head.pc[i]; out.pd_next.nb_base = multi ? seg_base : 0; break;
+          out.pd_next.nb_valid = true; out.pd_next.nb_pc = fifo_head.pc[i]; break;
         }
       }
-      for (int i = 0; i < FETCH_WIDTH; i++) {
+      for (int i = 0; i < FETCH_WIDTH; i++) {   // the first taken branch of the corrected block: its history symbol and RAS effect
         if (!fifo_head.inst_valid[i]) continue;
         const predecode_type_t ty = fifo_head.predecode_type[i];
         if (ty == PREDECODE_NON_BRANCH) continue;
+        if (!out.checker_out.predict_dir_corrected[i]) continue;
         const pc_t pc = fifo_head.pc[i]; const uint32_t inst = fifo_head.instructions[i];
-        const bool taken = out.checker_out.predict_dir_corrected[i];
-        pc_t tgt = fifo_head.predecode_target_address[i];
-        if (ty == PREDECODE_JALR) {
-          tgt = (multi && i + 1 < FETCH_WIDTH && grp_seg_first[i + 1]) ? fifo_head.pc[i + 1] : grp_ptab.predict_next_fetch_address;
-        }
-        if (multi && i >= out.checker_out.keep_n) break;
-        if (!taken) continue;
+        const pc_t tgt = (ty == PREDECODE_JALR) ? pc_t(grp_ptab.predict_next_fetch_address) : pc_t(fifo_head.predecode_target_address[i]);
         out.pd_next.bits |= uint8_t(bpuf::hist_sym(pc, tgt)) << out.pd_next.nbits; out.pd_next.nbits += bpuf::HSYM_BITS;
         const uint32_t rd_ = (inst >> 7) & 31, rs1 = (inst >> 15) & 31;
-        uint8_t rop = 0; target_addr_t rval = 0;
-        if (ty == PREDECODE_JAL && rd_ == 1) { rop = 1; rval = pc + ilen_of(fifo_head.is_rvc[i]); }
-        else if (ty == PREDECODE_JALR && rd_ == 0 && rs1 == 1 && (inst >> 20) == 0) rop = 2;
-        if (rop != 0) {
-          if (out.pd_next.ras_op == 0) { out.pd_next.ras_op = rop; out.pd_next.ras_val = rval; }
-          else if (out.pd_next.ras_op2 == 0) { out.pd_next.ras_op2 = rop; out.pd_next.ras_val2 = rval; }
-        }
-        if (!multi || i + 1 >= int(out.checker_out.keep_n)) break;
+        if (ty == PREDECODE_JAL && rd_ == 1) { out.pd_next.ras_op = 1; out.pd_next.ras_val = pc + ilen_of(fifo_head.is_rvc[i]); }
+        else if (ty == PREDECODE_JALR && rd_ == 0 && rs1 == 1 && (inst >> 20) == 0) out.pd_next.ras_op = 2;
+        break;
       }
     }
   }
@@ -665,9 +600,6 @@ FrontCore::FrontCore() {
   checker.in.fifo_read_enable = &ctrl.out.fifo_read_enable;
   checker.in.fifo_head = &inst_port.out.fifo_head;
   checker.in.grp_ptab = &inst_port.out.grp_ptab;
-  checker.in.multi = &inst_port.out.multi;
-  checker.in.grp_in_range = inst_port.out.grp_in_range;
-  checker.in.grp_seg_first = inst_port.out.grp_seg_first;
   checker.in.rvc_n = &inst_port.out.rvc_n;
   checker.in.rvc_straddle = &inst_port.out.rvc_straddle;
   checker.in.carry_low = &inst_port.out.carry_low;

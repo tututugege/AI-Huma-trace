@@ -22,7 +22,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 指令/PTE/LLC 读数据来自 pmem。
 
 当前微架构(`include/config.h` 与 `front-end/BPU/*.h` 的默认值;RTL 包取相同的值;2026-11-28 对着代码核对):
-- 前端(`front-end/`):16 槽(32 B,RVC=1)按块取指,同页跨行时第二行由 I-cache B 口同拍读出(同页 2-Fetch,EXP-070;EXP-051 的 2-taken 双块融合自 EXP-070 起不再产生,残留代码待删);**单套 2-Ahead BPU**(`front-end/BPU/BpuFtb.h` / `BPU_pipe.h` / `BpuSc.h`,RTL 描述 `rtl/docs/modules/bpu.md`):
+- 前端(`front-end/`):16 槽(32 B,RVC=1)按块取指,同页跨行时第二行由 I-cache B 口同拍读出(同页 2-Fetch,EXP-070;EXP-051 的 2-taken 双块融合自 EXP-070 起不再产生,残留代码已于 2026-11-29 删除);**单套 2-Ahead BPU**(`front-end/BPU/BpuFtb.h` / `BPU_pipe.h` / `BpuSc.h`,RTL 描述 `rtl/docs/modules/bpu.md`):
   S0 uFTB 256 项(`FTB_S0_N`,64 组 × 4 路,触发器)→ S1 主 FTB 4096 项(`FTB_S1_N`,1024 组 × 4 路,2-bank 1RW)→ S2 选择与快速覆盖(`MAIN_LAT` 2),
   方向由 2 路 6 表 Ahead ExBlockTage(`EX_TN` 6、`EX_TAGE_N` 4096)给出,间接跳转由 4 表 × 512 的 Ahead ITT(`FTB_ITT_N`)给出;全局历史环 `HR_BITS` 256 位,`brq` 16(`FTB_BRQ_N`)、`ftb_rec` 512(`FTB_REC_N`)、PTAB 检查点 64(`PQ`)。
   FTQ 64 项(`FTQ_SIZE`)、指令 FIFO 16 项(`INSTRUCTION_FIFO_SIZE`)、pre-IDU buffer 64(`CFG_IBUF_SIZE`);
