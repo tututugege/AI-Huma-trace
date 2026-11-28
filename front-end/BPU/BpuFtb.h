@@ -673,6 +673,14 @@ struct BpuFtb {
     FtbEnt ent;
     if (!ftb0_.lookup(base, ent)) return g;
     g.hit = true;
+    // The uFTB keeps only target[20:1] (FTB_S0_TGTB bits, RTL bpu_uftb tgt20); the upper bits come from the lookup base
+    // (RTL: {rd_base[38:21], tgt20}, Sv39 sign-extended).  Matters when two blocks with equal low pc bits but different
+    // upper bits share an entry (M-mode firmware at 0x8000xxxx vs the kernel at 0xffffffff8000xxxx).
+    {
+      const pc_t lo_mask = (pc_t(1) << (FTB_S0_TGTB + SLOT_SHIFT)) - 1u;
+      for (int k = 0; k < FTB_SLOTS; k++)
+        ent.s[k].target = sv39_va_roundtrip((base & ~lo_mask) | (ent.s[k].target & lo_mask));
+    }
     bool dirs[FTB_SLOTS] = {};
     bool unused_alt = false, unused_ualt = false;
     for (int k = 0; k < FTB_SLOTS; k++) {
