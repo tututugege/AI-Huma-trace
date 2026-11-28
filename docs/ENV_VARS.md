@@ -62,7 +62,7 @@ fe-2ahead 开发期间加的 20 个前端开关，固定为 RTL 配置，非默�
 
 ## 已删除（2026-11-21，EXP-051 里程碑 B 合入）
 
-- `FE_PAIR`、`FE_IPF`、`FE_IPF_LAT`（连同 `FrontIpf` / `PendingIpf`）：2-taken 双块融合与实 AXI/LLC/DRAM S2 确认 2-slot FDIP 成为唯一默认实现，旧模型专用实验开关及理想预取代码已删除（完整 DSE 开关保留在 `exp/fe-2fetch-2taken` 分支）。
+- `FE_PAIR`、`FE_IPF`、`FE_IPF_LAT`（连同 `FrontIpf` / `PendingIpf`）：2-taken 双块融合与实 AXI/LLC/DRAM S2 确认 2-slot FDIP 成为唯一默认实现，旧模型专用实验开关及理想预取代码已删除（完整 DSE 开关保留在 `exp/fe-2fetch-2taken` 分支）。EXP-070（同页 2-Fetch）起 BPU 不再产生 2-taken 双块，残留的双块代码（`FetchPair`、FTQ `pair`/`is_pair`、A/B 回退 mux、多段 predecode 检查、第二个 RAS 操作 / `nb_base`）已于 2026-11-29 删除。
 
 ## 已删除（2026-11-16，exp/tm-simplify）
 

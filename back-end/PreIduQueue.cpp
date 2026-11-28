@@ -14,9 +14,6 @@ FtqPc PreIduQueue::ftq_pc(uint32_t idx, uint32_t off) const {
   r.is_rvc = entry.slot_rvc[off];
   r.pred_taken = entry.pred_taken_mask[off];
   r.next_pc = entry.next_pc;
-  // FE_PAIR: a taken branch followed by a slot of a different fetch block (the group continues at its target)
-  if (entry.pred_taken_mask[off] && off + 1 < entry.nslots && entry.slot_pc[off + 1] != entry.slot_pc[off] + ilen_of(entry.slot_rvc[off]))
-    r.next_pc = entry.slot_pc[off + 1];
   return r;
 }
 
@@ -147,8 +144,6 @@ void PreIduQueue::seq() {
     FTQEntry &e = q_.ftq_lookup_entries[idx];
     e = FTQEntry();
     e.fetch_addr = s0.addr;
-    e.fetch_pair = s0.pair;
-    e.s2_is_pair = s0.pair.valid;
     e.empty_blk = false;
     q_.ftq_valid[idx] = true;
     q_.fresh_v = true;
@@ -167,7 +162,6 @@ void PreIduQueue::seq() {
   if (s2.wr_en) {
     const uint32_t idx = q_.s2_ptr;
     FTQEntry &e = q_.ftq_lookup_entries[idx];
-    e.s2_is_pair = s2.is_pair;
     e.next_pc = s2.next_pc;
     for (int i = 0; i < FETCH_WIDTH; i++) {
       e.slot_pc[i] = s2.slot_pc[i];
@@ -185,7 +179,6 @@ void PreIduQueue::seq() {
     const uint32_t idx = q_.pd_ptr;
     FTQEntry &e = q_.ftq_lookup_entries[idx];
     e.next_pc = pd.next_pc;
-    e.nslots = pd.nslots;
     e.empty_blk = pd.empty_blk;
     for (int i = 0; i < FETCH_WIDTH; i++) {
       e.slot_pc[i] = pd.slot_pc[i];
