@@ -1,24 +1,58 @@
 # trace-model 环境变量
 
-`build/simulator` 运行时读取的全部环境变量，共 13 个（EXP-051 采纳 2-taken + FDIP 并删除旧 `FE_PAIR`/`FE_IPF`/`FE_IPF_LAT` 后；2026-11-21）。写法：`NAME=值 build/simulator prog.bin`。
+`build/simulator` 运行时读取的环境变量（2026-11-28 对着源码 `grep getenv` 核对）。写法：`NAME=值 build/simulator prog.bin`。分三类：常用的运行与 RTL 对照变量（集中在 `include/env.h` 的 `sim_env()`，另有 DRAMsim3 的三个）、设计空间参数（不设 = 默认配置）、调试打印。参考核（function-model）自己的 `REF_*` 变量不在这里，见 function-model 的文档。
 
-> **模型的默认配置就是 RTL 配置**：和 RTL 比周期不需要设任何环境变量。（2026-11-19 删掉了 RTL 没有的 DCache 响应看门狗和它的开关 `LSU_PIPE_NOWD`；2026-11-21 EXP-051 采纳 2-taken + 实 AXI FDIP 为唯一默认实现并删去旧 `FE_PAIR`/`FE_IPF`/`FE_IPF_LAT`。）
+> **模型的默认配置就是 RTL 配置**：和 RTL 比周期不需要设任何环境变量。下面第二类参数只在 DSE / 预取 / 替换策略研究里用，默认值就是 RTL 配置；改了它们周期就不再对得上 RTL。
+
+## 运行与 RTL 对照
 
 | 变量 | 默认 | 作用 | 位置 |
 |---|---|---|---|
-| `SIM_MAX_CYCLES` | 内部上限 | 周期数到了就停（退出码 3） | `driver/main.cpp` |
+| `SIM_MAX_CYCLES` | 内部上限 | 周期数到了就停（退出码 3） | `include/env.h` → `driver/main.cpp` |
 | `FAST_WARMUP` | 关 | 设 `1`：检查点运行时用快速预热（同 `--fast-warmup`） | 同上 |
-| `PMU` | 开（2026-11-19 起） | `0` 关掉 PMU / TMA 统计；开着时结束时打印并写 `pmu_*.csv`（不改变周期，耗时几乎不变） | `back-end/Pmu.cpp` |
+| `PMU` | 开 | `0` 关掉 PMU / TMA 统计；开着时结束时打印并写 `pmu_*.csv`（不改变周期） | `include/env.h` → `back-end/Pmu.cpp` |
 | `PMU_OUT` | `pmu` | PMU 输出文件名前缀 | 同上 |
 | `PMU_INTERVAL` | 0 | 每隔这么多周期记一行时间序列 | 同上 |
 | `PMU_PCPROF` | 开 | 设 `0` 关掉按 PC 的统计 | 同上 |
-| `PF_ENABLE` | 1 | 设 `0` 关掉 L1D 预取器（nopf 门禁 / RTL 的 nopf 表用） | `MemSubSystem/include/DataPrefetcher.h` |
-| `FPR` | 关 | 设 bin 周期数：打印 BPU 的对齐指纹（`FPR PT/UP bin= n= h=`），`rtl/scripts/align_check.py` 和 RTL 的同名输出比对 | `front-end/BPU/fpr.h` |
-| `TB_TRACE_COMMIT` | 关 | 每条提交打印 `[COMMIT] cyc pc inst rd v`；`rtl/scripts/first_diff.sh` 用它和 RTL 的 `SOC_TB_COMMIT` 找第一处分歧 | `bridge/trace_hook.cpp` |
-| `LSU_PIPE_EVT` | 关 | 每拍打印 LSU 边界事件（`E t=..`），与 RTL tb 的 `SOC_TB_LSUEVT` 同格式，逐拍对齐 LSU 用 | `back-end/Lsu/RealLsuPipe.cpp` |
-| `FPR_DUMP` | 关 | `<from>:<to>`：再逐条打印这段周期里的事件（`FPRRAW`） | 同上 |
+| `PF_ENABLE` | 1 | 设 `0` 关掉 L1D 预取器（nopf 门禁 / RTL 的 nopf 表用） | `include/env.h` → `MemSubSystem/include/DataPrefetcher.h` |
+| `FPR` | 关 | 设 bin 周期数：打印 BPU 的对齐指纹（`FPR PT/UP bin= n= h=`），`rtl/scripts/align_check.py` 和 RTL 的同名输出比对 | `include/env.h` → `front-end/BPU/fpr.h` |
+| `FPR_DUMP` | 关 | `<from>:<to>`：逐条打印这段周期里的 BPU 事件（`FPRRAW`）；也是 `ISSUE_TRACE` 的周期窗口 | 同上 |
+| `TB_TRACE_COMMIT` | 关 | 每条提交打印 `[COMMIT] cyc pc inst rd v`；`rtl/scripts/first_diff.sh` 用它和 RTL 的 `SOC_TB_COMMIT` 找第一处分歧 | `include/env.h` → `bridge/trace_hook.cpp` |
+| `LSU_PIPE_EVT` | 关 | 每拍打印 LSU 边界事件（`E t=..`），与 RTL tb 的 `SOC_TB_LSUEVT` 同格式，逐拍对齐 LSU 用 | `include/env.h` → `back-end/Lsu/LsuPipeRequests.cpp` |
+| `LSU_PIPE_STQ` | 关 | `<idx>`：每行 `LSU_PIPE_EVT` 再带一个 STQ 项的状态 | 同上 |
 | `DS3_OUT` | `ds3_out` | DRAMsim3 输出目录（并行运行时每个运行一个） | `axi-interconnect-kit/sim_ddr/include/SimDDR_DS3.h` |
-| `DS3_CONFIG` | 编译期默认 `.ini` | DRAMsim3 配置文件路径覆盖（跨机静态二进制在集群运行时使用） | `axi-interconnect-kit/sim_ddr/include/SimDDR_DS3.h` |
+| `DS3_CONFIG` | 编译期默认 `.ini` | DRAMsim3 配置文件路径覆盖（跨机静态二进制在集群运行时使用） | 同上 |
+| `DS3_STATS` | 关 | 结束时把 DRAMsim3 统计写进 `DS3_OUT`（`dramsim3.json` / `.txt`） | 同上 |
+
+## 设计空间参数（默认 = RTL 配置）
+
+| 变量 | 默认 | 作用 | 位置 |
+|---|---|---|---|
+| `PF_KIND` | 4 | L1D 预取器：4 = Berti 硬件版（默认）；1 = Best-Offset（参数 `PF_BOP_*`）；2 / 3 = Berti 软件模型（3 带 h1）；0 = h1 | `MemSubSystem/include/DataPrefetcher.h` |
+| `PF_BERTI_HWALLOC` | 代码默认 | `PF_KIND=4` 时每次搜索分配的项数 | 同上 |
+| `PF_BERTI_DEG` / `_HI` / `_LO` / `_ALLOC` / `_HW` / `_HDEDUP` / `_LATEFIX` / `_FAR` / `_APPEND` / `_RAMP` / `_VA` / `_XLATE` / `_WALK` / `_XPORT` / `_RFILT` | 12 / 65 / 35 / 1 / 64 / 0 / 1 / 0 / 0 / 0 / 0 / 1 / 0 / 0 / 64 | 只对 `PF_KIND=2/3` 的 Berti 软件模型有效（EXP-043 / 048） | 同上 |
+| `PF_BOP_ROUNDS` / `_SCORE_MAX` / `_BAD` / `_DEG` / `_RR_BITS` / `_MAXOFF` / `_NEG` | 100 / 31 / 1 / 1 / 8 / 63 / 0 | `PF_KIND=1` 的 Best-Offset 参数 | `MemSubSystem/include/Bop.h` |
+| `LLC_BOP` | 1 | LLC Best-Offset 预取器开关（参数 `LLC_BOP_ROUNDS` 等，同 `PF_BOP_*` 的七个名字） | `axi-interconnect-kit/axi_interconnect/AXI_LLC.cpp` |
+| `LLC_BINGO` | 1 | LLC Bingo 空间预取器开关（与 `LLC_BOP` 一起用） | 同上 |
+| `LLC_BOP_RES` / `LLC_BOP_INF` | 2 / 8（关 Bingo 时 4） | 留给 demand miss 的 MSHR 数 / 在途预取 MSHR 上限 | 同上 |
+| `LLC_PF_LOW` | 关 | `1`：预取请求在 LLC 里低优先级 | 同上 |
+| `LLC_REPL` | `srrip` | LLC 替换：`srrip` / `rr` / `plru` / `lru` / `brrip` / `drrip` | 同上 |
+| `ICACHE_REPL` | `srrip` | I-cache 替换：`srrip` / `rr` / `plru` | `front-end/icache/icache_module.cpp` |
+| `TLB_REPL` | `rr` | TLB 替换：`rr` / `nru` / `plru`（两个 TLB） | `back-end/Lsu/TlbMmu.cpp` |
+| `DSE_CONFIGS` | 关 | 配置列表文件：预热一次后 fork 出每个配置各跑一份（EXP-047） | `driver/DseFork.cpp` |
+| `DSE_OUT` / `DSE_SETTLE` / `DSE_JOBS` / `DSE_FORK_AT` | — / 200000 / 0 / — | 输出目录 / fork 后的稳定周期 / 并行子进程数 / 测试用的 fork 时刻 | 同上 |
+
+## 调试打印
+
+| 变量 | 作用 | 位置 |
+|---|---|---|
+| `PF_STATS` | 结束时打印预取器（Berti）统计 | `MemSubSystem/include/DataPrefetcher.h` |
+| `ROBTR=<lo>:<hi>` | 打印这段周期里 ROB / ISU / Dispatch / LSU 翻译的事件 | `back-end/Rob.cpp`、`Isu.cpp`、`Dispatch.cpp`、`Lsu/LsuPipeTranslate.cpp` |
+| `ISSUE_TRACE` | 在 `FPR_DUMP` 窗口里打印每次发射和唤醒 | `back-end/Isu.cpp` |
+| `MSD_TRACE` / `MSD_NOPREV` / `MSD_DBG_PC` | 访存推测值通路（MsData）调试 | `back-end/include/MsData.h`、`Exu/include/Fu.h`、`Lsu/LsuPipeWriteback.cpp` |
+| `PARK_TRACE` | LSU 停放 / 重放调试 | `back-end/Lsu/LsuPipeRequests.cpp`、`LsuPipeWriteback.cpp` |
+| `BRIDGE_CHECK` / `BRIDGE_TRACE` / `REWIND_TRACE` / `IRQ_TRACE` | trace bridge 自检与打印 | `bridge/TraceBridge.cpp`（`REWIND_TRACE` 也在 `back-end/Rob.cpp`） |
+| `FMC_REG` | 打印参考核某个寄存器的提交值 | `bridge/trace_hook.cpp` |
 
 ## 已删除（2026-11-28，exp/fe-2ahead）
 
@@ -34,9 +68,9 @@ fe-2ahead 开发期间加的 20 个前端开关，固定为 RTL 配置，非默�
 
 全部冻结为当时的默认值，非默认分支删除（git 历史里有）：
 - BPU：`BPU_S0_ENTRIES` / `BPU_S0_WAYS` / `BPU_MAIN_LAT` / `BPU_UPDQ` / `BPU_UPD_PORTS`、`BPO_BANKBLK` / `BPO_L1_ENTRIES` / `BPO_L1_WAYS` / `BPO_UB_TAG` / `BPO_LOOP`（loop 出口预测器删除）/ `BPO_TQ` / `BPO_HSYM`、`BPA_HLEN` / `BPA_ITTH` / `BPA_ITTN`、`FE_RFAST`（15）/ `FE_BFAST`（0，连同 config.h 的 `CFG_FE_*`）；调试打印 `BPU_OVR_DBG` / `BPU_OVR_DBG2`、`FE_TRACE`（对齐指纹 `FPR` / `FPR_DUMP` 曾误删，已恢复；同样恢复了 RTL 对齐用的 `TB_TRACE_COMMIT`、`LSU_PIPE_EVT`）。
-- LSU：`LSU_MEMSPEC`（1）、`LSU_MS_DATA`（7，含自检位 8）连同 `CFG_LSU_MEMSPEC` / `CFG_LSU_MS_DATA`；统计 `LSU_PIPE_STATS`（含 `[MS_PENALTY]` / `[MS_DATA]`）；调试 `LSU_PIPE_DUMP` / `LSU_PIPE_STQ` / `LSU_PIPE_WBTRACE` / `LSU_MS_TRACE` / `LSU_MS_DTRACE`。
+- LSU：`LSU_MEMSPEC`（1）、`LSU_MS_DATA`（7，含自检位 8）连同 `CFG_LSU_MEMSPEC` / `CFG_LSU_MS_DATA`；统计 `LSU_PIPE_STATS`（含 `[MS_PENALTY]` / `[MS_DATA]`）；调试 `LSU_PIPE_DUMP` / `LSU_PIPE_WBTRACE` / `LSU_MS_TRACE` / `LSU_MS_DTRACE`。
 - 桥接：`TB_CHECK`（逐条值比较）、`TB_TRACE_PATCH` / `TB_TRACE_TRAP` / `TB_SAMPLE_PC` / `TB_PCTRACE`、阳性 / 阴性对照 `TB_PERTURB_BR` / `TB_PERTURB_ADDR` / `TB_NEG_NO_REWIND` / `TB_NEG_NO_MEMWRITE` / `TB_NEG_NO_TRAP_STATE`。
-- 其它：`ME_CHECK`、`RVC_ILL_DBG`、`FE_COMMIT_TRACE`、`FP_WB_PORTS`（2）、`PF_STATS`、`TB_TIMER_DBG`、`DS3_CONFIG` / `DS3_EXTRA_NS` / `CPU_FREQ_MHZ`（运行时覆盖；编译期 `gmake CPU_FREQ_MHZ=` 仍在）/ `DS3_STATS`。
+- 其它：`ME_CHECK`、`RVC_ILL_DBG`、`FE_COMMIT_TRACE`、`FP_WB_PORTS`（2）、`TB_TIMER_DBG`、`DS3_EXTRA_NS` / `CPU_FREQ_MHZ`（运行时覆盖；编译期 `gmake CPU_FREQ_MHZ=` 仍在）。（这里原来还列了 `LSU_PIPE_STQ`、`PF_STATS`、`DS3_CONFIG`、`DS3_STATS`，它们后来又加回来了，见上表。）
 - 编译期变体：`FP=0`（F/D 永远开）、`CFG_ROB_COMPACT=0`（行 ROB）、`CFG_MOVE_ELIM=0`、Makefile 的 `DS3=0`（固定延迟 SimDDR）、LLC 关闭模式。
 
 ## 已删除（2026-11-15）
