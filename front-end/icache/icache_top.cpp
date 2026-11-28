@@ -487,7 +487,7 @@ void ICacheTop::seq() {
   edge_ = {};
 }
 
-// FE_PAIR / FE_IPF: functional tag peek (no state change): is the line with this physical tag resident in set `index`?
+// Same-page line-straddle 2-fetch / FE_IPF: functional tag peek (no state change): is the line with this physical tag resident in set `index`?
 int ICacheTop::peek_way(uint32_t index, uint32_t ptag) {
   auto tp = tags_.peek_row(index);
   auto vp = valid_.peek_row(index);
@@ -498,16 +498,13 @@ int ICacheTop::peek_way(uint32_t index, uint32_t ptag) {
 }
 bool ICacheTop::peek_hit(uint32_t index, uint32_t ptag) { return peek_way(index, ptag) >= 0; }
 
-// 2-taken second fetch block read in parallel with block A (2-port ITLB + 4-bank 1R1W ICache).
+// Same-page line-straddle 2-fetch: the next line of the same 4 KiB page, read in parallel with the block's line (4-bank ICache);
+// its physical address is the block's page + the line offset (no second ITLB lookup).
 bool ICacheTop::fetch_second(pc_t a_vpc, pc_t a_paddr, pc_t b_vpc, int nwords, uint32_t *words, int &actual_n) {
   actual_n = 0;
   if (mod_.io.table_write.we) return false;
-  uint32_t pb = 0;
-  if ((a_vpc >> 12) == (b_vpc >> 12)) {
-    pb = (static_cast<uint32_t>(a_paddr) & ~0xFFFu) | static_cast<uint32_t>(b_vpc & 0xFFFu);
-  } else {
-    if (!peek_translate(b_vpc, pb)) return false;
-  }
+  if ((a_vpc >> 12) != (b_vpc >> 12)) return false;   // (the caller only asks for a line of the same page)
+  const uint32_t pb = (static_cast<uint32_t>(a_paddr) & ~0xFFFu) | static_cast<uint32_t>(b_vpc & 0xFFFu);
   if (pb < 0x80000000u) return false;
   const uint32_t idx0 = static_cast<uint32_t>((b_vpc >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
   const uint32_t ptag0 = pb >> 12;
