@@ -14,7 +14,7 @@ void predecode_check(const PredecodeCheckerIn &in, PredecodeCheckerOut &output) 
     case PREDECODE_NON_BRANCH:
       output.predict_dir_corrected[i] = false;
       break;
-    case PREDECODE_DIRECT_JUMP_NO_JAL:
+    case PREDECODE_BRANCH:
       output.predict_dir_corrected[i] = in.predict_dir[i];
       break;
     case PREDECODE_JALR:
@@ -39,8 +39,7 @@ void predecode_check(const PredecodeCheckerIn &in, PredecodeCheckerOut &output) 
       in.predict_next_fetch_address;
 
   if (first_taken_index != -1) {
-    if (in.predecode_type[first_taken_index] ==
-            PREDECODE_DIRECT_JUMP_NO_JAL ||
+    if (in.predecode_type[first_taken_index] == PREDECODE_BRANCH ||
         in.predecode_type[first_taken_index] == PREDECODE_JAL) {
       output.predict_next_fetch_address_corrected =
           in.predecode_target_address[first_taken_index];

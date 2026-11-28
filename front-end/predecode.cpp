@@ -33,7 +33,7 @@ static void predecode_into(inst_word_t inst_in, pc_t pc_in, PredecodeResult &out
     break;
   }
   case number_4_opcode_beq: {
-    output.type = PREDECODE_DIRECT_JUMP_NO_JAL;
+    output.type = PREDECODE_BRANCH;
     const uint32_t imm12 = (inst >> 31) & 0x1;
     const uint32_t imm10_5 = (inst >> 25) & 0x3f;
     const uint32_t imm4_1 = (inst >> 8) & 0xf;
