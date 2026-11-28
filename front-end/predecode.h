@@ -6,7 +6,7 @@
 #include <RISCV.h>
 
 static constexpr predecode_type_t PREDECODE_NON_BRANCH = 0;
-static constexpr predecode_type_t PREDECODE_DIRECT_JUMP_NO_JAL = 1;
+static constexpr predecode_type_t PREDECODE_BRANCH = 1;
 static constexpr predecode_type_t PREDECODE_JALR = 2;
 static constexpr predecode_type_t PREDECODE_JAL = 3;
 
