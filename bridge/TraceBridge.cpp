@@ -276,6 +276,27 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
     else if ((sz == 2 && (a & 1)) || (sz == 4 && (a & 3)) || (sz == 8 && (a & 7))) blk = Blocked::MemMisalign;
     else if (data_xlate_ok && !in_ram(data_pa, sz)) blk = Blocked::MemOutOfRam;
   }
+  // StaleIcache on a plain integer ALU instruction (OP-IMM / OP / LUI / AUIPC / OP-IMM-32 / OP-32): the RTL executes the word it fetched (its speculative
+  // stores never reach memory), so its destination changes and later wrong-path branches see that value.  Run the fetched word in the function model:
+  // write it at pc for this one step, then restore the RAM and continue at pc + len (inst is the expanded form of a compressed instruction).
+  // (Linux s08: a wrong-path memset over its own loop overwrote `addi t0, t0, 0x100` in the function model's RAM; blocking it left t0 stale and the
+  // following bltu resolved taken while the RTL's resolved not taken.)
+  bool stale_exec = false;
+  uint32_t stale_wa = 0, stale_w0 = 0, stale_w1 = 0;
+  if (blk == Blocked::StaleIcache && (opcode == 0x13 || opcode == 0x33 || opcode == 0x37 || opcode == 0x17 || opcode == 0x1b || opcode == 0x3b) &&
+      (pc_pa & 0xfffu) <= 0xff8u && in_ram(pc_pa & ~3u, 8)) {
+    blk = Blocked::None;
+    stale_exec = true;
+    stale_wa = pc_pa & ~3u;
+    stale_w0 = refcpu_load_word(ctx_, stale_wa);
+    stale_w1 = refcpu_load_word(ctx_, stale_wa + 4);
+    if (pc_pa & 2u) {
+      refcpu_store_word(ctx_, stale_wa, (stale_w0 & 0xffffu) | (inst << 16));
+      refcpu_store_word(ctx_, stale_wa + 4, (stale_w1 & 0xffff0000u) | (inst >> 16));
+    } else {
+      refcpu_store_word(ctx_, stale_wa, inst);
+    }
+  }
   e->f.blocked = blk;
 
   if (blk != Blocked::None) {
@@ -340,6 +361,11 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
   refcpu_set_sim_end(ctx_, false);
   refcpu_set_sim_time(ctx_, static_cast<uint64_t>(sim_time));   // mtime/rdtime follow the timing model, otherwise machine time stays 0 and Linux never sees a tick
   refcpu_step(ctx_, 1);
+  if (stale_exec) {   // put the RAM back and continue after the fetched (possibly compressed) instruction
+    refcpu_store_word(ctx_, stale_wa, stale_w0);
+    refcpu_store_word(ctx_, stale_wa + 4, stale_w1);
+    refcpu_set_pc(ctx_, pc + len);
+  }
   RefCpuStepInfo info{};
   refcpu_get_step_info(ctx_, &info);
   const xlen_t mstatus_after = refcpu_csr(ctx_, 7);
