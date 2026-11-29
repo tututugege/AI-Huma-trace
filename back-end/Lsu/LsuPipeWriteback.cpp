@@ -93,11 +93,7 @@ void RealLsu::l2_decide() {
     case CF_HOLD: park(e, RC_HOLD, j, 0); break;
     case CF_DATA: park(e, RC_DATA, j, 0); break;
     case CF_FWD:
-      if (e.spec) {
-        const uint32_t off = (e.paddr - s.paddr) & ((XLEN / 8) - 1);
-        ms_ldq_[sb.ldq].cam_ok = true;
-        ms_ldq_[sb.ldq].cam_val = msd::load_extend(xlen_t(s.data) >> (8 * off), e.uop().func3);
-      }
+      ms_capture_forward(ms_ldq_[sb.ldq], e, s, ms_stq_[j]);
       pw.wbd_v[i] = true;
       pw.wbd_ldq[i] = sb.ldq;
       if (!e.second && e.uop().dest_preg != 0 && !in.rob_bcast->flush &&
@@ -154,6 +150,7 @@ void RealLsu::l2_decide() {
     // L2a STQ CAM (registered STQ + registered paddr, parallel with DCache response)
     const CamRes c = stq_cam(pcur, pcur, /*ov=*/0, e, /*full=*/true, /*spec_ok=*/!e.second && !e.lrsc && !e.wait);
     e.spec = c.unk;
+    ms_ldq_[sl.ldq].forwarded = false;
     ms_ldq_[sl.ldq].skip = c.skip;
     {
       xlen_t sv = 0;
@@ -533,6 +530,13 @@ void RealLsu::ms_load_written_back(int idx, bool defer) {
   const bool ghost_base = f && f->is_load && !f->rd_valid && (f->inst & 0x7f) == 0x03 && ((f->inst >> 7) & 31) != 0;
   const bool ghost = ghost_base && ml.atnt;
   const bool ghost_ic = ghost_base && f->blocked == tb::Blocked::StaleIcache;
+  // STLF extracts from the store data at the load/store relative offset. Rebuilding
+  // an aligned memory word loses bytes for a misaligned store/load spanning two words.
+  if (ml.forwarded && !defer && !l.second && plain && f->blocked == tb::Blocked::MemMisalign) {
+    msd::release(dst);
+    if (ml.cam_val != f->rd_value) msd::set_taint(dst, true, ml.cam_val, 1);
+    return;
+  }
   if (ml.atnt) {
     msd::taint[dst] = msd::TV{};
     if (ghost) { if (ms_load_value(pnxt, ms_stq_, l, ml, defer, v)) msd::set_taint(dst, true, v, 1); }
