@@ -512,7 +512,10 @@ bool ICacheTop::fetch_second(pc_t a_vpc, pc_t a_paddr, pc_t b_vpc, int nwords, u
   if (way0 < 0) {
     if (!edge_.kill_step) {
       fdip_pair_miss_en_ = true;
-      fdip_pair_miss_va_ = b_vpc & ~pc_t(ICACHE_LINE_SIZE - 1u);
+      const pc_t next_line = (a_vpc & ~pc_t(0xfff)) |
+                            (((a_vpc & 0xfff) + ICACHE_LINE_SIZE) & (0xfff & ~(ICACHE_LINE_SIZE - 1u)));
+      if (next_line != (b_vpc & ~pc_t(ICACHE_LINE_SIZE - 1u))) std::abort();
+      fdip_pair_miss_va_ = next_line;
     }
     return false;
   }
@@ -536,8 +539,8 @@ void ICacheTop::enqueue_fdip(const pc_t *cand, int n, bool clear_all) {
   for (int i = 0; i < n; i++) {
     const pc_t lva = cand[i] & ~pc_t(ICACHE_LINE_SIZE - 1u);
     bool dup = false;
-    for (int k = 0; k < fdip_q_.qn; k++) {
-      if (fdip_q_.q[(fdip_q_.qh + k) % kFdipQ] == lva) { dup = true; break; }
+    for (int k = 0; k < kFdipQ; k++) {
+      if ((k + kFdipQ - fdip_q_.qh) % kFdipQ < fdip_q_.qn && fdip_q_.q[k] == lva) { dup = true; break; }
     }
     if (dup) continue;
     if (fdip_q_.qn >= kFdipQ) {

@@ -172,6 +172,7 @@ class BpuPipe {
     uint8_t epoch = 0;
     Blk R[MAIN_LAT];
     FtbRaw ftb_raw;
+    bool replay_pending = false;
     FtbAhPipe ah_pipe;     // A0: 2-Ahead read launched this cycle
     FtbAhPipe ah_a1_raw;   // A1: registered A0 result, used by the next S0 issue
     FtbTrkState ftb_trk;
@@ -324,7 +325,9 @@ class BpuPipe {
     dst.id = id;
     dst.base = base;
     std::memcpy(dst.ex_fh, ck.ex_fh, sizeof dst.ex_fh);
+    dst.path_bit = ah_v && ahm.path_bit;
     dst.ah_v = ah_v;
+    std::memcpy(dst.train_idx, ahm.train_idx, sizeof dst.train_idx);
     dst.ah_self0 = ah_self0;
     dst.ah_key_base = ah_key_base;
     dst.prev_base = prev_base;
@@ -470,6 +473,7 @@ class BpuPipe {
       push_bits(b.g.nbits, b.g.bits, b.g.ras_op, b.g.ras_val, n.spec, n.sras);
 
       n.ah_a1_raw = old_ah_a0;          // A0 -> A1
+      n.ah_a1_raw.path_bit = b.base != block_bnd(old_ah_a0.key_base);
       launch_a0(b.base, b.ck.ex_fh);    // A0 keyed by this block
 
       n.pc = b.g.next;
@@ -509,6 +513,7 @@ class BpuPipe {
     auto clear_R = [&] { for (int i = 0; i < MAIN_LAT; i++) n.R[i].valid = false; };
     if (in.refetch) {
       clear_R();
+      n.replay_pending = false;
       n.ah_pipe.valid = false;
       n.ah_a1_raw.valid = false;
       n.pc = in.refetch_address;
@@ -527,12 +532,25 @@ class BpuPipe {
       // and re-launch the A0 read keyed by the S2 block
       clear_R();
       n.ah_a1_raw.valid = false;
+      const pc_t s0_pc_before_redirect = n.pc;
+      uint16_t s0_fh_before_redirect[EX_FH_K][EX_TN];
+      std::memcpy(s0_fh_before_redirect, n.spec.ex_fh, sizeof s0_fh_before_redirect);
       restore(s2_blk.ck, n.spec, n.sras);
       hp("OVR", 0, d.out.next, d.out.nbits, d.out.bits);
       push_bits(d.out.nbits, d.out.bits, d.out.ras_op, d.out.ras_val, n.spec, n.sras);
       n.pc = d.out.next;
       n.prev_base = s2_blk.base;
-      launch_a0(s2_blk.base, s2_blk.ck.ex_fh);
+      // Let the ordinary read proceed electrically. Its result is squashed.
+      if (in.icache_read_ready) launch_a0(s0_pc_before_redirect, s0_fh_before_redirect);
+      n.ah_pipe.valid = false;
+      n.replay_pending = true;
+      n.ah_pipe.key_base = s2_blk.base;
+      std::memcpy(n.ah_pipe.key_ex_fh, s2_blk.ck.ex_fh, sizeof n.ah_pipe.key_ex_fh);
+    } else if (n.replay_pending) {
+      // Single read port. Give the redirected issue priority, replay only in an idle slot.
+      n.replay_pending = false;
+      if (in.icache_read_ready) s0_issue(n.pc);
+      else launch_a0(old_ah_a0.key_base, old_ah_a0.key_ex_fh);
     } else {
       t.pmu_ptab_stall = !in.icache_read_ready;
       if (in.icache_read_ready) s0_issue(n.pc);
