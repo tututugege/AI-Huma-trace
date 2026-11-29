@@ -127,6 +127,7 @@ struct PStq {
 struct MsLdq {
   bool atnt = false;          // the address came from a stale base register
   stq_mask_t skip = 0;        // the STQ entries the last L1 CAM passed (address unknown): their data is not part of the loaded value
+  bool forwarded = false;     // cam_val was taken directly from the selected store data port
   bool cam_ok = false;        // cam_val: the value the DCache read of the last L1 pass returned (the memory image of that cycle, the stores in `skip` not visible)
   uint64_t cam_val = 0;
   bool early_clean = false;   // the early (deferred) write-back put a clean value into the destination register (the final write-back may replace it with a stale one)

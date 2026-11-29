@@ -419,11 +419,7 @@ void RealLsu::wake_loads() {
         else if (c == CF_HOLD) e.rcause = RC_HOLD;
         else if (c == CF_DATA) e.rcause = RC_DATA;
         else if (c == CF_FWD) {
-          if (e.spec) {
-            const uint32_t off = (e.paddr - s.paddr) & ((XLEN / 8) - 1);
-            ms_ldq_[i].cam_ok = true;
-            ms_ldq_[i].cam_val = msd::load_extend(xlen_t(s.data) >> (8 * off), e.uop().func3);
-          }
+          ms_capture_forward(ms_ldq_[i], e, s, ms_stq_[e.blk_idx]);
           e.st = L_WBP;
         }
       }
@@ -433,12 +429,8 @@ void RealLsu::wake_loads() {
       break;
     case RC_DATA:
       if (ev_data & b) {
-        if (e.spec) {
-          const PStq &s = pcur.stq[e.blk_idx];
-          const uint32_t off = (e.paddr - s.paddr) & ((XLEN / 8) - 1);
-          ms_ldq_[i].cam_ok = true;
-          ms_ldq_[i].cam_val = msd::load_extend(xlen_t(s.data) >> (8 * off), e.uop().func3);
-        }
+        const PStq &s = pcur.stq[e.blk_idx];
+        ms_capture_forward(ms_ldq_[i], e, s, ms_stq_[e.blk_idx]);
         e.st = L_WBP;  // the STD write is forwarded straight to the write-back (decision was already made at L2)
       } else if (pw.ev_ret & b)
         e.st = L_RDY;

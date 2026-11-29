@@ -124,6 +124,16 @@ inline Conf stlf_confirm(const PLdq &e, const PStq &s, bool alive) {
   return CF_FWD;
 }
 
+// An AMO forwards the updated memory value. The trace STD uop carries rs2,
+// while the bridge records the aligned word after the read-modify-write.
+inline void ms_capture_forward(MsLdq &ml, const PLdq &l, const PStq &s, const MsStq &m) {
+  const uint32_t off = (l.paddr - s.paddr) & (XLEN / 8 - 1);
+  const xlen_t data = m.v && m.amo ? xlen_t(m.new_) >> (8 * m.off) : xlen_t(s.data);
+  ml.cam_val = msd::load_extend(data >> (8 * off), l.uop().func3);
+  ml.cam_ok = true;
+  ml.forwarded = true;
+}
+
 // LSU_MS_DATA: the value a load returns when the stores in `l.skip` are not visible (apply_skip) or when everything older is visible.
 // Memory image = the word before the oldest STQ store that writes it (the cache content), or the core RAM when no STQ store writes it, with the
 // visible older STQ stores applied in age order (the youngest wins, as STLF does).  Returns false when it cannot say (MMIO, no trace info).
