@@ -80,14 +80,15 @@ struct FtbWrBypass {
     ptr = 0;
   }
   bool lookup(uint32_t set, uint32_t tag, uint8_t &way_out, FtbEnt &ent_out) const {
-    for (int i = 0; i < BPU_WRB_N; i++) {
-      if (e[i].valid && e[i].set == set && e[i].tag == tag) {
-        way_out = e[i].way;
-        ent_out = e[i].ent;
-        return true;
-      }
-    }
-    return false;
+    unsigned mask = 0;
+    for (int i=0; i<BPU_WRB_N; ++i)
+      if (e[i].valid && e[i].set==set && e[i].tag==tag) mask |= 1u << i;
+    if (!mask) return false;
+    if (mask & (mask - 1)) std::abort();
+    const auto &hit=e[__builtin_ctz(mask)];
+    way_out=hit.way;
+    ent_out=hit.ent;
+    return true;
   }
   void insert(uint32_t set, uint32_t tag, uint8_t way, const FtbEnt &ent) {
     for (int i = 0; i < BPU_WRB_N; i++) {
@@ -398,6 +399,7 @@ struct FtbAhRaw {
 };
 
 struct FtbAhPipe {
+  bool path_bit = false;
   bool valid = false;
   pc_t key_base = 0;
   uint16_t key_ex_fh[EX_FH_K][EX_TN] = {};
@@ -436,10 +438,12 @@ struct FtbTrainEv {
 
 // Compact prediction-time block metadata stored in the single-bank 512-entry 1R1W ftb_rec_
 struct FtbBlkRec {
+  bool path_bit = false;
   bool valid = false;
   uint16_t id = 0;
   pc_t base = 0;
   uint16_t ex_fh[EX_FH_K][EX_TN] = {};
+  uint32_t train_idx[EX_TN] = {};
   bool ah_v = false;
   bool ah_self0 = false;
   pc_t ah_key_base = 0;
@@ -487,6 +491,8 @@ struct BpuFtb {
   BlockItt aitt_;          // 2-Ahead 4-table ITT (512 x 4)
 
   struct AhMeta {
+    bool path_bit = false;
+    uint32_t train_idx[EX_TN] = {};
     ExBlockTage::Meta ex_tage{};
     BlockItt::Meta itt{};
   };
@@ -575,9 +581,12 @@ struct BpuFtb {
     const ExTageIdx ex_ix = make_ahead_ex_tage_index(ah.key_base, cur_base, ah.key_ex_fh, ah_ex_tage_.S,
                                                      cur_ex_fh, prev_base, is_self0);
     const FtbBlkIdx ix = make_ahead_index(ah.key_base, cur_base, ah.key_ex_fh, cur_ex_fh, prev_base, is_self0);
+    if (meta_out) std::memcpy(meta_out->train_idx, ex_ix.idx, sizeof ex_ix.idx);
+    const bool path_bit = !is_self0 && ah.path_bit;
+    if (meta_out) meta_out->path_bit = path_bit;
     const uint8_t ua = ah_ex_tage_.use_alt[(ex_ix.w >> 2) & 15u];
     for (int k = 0; k < FTB_SLOTS; k++) {
-      const ExBlockTage::RawSlot &r = ah.raw.ex_tage_raw.s[k];
+      const ExBlockTage::RawSlot &r = ah.raw.ex_tage_raw.s[k ^ unsigned(path_bit)];
       int pcpn = EX_TN, altpcpn = EX_TN;
       int prov_w = 0, alt_w = 0;
       for (int t = 0; t < EX_TN; t++) {
@@ -951,7 +960,16 @@ struct BpuFtb {
     p.ftb1_tag = tg;
     p.ftb1_way = way;
     p.ftb1_ent = en;
-    p.ftb1_wr = any_v && (!had_hit || !en.payload_eq(old_ent));
+    bool dirty = !had_hit;
+    if (had_hit && sl >= 0) {
+      const auto &old = old_ent.s[sl];
+      dirty = !old.valid || old.offset != b.offset || old.type != b.type ||
+              old.is_rvc != b.is_rvc || old.carried != b.carried ||
+              (b.actual_dir && old.target != sv39_va_roundtrip(b.target)) ||
+              ((b.type != BR_DIRECT || b.actual_dir) ? old.ctr != 3 : old.ctr != 0);
+    }
+    p.ftb1_wr = dirty;
+    if (p.ftb1_wr != (any_v && (!had_hit || !en.payload_eq(old_ent)))) std::abort();
 
     const bool slot_meta_ok = rc.ftb1_meta.hit && (sl >= 0) && rc.ftb1_meta.ent.s[sl].valid &&
                               (rc.ftb1_meta.ent.s[sl].offset == b.offset);
@@ -964,13 +982,23 @@ struct BpuFtb {
       const uint16_t (*kfh)[EX_TN] = is_s0 ? rc.ex_fh : rc.ah_key_ex_fh;
       const pc_t pbase = is_s0 ? 0 : rc.prev_base;
       if (b.type == BR_DIRECT && any_v && sl >= 0) {
-        const ExTageIdx aex = make_ahead_ex_tage_index(kbase, rc.base, kfh, ah_ex_tage_.S, rc.ex_fh, pbase, is_s0);
+        ExTageIdx aex = make_ahead_ex_tage_index(kbase, rc.base, kfh, ah_ex_tage_.S, rc.ex_fh, pbase, is_s0);
+        {
+          if (std::memcmp(rc.train_idx, aex.idx, sizeof aex.idx)) std::abort();
+          std::memcpy(aex.idx, rc.train_idx, sizeof aex.idx);
+        }
         ExBlockTage::Pred ep;
-        ah_ex_tage_.compute_plan_from_meta(aex, sl, b.actual_dir, slot_meta_ok,
+        ah_ex_tage_.compute_plan_from_meta(aex, sl ^ unsigned(rc.path_bit), b.actual_dir, slot_meta_ok,
                                            rc.ah_ex_tage_meta.s[sl], p.aex_tage_wp, ep, int(en.s[sl].ctr));
       }
       if (br_ind(b.type) && b.actual_dir) {
-        const FtbBlkIdx aix = make_ahead_index(kbase, rc.base, kfh, rc.ex_fh, pbase, is_s0);
+        FtbBlkIdx aix = make_ahead_index(kbase, rc.base, kfh, rc.ex_fh, pbase, is_s0);
+        const auto wk = static_cast<uint32_t>(kbase >> SLOT_SHIFT);
+        for (int k=0; k<ITT_MAX_EXT; ++k) {
+          const auto idx = (rc.train_idx[ITT_EX_MAP4[k]] ^ (wk >> 10) ^ (wk >> 11)) & BlockItt::mask;
+          if ((aix.itt_idx[k] & BlockItt::mask) != idx) std::abort();
+          aix.itt_idx[k] = idx;
+        }
         aitt_.compute_plan_from_meta(aix, b.target, true, rc.ah_itt_meta, p.aitt_wp);
       }
     }
