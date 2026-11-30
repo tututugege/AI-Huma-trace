@@ -250,6 +250,6 @@ void MSHR::comb_axi_to_dcache() {
 }
 
 void MSHR::comb_dcache_to_axi() {
-    comb_inputs_dcache();
     comb_outputs_axi();
+    comb_inputs_dcache();
 }

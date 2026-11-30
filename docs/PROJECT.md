@@ -79,10 +79,9 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
    全部以 difftest Success 结束。关预取版:`PF_ENABLE=0 BASELINE=results/baseline/baseline_nopf.csv bash scripts/run_gate.sh ...`。2026-11-28(exp/fe-2ahead)删 20 个 `FE_*` 开关时三张基线以新默认配置重写。默认配置即等于 RTL 配置,与 RTL 比周期无需任何环境变量。
    Linux 上复现 2026-11-28 的周期基线时，测试镜像使用 Clang 和 LLD 23.1.6。运行上述构建脚本前将 `LLVM` 指向含 `clang`、`llvm-objcopy` 的目录，并将 `LLD` 设为对应 `ld.lld` 的绝对路径。普通组 `add.bin` 的 SHA-256 为 `7f968aaab97a791b67c27a50d55e38ebd8cf86fcb5d184c8e6d36040cb579e21`（1850 拍），RVC 组为 `def7f46cb1015779a8100e18077684edb6e940cd41bdf6583fb5318c1915f4ea`（1770 拍）。Ubuntu Clang 18.1.3 生成的指令流不同，直接比较同名测试的周期会误报。
    **旧设计回归**(旧 LSU + 旧 BPU):两者都已删除(BPU_PIPE 0..2 在 exp/rvc-carry,旧 LSU / `LSU_PIPE=0` 与 `legacy_lsu_baseline*.csv` 于 2026-11-15 删除);要用请查历史。
-4. 大程序(源码和二进制在 `AI-Huma/rtl/programs/big`;clang + 桩 libc 头文件;缩短版构建自 2026-11-04 起固定为标准)。**当前默认值(2026-11-28,EXP-073 后端五墙合一时序切分;`docs/MAIN_RECORDS.md`):**
-   dhrystone 64 次 102,117 (IPC 2.530);coremark 2 次迭代 280,555 (IPC 2.252);memory-stress-small 311,806 (IPC 3.363)。
-   上一版 EXP-072(2026-11-28):dhrystone 93,749 (2.756);coremark 267,717 (2.360);memory-stress-small 310,480 (3.378);更早 EXP-070(2026-11-27):dhrystone 93,928 (2.751);coremark 267,370 (2.363);memory-stress-small 310,550 (3.377);更早 EXP-069(2026-11-26):dhrystone 88,338 (2.925);coremark 206,578 (3.059);memory-stress-small 312,146 (3.360)。
-   exp/fe-2ahead(2026-11-28,单套 3-block ahead BPU,trace-model bfb47f6,与 `rtl/scripts/ref_cycles.txt` 一致):dhrystone 101,277;coremark 285,752;memory-stress-small 311,812。
+4. 大程序(源码和二进制在 `AI-Huma/rtl/programs/big`;clang + 桩 libc 头文件;缩短版构建自 2026-11-04 起固定为标准)。**当前默认值(2026-11-30,EXP-075 前端 `fe_mega` + 存储子系统 `mem_top` v2 时序优化;`docs/MAIN_RECORDS.md`):**
+   dhrystone 64 次 103,290 (IPC 2.501);coremark 2 次迭代 291,324 (IPC 2.169);memory-stress-small 317,271 (IPC 3.305)。
+   上一版 EXP-074 后续前端优化(2026-11-29,trace-model `af2dc61`):dhrystone 101,277 (2.551);coremark 283,942 (2.225);memory-stress-small 311,812 (3.363);EXP-073(2026-11-28):dhrystone 102,117 (2.530);coremark 280,555 (2.252);memory-stress-small 311,806 (3.363);更早 EXP-072(2026-11-28):dhrystone 93,749 (2.756);coremark 267,717 (2.360);memory-stress-small 310,480 (3.378);更早 EXP-070(2026-11-27):dhrystone 93,928 (2.751);coremark 267,370 (2.363);memory-stress-small 310,550 (3.377);更早 EXP-069(2026-11-26):dhrystone 88,338 (2.925);coremark 206,578 (3.059);memory-stress-small 312,146 (3.360)。
    更早的配置列在 `docs/MAIN_RECORDS.md`(每次合并一行)。
    这些周期数以 EXP-066 的存储系统为前提:DRAMsim3 `DDR4_8Gb_x8_3200` 加 32 ns 固定非核延迟,核频 2 GHz。
 5. 小 LLC 检查(`scripts/llc_small_check.sh $PWD <baseline-sim/src 的绝对路径>`(必须用绝对路径)):默认 4 MiB LLC 在小测试里从不发生替换,所以脚本用 64 KiB LLC 构建两个模拟器,在会发生替换的程序上比较周期。

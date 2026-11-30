@@ -151,7 +151,14 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
   if (ci->reset) {   // (the module itself is reset at the edge: icache_seq)
     out.axi->req.valid = false; out.axi->req.addr = 0; out.axi->req.total_size = 0; out.axi->req.id = 0; out.axi->req.bypass = false; out.axi->resp.ready = false;
     out.probe_req->req_valid = false; out.probe_req->req_addr = 0;
+    itlb_walk_resp_buf_ = {};
+    itlb_walk_req_buf_ = {};
     itlb.comb(true, false, nullptr, nullptr, 0);
+    out.itlb_walk->req_valid = false;
+    out.itlb_walk->resp_consumed = false;
+    out.itlb_walk->flush = false;
+    out.itlb_walk->sfence_flush = false;
+    ptw_r_v_d_ = false; ptw_take_d_ = false;
     co->icache_read_ready = true;
     fdip_dc_req_v_ = false; fdip_dc_req_addr_ = 0;
     return;
@@ -189,9 +196,18 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
   fill_lookup_meta();
   mod_.comb_lookup_meta();
 
-  // ITLB
+  // ITLB (with 1-cycle boundary register on PTW responses matching icache_itlb.sv)
   bool itlb_invoked = false;
   TlbMmu::Result itlb_ret = TlbMmu::Result::OK;
+  if (!edge_.kill_step) {
+    itlb_walk_resp_buf_ = {};
+    if (in.itlb_walk) {
+      itlb_walk_resp_buf_.req_ready = in.itlb_walk->req_ready && !ptw_r_v_q_;
+    }
+    itlb_walk_resp_buf_.resp_valid = ptw_r_v_q_;
+    itlb_walk_resp_buf_.resp = ptw_r_q_;
+    itlb_walk_req_buf_ = {};
+  }
   {   // a fence.i / sfence flushes the ITLB, a refetch drops its walk, else the fetch's request (if any) is translated
     const bool translate = !ci->refetch && mod_.io.out.mmu_req_valid;
     if (translate && edge_.kill_step) { fatal("[icache_top] ERROR: the invalidate step (K) uses the ITLB\n"); }
@@ -206,6 +222,21 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
         else if (itlb_ret == TlbMmu::Result::FAULT) { hin.ppn_valid = true; hin.page_fault = true; }
       }
     }
+  }
+  if (!edge_.kill_step) {
+    const bool core_req_v = itlb_walk_req_buf_.req_valid;
+    const bool core_cons = itlb_walk_req_buf_.resp_consumed;
+    const bool in_resp_v = in.itlb_walk && in.itlb_walk->resp_valid;
+    const bool ptw_take = in_resp_v && !ptw_r_v_q_ && !ci->refetch && !ci->itlb_flush && !core_req_v;
+    out.itlb_walk->req_valid = itlb_walk_req_buf_.req_valid;
+    out.itlb_walk->req = itlb_walk_req_buf_.req;
+    out.itlb_walk->flush = itlb_walk_req_buf_.flush;
+    out.itlb_walk->sfence_flush = itlb_walk_req_buf_.sfence_flush;
+    out.itlb_walk->resp_consumed = ptw_take;
+    ptw_take_d_ = ptw_take;
+    if (ptw_take) ptw_r_d_ = in.itlb_walk->resp;
+    ptw_r_v_d_ = (ci->refetch || ci->itlb_flush) ? false
+                 : (ptw_take ? true : (ptw_r_v_q_ && !core_cons && !core_req_v));
   }
 
   fill_lookup_meta();
@@ -312,35 +343,41 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
         }
       }
     }
-    // Launch next 1-beat DCache probe when demand does not need the probe port and no FDIP probe is in flight
+    // Launch next 1-beat DCache probe from registered peek stage (icache_fdip.sv pk_v_q/pk_pa_q/pk_idx_q)
+    if (ci->refetch || ci->fence_i) fdip_d_.pk_v = false;
     if (ci->refetch || ci->fence_i || demand_dc_busy) {
       fdip_d_.probe_retry = false;
-    } else if (!fdip_q_.probe_v) {
-      if (fdip_d_.probe_retry) {
-        fdip_d_.probe_retry = false;
+    } else if (!fdip_q_.probe_v && fdip_d_.probe_retry) {
+      fdip_d_.probe_retry = false;
+      fdip_d_.probe_v = true;
+      fdip_d_.probe_cancel = false;
+      fdip_dc_req_v_ = true;
+      fdip_dc_req_addr_ = fdip_q_.probe_pa;
+    } else if (!fdip_q_.probe_v && fdip_d_.sending < 0 && !ho.mem_req_valid && find_free_slot() >= 0 && fdip_q_.pk_v) {
+      fdip_d_.pk_v = false;
+      const uint32_t pa = fdip_q_.pk_pa;
+      const uint32_t idx = fdip_q_.pk_idx;
+      const uint32_t ptag = pa >> 12;
+      if (!is_dup_pa(pa) && !peek_hit(idx, ptag)) {
         fdip_d_.probe_v = true;
         fdip_d_.probe_cancel = false;
+        fdip_d_.probe_pa = pa;
+        fdip_d_.probe_idx = idx;
         fdip_dc_req_v_ = true;
-        fdip_dc_req_addr_ = fdip_d_.probe_pa;
-      } else if (fdip_d_.sending < 0 && !ho.mem_req_valid && find_free_slot() >= 0 && fdip_d_.qn > 0) {
-        const pc_t va = fdip_d_.q[fdip_d_.qh];
-        fdip_d_.qh = (fdip_d_.qh + 1) % kFdipQ;
-        fdip_d_.qn--;
-        uint32_t pa = 0;
-        if (peek_translate(va, pa)) {
-          pa &= ~uint32_t(ICACHE_LINE_SIZE - 1u);
-          if (pa >= 0x80000000u) {
-            const uint32_t idx = static_cast<uint32_t>((va >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
-            const uint32_t ptag = pa >> 12;
-            if (!is_dup_pa(pa) && !peek_hit(idx, ptag)) {
-              fdip_d_.probe_v = true;
-              fdip_d_.probe_cancel = false;
-              fdip_d_.probe_pa = pa;
-              fdip_d_.probe_idx = idx;
-              fdip_dc_req_v_ = true;
-              fdip_dc_req_addr_ = pa;
-            }
-          }
+        fdip_dc_req_addr_ = pa;
+      }
+    }
+    if (!ci->refetch && !ci->fence_i && !fdip_d_.pk_v && fdip_d_.qn > 0) {
+      const pc_t va = fdip_d_.q[fdip_d_.qh];
+      fdip_d_.qh = (fdip_d_.qh + 1) % kFdipQ;
+      fdip_d_.qn--;
+      uint32_t pa = 0;
+      if (peek_translate(va, pa)) {
+        pa &= ~uint32_t(ICACHE_LINE_SIZE - 1u);
+        if (pa >= 0x80000000u) {
+          fdip_d_.pk_v = true;
+          fdip_d_.pk_pa = pa;
+          fdip_d_.pk_idx = static_cast<uint32_t>((va >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
         }
       }
     }
@@ -397,6 +434,7 @@ void ICacheTop::step(ICacheIn *ci, ICacheOut *co) {
 void ICacheTop::comb_calc(ICacheIn *ci, ICacheOut *co) {
   edge_ = {};
   edge_.reset = ci->reset;
+  edge_.refetch = ci->refetch;
   step(ci, co);
 }
 
@@ -406,12 +444,20 @@ void ICacheTop::comb_calc(ICacheIn *ci, ICacheOut *co) {
 // cycle's last (RTL: the memory-side outputs are those of the last step).
 void ICacheTop::invalidate_step(ICacheOut *co) {
   if (edge_.reset || edge_.n != 1) { fatal("[icache_top] ERROR: invalidate step without a fetch step\n"); }
+  edge_.had_invalidate = true;
   ICacheIn inv{};
   inv.invalidate_req = true;
   const icache_module_n::ICacheRegs q = mod_.io.regs;
+  const bool was_idle = (static_cast<icache_module_n::ICacheState>(q.state) == icache_module_n::IDLE);
   mod_.io.regs = mod_.io.reg_write;   // R1
   edge_.kill_step = true;
   step(&inv, co);
+  if (was_idle && !fdip_dc_req_v_) {
+    // Match icache_ctl.sv: when is_idle, any new miss entering SWAP_REQ is killed in the same cycle by invalidate;
+    // suppress its dead-on-arrival demand DCache probe.
+    out.probe_req->req_valid = false;
+    out.probe_req->req_addr = 0;
+  }
   edge_.kill_step = false;
   mod_.io.regs = q;
 }
@@ -424,9 +470,13 @@ void ICacheTop::seq() {
     fdip_q_ = FdipState{};
     fdip_d_ = FdipState{};
     fdip_d_valid_ = fdip_inst_en_ = fdip_pair_miss_en_ = false;
+    fdip_pair_miss_en_q_ = false; fdip_pair_miss_va_q_ = 0;
     fdip_dc_req_v_ = false; fdip_dc_req_addr_ = 0;
+    ptw_r_v_q_ = false; ptw_r_q_ = {};
   } else {
     mod_.seq();
+    ptw_r_v_q_ = ptw_r_v_d_;
+    if (ptw_take_d_) ptw_r_q_ = ptw_r_d_;
   }
   itlb.seq();   // (the kill step does not use the ITLB: a second seq would be a no-op)
   bool demand_tw_we = false;
@@ -481,7 +531,14 @@ void ICacheTop::seq() {
         }
       }
     }
-    if (fdip_pair_miss_en_) enqueue_fdip(&fdip_pair_miss_va_, 1, false);
+    if (fdip_pair_miss_en_q_) enqueue_fdip(&fdip_pair_miss_va_q_, 1, false);
+    if (edge_.refetch) {
+      fdip_pair_miss_en_q_ = false;
+      fdip_pair_miss_va_q_ = 0;
+    } else {
+      fdip_pair_miss_en_q_ = !edge_.had_invalidate && fdip_pair_miss_en_;
+      if (fdip_pair_miss_en_) fdip_pair_miss_va_q_ = fdip_pair_miss_va_;
+    }
   }
   fdip_d_valid_ = fdip_inst_en_ = fdip_pair_miss_en_ = false;
   edge_ = {};
