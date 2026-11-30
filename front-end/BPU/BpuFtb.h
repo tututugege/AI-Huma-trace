@@ -910,7 +910,22 @@ struct BpuFtb {
     }
   }
 
-  // ---- ZERO-T0-READ 1-Cycle Pure Commit Write Plan ----
+  // ---- ZERO-T0-READ 1-Cycle Pure Commit Write Plan (ExTAGE & ITT updates registered 1 cycle -> T2) ----
+  struct TageUpdPipe {
+    bool valid = false;
+    ExTageIdx ix{};
+    int slot = 0;
+    bool dir = false;
+    int base_ctr = 0;
+    bool meta_valid = false;
+    ExBlockTage::SlotMeta meta{};
+  };
+  struct IttUpdPipe {
+    bool valid = false;
+    FtbBlkIdx ix{};
+    target_addr_t target = 0;
+    BlockItt::Meta meta{};
+  };
   struct CommitPlan {
     bool valid = false;
     bool ev_has_taken = false;
@@ -920,8 +935,8 @@ struct BpuFtb {
     uint16_t ftb1_tag = 0;
     uint8_t ftb1_way = 0;
     FtbEnt ftb1_ent{};
-    ExBlockTage::WritePlan aex_tage_wp{};
-    BlockItt::WritePlan aitt_wp{};
+    TageUpdPipe tage_upd{};
+    IttUpdPipe itt_upd{};
   };
 
   void compute_commit_plan(const FtbBlkRec &rc, const FtbTrkBr &b, CommitPlan &p) const {
@@ -974,7 +989,7 @@ struct BpuFtb {
     const bool slot_meta_ok = rc.ftb1_meta.hit && (sl >= 0) && rc.ftb1_meta.ent.s[sl].valid &&
                               (rc.ftb1_meta.ent.s[sl].offset == b.offset);
 
-    // 2. 2-Ahead ExBlockTage / ITT, keyed like the read that predicted the block (A1, or self0)
+    // 2. 2-Ahead ExBlockTage / ITT inputs registered 1 cycle (tage_update_q / itt_update_q -> T2)
     const bool has_ah = rc.ah_v || rc.ah_self0;
     if (has_ah) {
       const bool is_s0 = !rc.ah_v && rc.ah_self0;
@@ -987,9 +1002,13 @@ struct BpuFtb {
           if (std::memcmp(rc.train_idx, aex.idx, sizeof aex.idx)) std::abort();
           std::memcpy(aex.idx, rc.train_idx, sizeof aex.idx);
         }
-        ExBlockTage::Pred ep;
-        ah_ex_tage_.compute_plan_from_meta(aex, sl ^ unsigned(rc.path_bit), b.actual_dir, slot_meta_ok,
-                                           rc.ah_ex_tage_meta.s[sl], p.aex_tage_wp, ep, int(en.s[sl].ctr));
+        p.tage_upd.valid = true;
+        p.tage_upd.ix = aex;
+        p.tage_upd.slot = sl ^ int(rc.path_bit);
+        p.tage_upd.dir = b.actual_dir;
+        p.tage_upd.base_ctr = int(en.s[sl].ctr);
+        p.tage_upd.meta_valid = slot_meta_ok;
+        p.tage_upd.meta = rc.ah_ex_tage_meta.s[sl];
       }
       if (br_ind(b.type) && b.actual_dir) {
         FtbBlkIdx aix = make_ahead_index(kbase, rc.base, kfh, rc.ex_fh, pbase, is_s0);
@@ -999,7 +1018,41 @@ struct BpuFtb {
           if ((aix.itt_idx[k] & BlockItt::mask) != idx) std::abort();
           aix.itt_idx[k] = idx;
         }
-        aitt_.compute_plan_from_meta(aix, b.target, true, rc.ah_itt_meta, p.aitt_wp);
+        p.itt_upd.valid = true;
+        p.itt_upd.ix = aix;
+        p.itt_upd.target = sv39_va_roundtrip(b.target);
+        p.itt_upd.meta = rc.ah_itt_meta;
+      }
+    }
+  }
+
+  void compute_tage_plan(const TageUpdPipe &u, ExBlockTage::WritePlan &wp) const {
+    wp = ExBlockTage::WritePlan{};
+    if (!u.valid) return;
+    ExBlockTage::Pred ep;
+    ah_ex_tage_.compute_plan_from_meta(u.ix, u.slot, u.dir, u.meta_valid, u.meta, wp, ep, u.base_ctr);
+  }
+  void compute_itt_plan(const IttUpdPipe &u, BlockItt::WritePlan &wp) const {
+    wp = BlockItt::WritePlan{};
+    if (!u.valid) return;
+    aitt_.compute_plan_from_meta(u.ix, u.target, true, u.meta, wp);
+  }
+
+  void s0_read_set(pc_t base, FtbEnt out_set[FTB_S1_W]) const {
+    const uint32_t s = ftb1_.index(base);
+    for (int w = 0; w < FTB_S1_W; w++) out_set[w] = ftb1_.e[s * ftb1_.W + w];
+  }
+  void s1_match_set(pc_t base, const FtbEnt in_set[FTB_S1_W], FtbRaw &r) const {
+    r = FtbRaw{};
+    const uint16_t tg = ftb1_.tag(base);
+    for (int w = 0; w < FTB_S1_W; w++) {
+      if (in_set[w].valid && in_set[w].tag == tg) {
+        r.ftb_hit = true;
+        r.ent = in_set[w];
+        r.ftb_meta.hit = true;
+        r.ftb_meta.way = static_cast<uint8_t>(w);
+        r.ftb_meta.ent = in_set[w];
+        return;
       }
     }
   }
@@ -1007,15 +1060,17 @@ struct BpuFtb {
   void apply_ftb1_write(uint32_t s, uint8_t way, const FtbEnt &ent) {
     ftb1_.e[s * ftb1_.W + way] = ent;
   }
-  void apply_commit_non_ftb(const CommitPlan &p) {
+  void apply_commit_ftb_meta(const CommitPlan &p) {
     if (!p.valid) return;
     mirror_ent_to_ftb0(p.ev.start, p.ftb1_ent, p.ev_has_taken);
     if (p.ftb1_wr) {
       ftb1_.wrb.insert(p.ftb1_s, p.ftb1_tag, p.ftb1_way, p.ftb1_ent);
       ftb1_.plru.touch(p.ftb1_s, p.ftb1_way);
     }
-    if (p.aex_tage_wp.valid) ah_ex_tage_.apply_plan(p.aex_tage_wp, false);
-    if (p.aitt_wp.wr_mask != 0) aitt_.apply_plan(p.aitt_wp);
+  }
+  void apply_tage_itt_plans(const ExBlockTage::WritePlan &tage_wp, const BlockItt::WritePlan &itt_wp) {
+    if (tage_wp.valid) ah_ex_tage_.apply_plan(tage_wp, false);
+    if (itt_wp.wr_mask != 0) aitt_.apply_plan(itt_wp);
   }
 
   void clear_false_branch_ftb0(pc_t base, pc_t nb_pc) {

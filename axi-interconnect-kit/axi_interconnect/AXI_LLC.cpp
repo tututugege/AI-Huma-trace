@@ -790,12 +790,13 @@ void AXI_LLC::try_schedule_prefetch(const AXI_LLCMissEntry_t &entry) {
 }
 
 void AXI_LLC::try_launch_prefetch_lookup() {
-  const auto &regs = io.reg_write;
+  if (io.regs.lookup_valid_r || io.reg_write.lookup_valid_r) return;
+  const auto &regs = io.regs;
   if (llc_bop().on) {
     BingoHw *bg = llc_bop().bingo;
     const bool has_bop = !bop_q_.empty();
     const bool has_bingo = (bg != nullptr) && !bg->q_empty();
-    if ((!has_bop && !has_bingo) || regs.lookup_valid_r || !io.ext_in.mem.prefetch_allow || !can_allocate_prefetch_mshr(regs)) return;
+    if ((!has_bop && !has_bingo) || !io.ext_in.mem.prefetch_allow || !can_allocate_prefetch_mshr(regs)) return;
     if (has_bop) bop_ev_.launched = true; else bop_ev_.launched_bingo = true;
     const uint32_t a = has_bop ? bop_q_.front() : (bg->q_head_line() * config_.line_bytes);
     if (find_mshr_by_line_addr(regs, a) >= 0) return;
@@ -804,7 +805,7 @@ void AXI_LLC::try_launch_prefetch_lookup() {
                  false);
     return;
   }
-  if (regs.lookup_valid_r || !io.ext_in.mem.prefetch_allow || has_demand_mshr(regs) ||
+  if (!io.ext_in.mem.prefetch_allow || has_demand_mshr(regs) ||
       count_free_mshrs(regs) != mshr_limit() || regs.prefetch_quiet_cycles_r == 0)
     return;
   const int slot = pick_prefetch_queue_slot(regs);
@@ -855,7 +856,7 @@ void AXI_LLC::drop_prefetch_slot(uint8_t slot) {
 }
 
 bool AXI_LLC::try_launch_pending_write_lookup() {
-  if (io.reg_write.lookup_valid_r) return false;
+  if (io.regs.lookup_valid_r || io.reg_write.lookup_valid_r) return false;
   const int m = pick_write_lookup_master(io.reg_write);
   if (m < 0) return false;
   auto &ctx = io.reg_write.write_ctx[m];
@@ -876,12 +877,12 @@ void AXI_LLC::accept_maintenance_request() {
 
 void AXI_LLC::drive_lookup_request() {
   if (!io.regs.lookup_valid_r || !io.reg_write.lookup_valid_r || io.regs.lookup_issued_r) return;
-  const uint32_t line = line_addr(config_, io.reg_write.lookup_addr_r);
-  if (victim_line_pending(io.reg_write, line) || llc_table_write_busy(io.table_out)) return;
-  if (!io.reg_write.lookup_is_prefetch_r &&
-      find_mshr_by_line_addr(io.reg_write, line) >= 0)
+  const uint32_t line = line_addr(config_, io.regs.lookup_addr_r);
+  if (victim_line_pending(io.regs, line) || llc_table_write_busy(io.table_out)) return;
+  if (!io.regs.lookup_is_prefetch_r &&
+      find_mshr_by_line_addr(io.regs, line) >= 0)
     return;
-  const uint32_t index = set_index(config_, io.reg_write.lookup_addr_r);
+  const uint32_t index = set_index(config_, io.regs.lookup_addr_r);
   for (auto *r : {&io.table_out.data, &io.table_out.meta, &io.table_out.valid, &io.table_out.repl}) {
     r->enable = true;
     r->index = index;
@@ -1350,11 +1351,25 @@ void AXI_LLC::drive_write_path() {
   }
 
   // a queued write becomes the master's write context when the previous one is fully retired
+  // victim hazard check uses start-of-tick registered MSHR/write-ctx state (decoupled from stage-2 own_resp/commit)
+  auto fill_victim_blocked = [&](uint32_t line) {
+    for (uint8_t wm2 = 0; wm2 < NUM_WRITE_MASTERS; ++wm2) {
+      const auto &c = r.write_ctx[wm2];
+      if (c.valid && !c.bypass && c.cache_pending && c.victim_dirty && c.victim_addr == line) return true;
+    }
+    for (uint32_t s = 0; s < mshr_limit(); ++s) {
+      const auto &ms = r.mshr[s];
+      if (ms.valid && !ms.bypass && ms.victim_dirty && !ms.refill_committed && ms.victim_addr == line &&
+          (ms.refill_valid || ms.victim_writeback_done))
+        return true;
+    }
+    return false;
+  };
   for (uint32_t off = 0; off < NUM_WRITE_MASTERS; ++off) {
     const uint32_t m = (r.rr_write_master_r + off) % NUM_WRITE_MASTERS;
     if (w.write_ctx[m].valid || w.write_resp_valid_r[m]) continue;
     const auto *e = write_queue_front(w, uint8_t(m));
-    if (e == nullptr || victim_line_pending(w, line_addr(config_, e->addr))) continue;
+    if (e == nullptr || fill_victim_blocked(line_addr(config_, e->addr))) continue;
     auto &ctx = w.write_ctx[m];
     ctx = {};
     ctx.valid = true;
@@ -1381,7 +1396,7 @@ void AXI_LLC::drive_write_path() {
 // A dirty victim is written back from a snapshot; the refill may proceed once the snapshot is held by the victim slot
 // or queue. Returns false while a write still owns the victim's cache state.
 bool AXI_LLC::externalize_read_victim(uint8_t slot, const AXI_LLCMissEntry_t &entry) {
-  if (!entry.victim_dirty || entry.victim_writeback_done) return true;
+  if (!entry.victim_dirty || io.regs.mshr[slot].victim_writeback_done) return true;
   if (victim_snapshot_waits_for_write_resolution(io.regs, entry.victim_addr)) return false;
   const auto &w = io.reg_write;
   const bool in_victim_slot = w.victim_wb_valid_r && !w.victim_wb_for_write_r && w.victim_wb_addr_r == entry.victim_addr &&
@@ -1425,21 +1440,10 @@ void AXI_LLC::drive_mem_read_path() {
     }
   }
 
-  // issue the next memory read; a bypass read allocated this very cycle may go out right away
-  int slot = pick_mem_issue_slot(r);
-  bool from_write_regs = false;
-  if (slot < 0) {
-    for (uint32_t cand = 0; cand < mshr_limit(); ++cand) {
-      const auto &e = w.mshr[cand];
-      if (e.valid && e.bypass && !e.mem_req_issued && !e.refill_valid && !r.mshr[cand].valid) {
-        slot = int(cand);
-        from_write_regs = true;
-        break;
-      }
-    }
-  }
+  // issue the next memory read from start-of-tick registered MSHRs (decoupled from stage-3 allocation)
+  const int slot = pick_mem_issue_slot(r);
   if (slot >= 0) {
-    const auto &e = from_write_regs ? w.mshr[slot] : r.mshr[slot];
+    const auto &e = r.mshr[slot];
     io.ext_out.mem.read_req_valid = true;
     io.ext_out.mem.read_req_addr = e.line_addr;
     io.ext_out.mem.read_req_size = e.bypass ? e.total_size : uint8_t(config_.line_bytes - 1);
@@ -1450,7 +1454,11 @@ void AXI_LLC::drive_mem_read_path() {
     }
   }
 
-  // commit one refill
+  // commit one refill (paused on the single tick that stage 3 lookup resolution is active)
+  const bool valid_table_ready = io.lookup_in.valid_valid && io.lookup_in.valid.size() >= valid_row_bytes(config_);
+  const bool lookup_act = r.lookup_valid_r && r.lookup_issued_r && io.lookup_in.data_valid && io.lookup_in.meta_valid &&
+                          valid_table_ready && io.lookup_in.repl_valid;
+  if (lookup_act) return;
   const int cs = pick_refill_commit_slot(r);
   if (cs < 0) return;
   const uint8_t commit_slot = uint8_t(cs);
@@ -1511,9 +1519,10 @@ void AXI_LLC::drive_mem_read_path() {
 // Request acceptance and the cycle function
 // ---------------------------------------------------------------------------------------------
 
-// pick_new_read_master already excluded every collision (pending writes, victims, same-line MSHRs, busy lookup).
+// pick_new_read_master already excluded every collision (start-of-tick registered lists, decoupled from stage 3/4).
 void AXI_LLC::accept_new_requests() {
-  const int master = pick_new_read_master(io.reg_write);
+  if (io.regs.lookup_valid_r || io.reg_write.lookup_valid_r) return;
+  const int master = pick_new_read_master(io.regs);
   if (master < 0) return;
   const auto &req = io.ext_in.upstream.read_req[master];
   io.ext_out.upstream.read_req[master].ready = true;
