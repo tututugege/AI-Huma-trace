@@ -43,8 +43,8 @@ public:
   void comb_fetch();
   void comb_invalidate();   // a predecode flush: the invalidate step K   // the address popped from the fetch-address FIFO into the I-cache
   void set_context(SimContext *ctx) { bind_.ctx_set = ctx; }
-  // the ITLB's walk port is the I-cache's out.itlb_walk (FrontTop::init, after SimCpu bound it)
-  void bind_walk() { itlb.walk_resp = in.itlb_walk; itlb.walk_req = out.itlb_walk; }
+  // the ITLB's walk port is buffered by a 1-cycle boundary register on PTW responses (icache_itlb.sv)
+  void bind_walk() { itlb.walk_resp = &itlb_walk_resp_buf_; itlb.walk_req = &itlb_walk_req_buf_; }
 
   bool read_ready(bool hold_for_recovery, bool reset) const;   // from the registers (before the comb of the cycle)
   void comb_calc(ICacheIn *ci, ICacheOut *co);              // the fetch step R1 = N(R0)
@@ -76,6 +76,10 @@ private:
     bool probe_v = false, probe_retry = false, probe_cancel = false;
     uint32_t probe_pa = 0;
     uint32_t probe_idx = 0;
+    // 1-cycle peek translation stage (icache_fdip.sv pk_v_q/pk_pa_q/pk_idx_q)
+    bool pk_v = false;
+    uint32_t pk_pa = 0;
+    uint32_t pk_idx = 0;
     bool fb_v = false;
     uint32_t fb_idx = 0, fb_ptag = 0;
     uint32_t fb_line[ICACHE_WORD_NUM] = {};
@@ -88,8 +92,16 @@ private:
   uint32_t fdip_inst_line_[ICACHE_WORD_NUM] = {};
   bool fdip_pair_miss_en_ = false;
   pc_t fdip_pair_miss_va_ = 0;
+  // 1-cycle register on Block-B miss enqueue into FDIP (icache.sv b_miss_en_q/b_miss_va_q)
+  bool fdip_pair_miss_en_q_ = false;
+  pc_t fdip_pair_miss_va_q_ = 0;
   bool fdip_dc_req_v_ = false;
   uint32_t fdip_dc_req_addr_ = 0;
+  // 1-cycle boundary register on ITLB PTW response (icache_itlb.sv ptw_r_v_q/ptw_r_q)
+  PtwWalkPortCombOut itlb_walk_resp_buf_{};
+  PtwWalkPortCombIn itlb_walk_req_buf_{};
+  bool ptw_r_v_q_ = false, ptw_r_v_d_ = false, ptw_take_d_ = false;
+  PtwWalkResp ptw_r_q_{}, ptw_r_d_{};
 
   using TagTable = GenericTable<ICACHE_SET_NUM, ICACHE_WAY_NUM, ICACHE_TAG_BITS>;
   using ValidTable = GenericTable<ICACHE_SET_NUM, ICACHE_WAY_NUM, 1>;
@@ -121,6 +133,8 @@ private:
   // the same cycle sees them (forwarded, as through a write-through bypass).
   struct Edge {
     bool reset = false;                 // reset this cycle: arrays and module back to the reset state at the edge
+    bool refetch = false;               // refetch in step 0 (clears b_miss_en_q)
+    bool had_invalidate = false;        // invalidate step K ran this cycle (suppresses b_miss_en_q)
     int n = 0;                          // steps of this cycle (1, or 2 with the invalidate)
     icache_module_n::ICacheTableWrite tw[2] = {};   // each step's table write, applied in order at the edge
     bool kill_step = false;             // inside invalidate_step (K must not use the ITLB)

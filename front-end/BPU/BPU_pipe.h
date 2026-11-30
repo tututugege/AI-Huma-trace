@@ -171,7 +171,8 @@ class BpuPipe {
     uint16_t blk_seq = 0;
     uint8_t epoch = 0;
     Blk R[MAIN_LAT];
-    FtbRaw ftb_raw;
+    FtbEnt s1_ftb_set[FTB_S1_W]{}; // S0-launched Main FTB1 SRAM read output, matched in S1
+    FtbRaw ftb_raw;                // S1-matched Main FTB1 entry registered for S2
     bool replay_pending = false;
     FtbAhPipe ah_pipe;     // A0: 2-Ahead read launched this cycle
     FtbAhPipe ah_a1_raw;   // A1: registered A0 result, used by the next S0 issue
@@ -189,6 +190,9 @@ class BpuPipe {
     FtbEnt clr_t1_set[FTB_S1_W]{};
     // T0 -> T1 commit training register (bpu_ftb_brq.sv)
     TrainPipeEnt train_pipe{};
+    // T1 -> T2 ExTAGE / ITT update pipeline registers (bpu_ftb_arrays.sv)
+    BpuFtb::TageUpdPipe tage_upd_q{};
+    BpuFtb::IttUpdPipe itt_upd_q{};
   };
 
   struct Txn {
@@ -199,6 +203,10 @@ class BpuPipe {
     bool ftb_rec_v = false;
     FtbBlkRec ftb_rec{};
     BpuFtb::CommitPlan cp{};
+    ExBlockTage::WritePlan t2_tage_wp{};
+    BlockItt::WritePlan t2_itt_wp{};
+    BpuFtb::TageUpdPipe next_tage_upd{};
+    BpuFtb::IttUpdPipe next_itt_upd{};
     bool do_ftb1_wr = false;
     FtbWrBuf ftb1_wr{};
     FtbWrBuf next_ftb1_wb{};
@@ -226,6 +234,10 @@ class BpuPipe {
       pmu_ptab_stall = false;
       ftb_rec_v = false;
       cp = BpuFtb::CommitPlan{};
+      t2_tage_wp = ExBlockTage::WritePlan{};
+      t2_itt_wp = BlockItt::WritePlan{};
+      next_tage_upd = BpuFtb::TageUpdPipe{};
+      next_itt_upd = BpuFtb::IttUpdPipe{};
       do_ftb1_wr = false;
       next_ftb1_wb = FtbWrBuf{};
       do_clr_ftb0 = do_fast_ftb0 = do_clr_wr = do_clr_rd = false;
@@ -505,8 +517,9 @@ class BpuPipe {
       n.blk_seq = seq0 + 1;
     }
 
-    const Blk s1_blk = n.R[0];  // registered S1 block reading Main S2 SRAM this cycle
+    const Blk s1_blk = n.R[0];  // registered S1 block matching S0-launched Main FTB1 read this cycle
     const Blk s2_blk = n.R[MAIN_LAT - 1];  // registered last-stage block evaluated by decide() before R shifts!
+    const pc_t s0_pc_start = n.pc;
     n.R[1] = n.R[0];
     n.R[0].valid = false;
 
@@ -586,43 +599,56 @@ class BpuPipe {
     if (n.train_pipe.valid) {
       const auto &e = n.train_pipe;
       ftb_.compute_commit_plan(e.rc, e.br, t.cp);
+      t.next_tage_upd = t.cp.tage_upd;
+      t.next_itt_upd = t.cp.itt_upd;
       fpr::up(static_cast<uint32_t>(e.q.pc), e.q.actual_dir, e.q.type, static_cast<uint32_t>(e.q.target), e.q.pred_dir,
               e.q.pcpn, e.q.is_rvc, static_cast<uint64_t>(static_cast<uint32_t>(e.rc.base)),
               (static_cast<uint32_t>(e.br.carried) << 4) | static_cast<uint32_t>(e.br.offset));
     }
     t.next_train_pipe = pop_ent;
 
+    // T2: compute ExTAGE / ITT write plans from registered tage_upd_q / itt_upd_q (1-cycle pipeline)
+    ftb_.compute_tage_plan(n.tage_upd_q, t.t2_tage_wp);
+    ftb_.compute_itt_plan(n.itt_upd_q, t.t2_itt_wp);
+
     // Per-table 1RW bank masks of the Ahead ExBlockTage / ITT written this cycle (a write wins over a read: the read is suppressed)
     const uint32_t ah_ex_bmask = uint32_t(ftb_.ah_ex_tage_.nbanks - 1);
     uint8_t ah1_ex_tage_busy[EX_TN] = {};
     uint8_t ah1_itt_busy[ITT_MAX_EXT] = {};
-    if (t.cp.valid) {
-      if (t.cp.aex_tage_wp.valid) {
-        for (int k = 0; k < EX_TN; k++) {
-          if ((t.cp.aex_tage_wp.tbl_wr_mask >> k) & 1u) {
-            ah1_ex_tage_busy[k] |= static_cast<uint8_t>(1u << (t.cp.aex_tage_wp.tbl_idx[k] & ah_ex_bmask));
-          }
-        }
-      }
-      for (int k = 0; k < ITT_MAX_EXT; k++) {
-        if ((t.cp.aitt_wp.wr_mask >> k) & 1u) {
-          ah1_itt_busy[k] |= static_cast<uint8_t>(1u << (t.cp.aitt_wp.idx[k] & uint32_t(BPU_AH1_BANKS - 1)));
+    if (t.t2_tage_wp.valid) {
+      for (int k = 0; k < EX_TN; k++) {
+        if ((t.t2_tage_wp.tbl_wr_mask >> k) & 1u) {
+          ah1_ex_tage_busy[k] |= static_cast<uint8_t>(1u << (t.t2_tage_wp.tbl_idx[k] & ah_ex_bmask));
         }
       }
     }
-
-    // ---- Step 2: S1 Main FTB read and A0 Ahead ExBlockTage / ITT reads ----
-    uint32_t ftb1_rd_mask = 0;
-    if (s1_blk.valid) {
-      ftb1_rd_mask |= 1u << s2_bank_of_w(static_cast<uint32_t>(s1_blk.base >> SLOT_SHIFT));
-      if (n.R[1].valid) {
-        ftb_.s1_read(s1_blk.base, n.ftb_raw);
-        // self0: the A0 read launched last cycle was keyed by this very block; reuse it when the block has no A1 of its own
-        if (!s1_blk.ah_v && old_ah_a0.valid && old_ah_a0.key_base == s1_blk.base) {
-          n.ftb_raw.self0_v = true;
-          n.ftb_raw.self0_pipe = old_ah_a0;
-        }
+    for (int k = 0; k < ITT_MAX_EXT; k++) {
+      if ((t.t2_itt_wp.wr_mask >> k) & 1u) {
+        ah1_itt_busy[k] |= static_cast<uint8_t>(1u << (t.t2_itt_wp.idx[k] & uint32_t(BPU_AH1_BANKS - 1)));
       }
+    }
+
+    // ---- Step 2: S0 Main FTB1 SRAM read, S1 match -> S2 register, and A0 Ahead ExBlockTage / ITT reads ----
+    // Matches bpu.sv ftb1_spec_read = !refetch && icache_read_ready (launched at s0_pc_start before S2 override)
+    uint32_t ftb1_rd_mask = 0;
+    const bool ftb1_spec_read = !in.refetch && in.icache_read_ready;
+    if (ftb1_spec_read) {
+      ftb1_rd_mask |= 1u << s2_bank_of_w(static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT));
+    }
+    // S1 matches previous cycle's S0 SRAM read against s1_blk.base and registers s2_ftb_*_q
+    if (s1_blk.valid) {
+      ftb_.s1_match_set(s1_blk.base, n.s1_ftb_set, n.ftb_raw);
+      if (n.R[1].valid && !s1_blk.ah_v && old_ah_a0.valid && old_ah_a0.key_base == s1_blk.base) {
+        n.ftb_raw.self0_v = true;
+        n.ftb_raw.self0_pipe = old_ah_a0;
+      }
+    } else {
+      n.ftb_raw.ftb_hit = false;
+      n.ftb_raw.ftb_meta.hit = false;
+    }
+    // S0 launches synchronous Main FTB1 SRAM read for next cycle's S1
+    if (ftb1_spec_read) {
+      ftb_.s0_read_set(s0_pc_start, n.s1_ftb_set);
     }
 
     if (s0_launched) {
@@ -643,32 +669,24 @@ class BpuPipe {
     }
     for (int k = 0; k < EX_TN; k++) t.ah1_ex_tbl_busy[k] = ah1_ex_tage_busy[k];
 
-    // ---- Step 3: Main FTB 1-entry write buffer (prediction wins the 1RW bank) + predecode false-branch clear ----
+    // ---- Step 3: Main FTB 1-entry write buffer (only registered wb_v_q arbitrates SRAM; new_ftb_wr enters wb) ----
     auto arbitrate_ftb_wb = [](const FtbWrBuf &old_wb, bool new_v, uint32_t new_s, uint8_t new_w, const FtbEnt &new_e,
                                uint32_t &rd_mask, uint32_t bank_mask,
                                bool &do_wr, FtbWrBuf &wr_out, FtbWrBuf &next_wb) {
       FtbWrBuf nw{};
       nw.valid = new_v; nw.set = new_s; nw.way = new_w; nw.ent = new_e;
+      do_wr = false;
       if (old_wb.valid) {
         const uint32_t obk = old_wb.set & bank_mask;
         if (((rd_mask >> obk) & 1u) == 0) {
           do_wr = true;
           wr_out = old_wb;
           rd_mask |= (1u << obk);
-          if (new_v) next_wb = nw;
-        } else {
-          next_wb = new_v ? nw : old_wb;
-        }
-      } else if (new_v) {
-        const uint32_t nbk = new_s & bank_mask;
-        if (((rd_mask >> nbk) & 1u) == 0) {
-          do_wr = true;
-          wr_out = nw;
-          rd_mask |= (1u << nbk);
-        } else {
-          next_wb = nw;
         }
       }
+      if (new_v) next_wb = nw;
+      else if (old_wb.valid && !do_wr) next_wb = old_wb;
+      else next_wb = FtbWrBuf{};
     };
 
     arbitrate_ftb_wb(n.ftb1_wb, t.cp.valid && t.cp.ftb1_wr, t.cp.ftb1_s, t.cp.ftb1_way, t.cp.ftb1_ent,
@@ -777,8 +795,9 @@ class BpuPipe {
       st_.clr_t1_base = t.clr_rd_base;
       st_.clr_t1_pc = t.clr_rd_pc;
     }
-    if (t.cp.valid) ftb_.apply_commit_non_ftb(t.cp);
+    if (t.cp.valid) ftb_.apply_commit_ftb_meta(t.cp);
     else if (t.do_fast_ftb0) ftb_.mirror_ent_to_ftb0(t.fast_ftb0_base, t.fast_ftb0_ent, true);
+    ftb_.apply_tage_itt_plans(t.t2_tage_wp, t.t2_itt_wp);
     if (t.do_ftb1_wr) ftb_.apply_ftb1_write(t.ftb1_wr.set, t.ftb1_wr.way, t.ftb1_wr.ent);
     if (t.do_clr_ftb0) ftb_.clear_false_branch_ftb0(t.clr_ftb0_base, t.clr_ftb0_pc);
     if (t.do_clr_wr) ftb_.apply_ftb1_clr_write(t.clr_wr_set, t.clr_wr_tg, t.clr_wr_way, t.clr_wr_ent);
@@ -790,6 +809,8 @@ class BpuPipe {
     st_.clr_pend_base = t.next_clr_pend_base;
     st_.clr_pend_pc = t.next_clr_pend_pc;
     st_.train_pipe = t.next_train_pipe;
+    st_.tage_upd_q = t.next_tage_upd;
+    st_.itt_upd_q = t.next_itt_upd;
   }
 };
 
