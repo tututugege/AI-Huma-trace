@@ -15,9 +15,10 @@ uint32_t mem_read(uint32_t paddr);
 // Architectural (committed) memory read for PTW: excludes uncommitted stores still in the ROB.
 uint32_t mem_read_committed(uint32_t paddr);
 xlen_t arch_gpr(int idx);   // the function model's integer register (the program's exit code: a0 at EBREAK)
-// the 32-bit window that starts at a 2-byte aligned address (RVC=1 fetch); the same as mem_read for a 4-byte aligned address
+// the 32-bit window that starts at a 2-byte aligned address (RVC=1 fetch); committed memory only (uncommitted stores never reach ICache)
 inline uint32_t fetch_window_at(uint32_t paddr) {
-  return (paddr & 2u) ? ((mem_read(paddr & ~3u) >> 16) | (mem_read((paddr & ~3u) + 4u) << 16)) : mem_read(paddr);
+  return (paddr & 2u) ? ((mem_read_committed(paddr & ~3u) >> 16) | (mem_read_committed((paddr & ~3u) + 4u) << 16))
+                      : mem_read_committed(paddr);
 }
 void on_dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t rob_idx, uint32_t len = 4);
 void on_mispredict(uint64_t branch_uid);          // keep entries with uid <= branch_uid

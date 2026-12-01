@@ -423,6 +423,8 @@ struct StoreReq {
   wire<8> strb;
   wire<32> req_id;
   wire<1> replay;
+  wire<1> l2_valid = false;
+  wire<3> l2_word = 0;
 };
 
 

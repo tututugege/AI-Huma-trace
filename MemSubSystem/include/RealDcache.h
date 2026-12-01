@@ -41,6 +41,8 @@ struct S1S2Reg {
         reg<1>     replayed  = false; // whether this store has been replayed due to MSHR full or conflict, used to avoid accepting new requests for the same store and causing starvation when there are multiple back-to-back misses
         reg<1>     bank_conflict = false;
         reg<1>     perf_replay = false;
+        reg<1>     l2_valid = false;
+        reg<3>     l2_word  = 0;
     } stores[LSU_STA_COUNT];
 };
 // Comb phases in this block's own ports (MemSubsystem::init binds them; scripts/comb/modules.py checks them):
@@ -88,6 +90,8 @@ private:
         reg<32> addr = 0;
         reg<8> strb = 0;
         reg<32> req_id = 0;
+        reg<1> l2_valid = false;
+        reg<3> l2_word = 0;
     };
     struct BankRetryState {
         BankRetryLoad loads[LSU_LDU_COUNT];
@@ -95,11 +99,21 @@ private:
     };
 
     // registers: q (read in comb through a const reference, written only by seq / init) and d (comb writes it; d == q at the start of every cycle)
+    static constexpr int kMaxSwbEntries = 16;
+    struct SwbEntry {
+        bool valid = false;
+        uint16_t set_idx = 0;
+        uint8_t way_idx = 0;
+        uint8_t bank_mask = 0;
+    };
     struct Regs {
         S1S2Reg s1s2;               // the stage-1 -> stage-2 pipeline register
         BankRetryState bank_retry;  // per-port hidden retry latches for LSU bank conflicts
+        SwbEntry swb[kMaxSwbEntries]; // optional Load-priority store write-coalescing buffer (DCACHE_SWB)
     };
     Regs q_, d;
+    uint32_t fill_victim_ = 0;
+    uint32_t fill_way_tgt_ = 0;
     // Combinational scratch from comb_stage2() to comb_stage1(); not sequenced state.
     FillReqMerge fill_req_merge_wires[LSU_STA_COUNT] = {};
     BankRetryState bank_retry_issue_wires = {};

@@ -1,0 +1,1312 @@
+#include "AXI_L2.h"
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+
+namespace axi_interconnect {
+
+namespace {
+
+inline uint32_t u32_log2(uint32_t v) {
+  uint32_t r = 0;
+  while (v > 1u) {
+    v >>= 1u;
+    ++r;
+  }
+  return r;
+}
+
+inline sim_ddr::axi_data_t pack_u32_beat(uint32_t w0) {
+  sim_ddr::axi_data_t v{};
+  axi_compat::set_u32(v, 0, w0);
+  return v;
+}
+
+inline sim_ddr::axi_strb_t pack_strb_32(uint32_t mask) {
+  sim_ddr::axi_strb_t s{};
+  for (uint32_t b = 0; b < 32u; ++b) {
+    if ((mask >> b) & 1u) axi_compat::set_bit(s, b, true);
+  }
+  return s;
+}
+
+} // namespace
+
+// ============================================================================
+// Bank Helpers
+// ============================================================================
+
+void AXI_L2::Bank::reset(uint32_t bank_id, const AXI_L2Config &cfg) {
+  id = bank_id;
+  sets = cfg.sets_per_bank();
+  ways = cfg.ways;
+  const size_t n = size_t(sets) * ways;
+  tag.assign(n, 0u);
+  valid.assign(n, 0u);
+  dirty.assign(n, 0u);
+  pf_bit.assign(n, 0u);
+  pf_src_bingo.assign(n, 0u);
+  rrpv.assign(n, 3u);
+  ptw_q.clear();
+  rd_q.clear();
+  wr_q.clear();
+  pf_q.clear();
+  r_out_q.clear();
+  tag_pipe.clear();
+  data_pipe.clear();
+  mshr.assign(cfg.mshr_per_bank, MshrEnt{});
+  vqd.assign(cfg.vqd_per_bank, VqdEnt{});
+  tag_port_used = false;
+  data_port_used = false;
+  ev_pend = false;
+  s2_stalled = false;
+}
+
+uint32_t AXI_L2::Bank::free_mshr_count() const {
+  uint32_t c = 0;
+  for (const auto &m : mshr) if (m.state == MshrState::FREE) ++c;
+  return c;
+}
+
+uint32_t AXI_L2::Bank::inflight_pf_count() const {
+  uint32_t c = 0;
+  for (const auto &m : mshr) {
+    if (m.state != MshrState::FREE && m.is_pf && m.waiter_cnt == 0 && !m.stale_drop) ++c;
+  }
+  return c;
+}
+
+uint32_t AXI_L2::Bank::free_vqd_count() const {
+  uint32_t c = 0;
+  for (const auto &v : vqd) if (v.state == VqdState::FREE) ++c;
+  return c;
+}
+
+int AXI_L2::Bank::find_free_mshr() const {
+  for (size_t i = 0; i < mshr.size(); ++i) {
+    if (mshr[i].state == MshrState::FREE) return int(i);
+  }
+  return -1;
+}
+
+int AXI_L2::Bank::find_free_vqd() const {
+  for (size_t i = 0; i < vqd.size(); ++i) {
+    if (vqd[i].state == VqdState::FREE) return int(i);
+  }
+  return -1;
+}
+
+int AXI_L2::Bank::find_mshr_by_line(uint32_t line, bool include_stale) const {
+  for (size_t i = 0; i < mshr.size(); ++i) {
+    const auto &m = mshr[i];
+    if (m.state == MshrState::FREE) continue;
+    if (!include_stale && m.stale_drop) continue;
+    if ((m.addr & ~63u) == line) return int(i);
+  }
+  return -1;
+}
+
+bool AXI_L2::Bank::line_in_tag_pipe(uint32_t line) const {
+  for (const auto &p : tag_pipe) {
+    if (p.kind != OpKind::NONE && (p.addr & ~63u) == line) return true;
+  }
+  return false;
+}
+
+bool AXI_L2::Bank::line_in_vqd(uint32_t line) const {
+  for (const auto &v : vqd) {
+    if (v.state != VqdState::FREE && (v.addr & ~63u) == line) return true;
+  }
+  return false;
+}
+
+bool AXI_L2::Bank::line_in_wr_q(uint32_t line) const {
+  for (const auto &w : wr_q) {
+    if ((w.addr & ~63u) == line) return true;
+  }
+  return false;
+}
+
+// ============================================================================
+// SRRIP Replacement
+// ============================================================================
+
+uint32_t AXI_L2::srrip_pick_victim(const Bank &bk, uint32_t set) {
+  const size_t base = size_t(set) * bk.ways;
+  for (uint32_t w = 0; w < bk.ways; ++w) {
+    if (!bk.valid[base + w]) return w;
+  }
+  uint8_t max_r = 0;
+  uint32_t vic = 0;
+  for (uint32_t w = 0; w < bk.ways; ++w) {
+    if (bk.rrpv[base + w] > max_r) {
+      max_r = bk.rrpv[base + w];
+      vic = w;
+      if (max_r == 3u) break;
+    }
+  }
+  return vic;
+}
+
+void AXI_L2::srrip_insert(Bank &bk, uint32_t set, uint32_t way) {
+  const size_t base = size_t(set) * bk.ways;
+  uint8_t max_r = 0;
+  for (uint32_t w = 0; w < bk.ways; ++w) {
+    if (bk.rrpv[base + w] > max_r) max_r = bk.rrpv[base + w];
+  }
+  const uint8_t add = uint8_t(3u - max_r);
+  if (add != 0u) {
+    for (uint32_t w = 0; w < bk.ways; ++w) {
+      bk.rrpv[base + w] = uint8_t(bk.rrpv[base + w] + add);
+    }
+  }
+  bk.rrpv[base + way] = 2u;
+}
+
+// ============================================================================
+// Configuration & Lifecycle
+// ============================================================================
+
+void AXI_L2::set_config(const AXI_L2Config &cfg) {
+  cfg_ = cfg;
+  enabled_ = cfg_.enable && cfg_.valid();
+}
+
+void AXI_L2::init() {
+  stats_ = {};
+  dn_ddr_io = {};
+  dn_mmio_io = {};
+  for (uint32_t m = 0; m < NUM_READ_MASTERS; ++m) {
+    up_rd_q_[m] = {};
+    rd_acc_q_[m] = false;
+    rd_acc_id_q_[m] = 0;
+    up_r_q_[m].clear();
+  }
+  for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
+    up_wr_q_[w] = {};
+    wr_acc_q_[w] = false;
+    up_b_q_[w].clear();
+  }
+  dn_ar_ = {};
+  dn_wr_ = {};
+  mmio_rd_ = {};
+  mmio_wr_ = {};
+  dn_ar_rr_ = 0;
+  dn_aw_rr_ = 0;
+  up_r_rr_ = 0;
+  up_rd_rr_ = 0;
+  ic_front_stall_ = 0;
+  ic_switch_hold_ = false;
+  bop_q_.clear();
+  bingo_.reset();
+  if (cfg_.pf_bop_enable) {
+    bop_ = std::make_unique<Bop>("L2_BOP");
+  } else {
+    bop_.reset();
+  }
+
+  enabled_ = cfg_.enable && cfg_.valid();
+  if (!enabled_) {
+    banks_.clear();
+    return;
+  }
+
+  bank_bits_ = u32_log2(cfg_.banks);
+  bank_mask_ = cfg_.banks - 1u;
+  const uint32_t sets = cfg_.sets_per_bank();
+  const uint32_t set_bits = u32_log2(sets);
+  set_shift_ = 6u + bank_bits_;
+  set_mask_ = sets - 1u;
+  tag_shift_ = set_shift_ + set_bits;
+
+  banks_.resize(cfg_.banks);
+  for (uint32_t b = 0; b < cfg_.banks; ++b) {
+    banks_[b].reset(b, cfg_);
+  }
+}
+
+uint32_t AXI_L2::warm_access(uint32_t addr, bool is_write, bool *victim_dirty, bool *was_miss) {
+  if (victim_dirty) *victim_dirty = false;
+  if (was_miss) *was_miss = false;
+  if (!enabled_ || !is_ram_line_ok(addr)) return 0xffffffffu;
+  Bank &bk = banks_[bank_of(addr)];
+  const uint32_t set = set_of(addr);
+  const uint32_t tag = tag_of(addr);
+  const size_t base = size_t(set) * bk.ways;
+  for (uint32_t w = 0; w < bk.ways; ++w) {
+    if (bk.valid[base + w] && bk.tag[base + w] == tag) {
+      bk.rrpv[base + w] = 0u;
+      if (is_write) bk.dirty[base + w] = 1u;
+      return 0xffffffffu;
+    }
+  }
+  if (was_miss) *was_miss = true;
+  const uint32_t vic = srrip_pick_victim(bk, set);
+  uint32_t evict_addr = 0xffffffffu;
+  if (bk.valid[base + vic]) {
+    evict_addr = addr_of(bk.id, set, bk.tag[base + vic]);
+    if (victim_dirty) *victim_dirty = (bk.dirty[base + vic] != 0);
+  }
+  bk.valid[base + vic] = 1u;
+  bk.tag[base + vic] = tag;
+  bk.dirty[base + vic] = is_write ? 1u : 0u;
+  bk.pf_bit[base + vic] = 0u;
+  bk.pf_src_bingo[base + vic] = 0u;
+  srrip_insert(bk, set, vic);
+  return evict_addr;
+}
+
+void AXI_L2::print_stats() const {
+  if (!enabled_) return;
+  uint64_t tot_acc = 0, tot_hit = 0, tot_miss = 0, tot_mrg = 0;
+  for (int m = 0; m < NUM_READ_MASTERS; ++m) {
+    tot_acc += stats_.rd_access[m];
+    tot_hit += stats_.rd_hit[m];
+    tot_miss += stats_.rd_miss[m];
+    tot_mrg += stats_.rd_merge[m];
+  }
+  const double hr = tot_acc ? (100.0 * double(tot_hit) / double(tot_acc)) : 0.0;
+  std::printf("[L2] %lluKB %uw %ub (tag=%u data=%u extra=%u): rd=%llu hit=%llu (%.2f%%) miss=%llu mrg=%llu "
+              "| ic=%llu/%llu dc=%llu/%llu ptw=%llu/%llu | wr=%llu hit=%llu dirty_ev=%llu clean_ev=%llu "
+              "| pf_bop=%llu pf_bingo=%llu useful=%llu late=%llu stale=%llu 1rw_stalls=%llu\n",
+              (unsigned long long)(cfg_.size_bytes >> 10), cfg_.ways, cfg_.banks,
+              cfg_.tag_lat, cfg_.data_lat, cfg_.resp_extra_lat,
+              (unsigned long long)tot_acc, (unsigned long long)tot_hit, hr,
+              (unsigned long long)tot_miss, (unsigned long long)tot_mrg,
+              (unsigned long long)stats_.rd_hit[MASTER_ICACHE], (unsigned long long)stats_.rd_access[MASTER_ICACHE],
+              (unsigned long long)stats_.rd_hit[MASTER_DCACHE_R], (unsigned long long)stats_.rd_access[MASTER_DCACHE_R],
+              (unsigned long long)stats_.rd_hit[MASTER_PTW_R], (unsigned long long)stats_.rd_access[MASTER_PTW_R],
+              (unsigned long long)stats_.wr_access, (unsigned long long)stats_.wr_hit,
+              (unsigned long long)stats_.dirty_evicts, (unsigned long long)stats_.clean_evicts_sent,
+              (unsigned long long)stats_.pf_bop_issued, (unsigned long long)stats_.pf_bingo_issued,
+              (unsigned long long)stats_.pf_useful, (unsigned long long)stats_.pf_late,
+              (unsigned long long)stats_.pf_stale_drop, (unsigned long long)stats_.data_1rw_stalls);
+}
+
+void AXI_L2::dump_debug() const {
+  std::fprintf(stderr, "[L2-DBG] dn_ar(v=%d b=%u s=%u a=0x%08x) dn_wr(act=%d aw=%d w=%d b=%u s=%u id=0x%02x a=0x%08x)\n",
+               (int)dn_ar_.valid, dn_ar_.bank, dn_ar_.slot, dn_ar_.addr,
+               (int)dn_wr_.act, (int)dn_wr_.aw_done, (int)dn_wr_.w_done, dn_wr_.bank, dn_wr_.slot, dn_wr_.id, dn_wr_.addr);
+  for (uint32_t m = 0; m < NUM_READ_MASTERS; ++m) {
+    if (up_rd_q_[m].valid || !up_r_q_[m].empty()) {
+      std::fprintf(stderr, "  up_rd[%u] v=%d a=0x%08x acc=%d r_q=%zu (req_v=%d req_id=%u resp_rdy=%d) ids=",
+                   m, (int)up_rd_q_[m].valid, up_rd_q_[m].addr, (int)rd_acc_q_[m], up_r_q_[m].size(),
+                   (int)read_ports[m].req.valid, (unsigned)read_ports[m].req.id, (int)read_ports[m].resp.ready);
+      for (const auto &r : up_r_q_[m]) std::fprintf(stderr, "%u,", (unsigned)r.id);
+      std::fprintf(stderr, "\n");
+    }
+  }
+  for (const auto &bk : banks_) {
+    std::fprintf(stderr, "  bank[%u] ptw_q=%zu rd_q=%zu wr_q=%zu tp=%zu dp=%zu rout=%zu\n",
+                 bk.id, bk.ptw_q.size(), bk.rd_q.size(), bk.wr_q.size(), bk.tag_pipe.size(), bk.data_pipe.size(), bk.r_out_q.size());
+    for (size_t i = 0; i < bk.mshr.size(); ++i) {
+      const auto &m = bk.mshr[i];
+      if (m.state != MshrState::FREE)
+        std::fprintf(stderr, "    mshr[%zu] st=%d a=0x%08x wcnt=%u ptw=%d pf=%d stale=%d\n",
+                     i, (int)m.state, m.addr, m.waiter_cnt, (int)m.is_ptw, (int)m.is_pf, (int)m.stale_drop);
+    }
+    for (size_t i = 0; i < bk.vqd.size(); ++i) {
+      const auto &v = bk.vqd[i];
+      if (v.state != VqdState::FREE)
+        std::fprintf(stderr, "    vqd[%zu] st=%d a=0x%08x clean=%d byp=%d\n",
+                     i, (int)v.state, v.addr, (int)v.is_clean_victim, (int)v.is_bypass);
+    }
+  }
+  std::fflush(stderr);
+}
+
+// ============================================================================
+// Strictly Moore Combinational Outputs (reads registers only)
+// ============================================================================
+
+void AXI_L2::comb_outputs() {
+  for (uint32_t m = 0; m < NUM_READ_MASTERS; ++m) {
+    const bool same_cycle = (m == MASTER_DCACHE_R);
+    read_ports[m].req.ready = !up_rd_q_[m].valid && (same_cycle || !rd_acc_q_[m]);
+    read_ports[m].req.accepted = rd_acc_q_[m];
+    read_ports[m].req.accepted_id = rd_acc_id_q_[m];
+    const bool suppress_ic_resp = (m == MASTER_ICACHE) && ic_switch_hold_;
+    read_ports[m].resp.valid = !up_r_q_[m].empty() && !suppress_ic_resp;
+    if (read_ports[m].resp.valid) {
+      read_ports[m].resp.id = up_r_q_[m].front().id;
+      read_ports[m].resp.data = up_r_q_[m].front().data;
+    } else {
+      read_ports[m].resp.id = 0;
+      read_ports[m].resp.data.clear();
+    }
+  }
+
+  for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
+    const bool same_cycle = (w == MASTER_DCACHE_W);
+    write_ports[w].req.ready = !up_wr_q_[w].valid && (same_cycle || !wr_acc_q_[w]);
+    write_ports[w].req.accepted = wr_acc_q_[w];
+    write_ports[w].resp.valid = !up_b_q_[w].empty();
+    if (!up_b_q_[w].empty()) {
+      write_ports[w].resp.id = up_b_q_[w].front().id;
+      write_ports[w].resp.resp = up_b_q_[w].front().resp;
+    } else {
+      write_ports[w].resp.id = 0;
+      write_ports[w].resp.resp = sim_ddr::AXI_RESP_OKAY;
+    }
+  }
+
+  // Downstream DDR / L3 AXI4 Master outputs
+  dn_ddr_io.ar.arvalid = dn_ar_.valid;
+  dn_ddr_io.ar.arid    = dn_ar_.valid ? dn_ar_.id : 0;
+  dn_ddr_io.ar.araddr  = dn_ar_.valid
+                             ? ((dn_ar_.is_bypass && dn_ar_.len == 0u) ? (dn_ar_.addr & ~31u) : dn_ar_.addr)
+                             : 0;
+  dn_ddr_io.ar.arlen   = dn_ar_.valid ? dn_ar_.len : 0;
+  dn_ddr_io.ar.arsize  = sim_ddr::AXI_SIZE_CODE;
+  dn_ddr_io.ar.arburst = sim_ddr::AXI_BURST_INCR;
+  dn_ddr_io.r.rready   = true;
+
+  dn_ddr_io.aw.awvalid = dn_wr_.act && !dn_wr_.aw_done;
+  dn_ddr_io.aw.awid    = dn_ddr_io.aw.awvalid ? dn_wr_.id : 0;
+  dn_ddr_io.aw.awaddr  = dn_ddr_io.aw.awvalid
+                             ? ((dn_wr_.is_bypass && dn_wr_.len == 0u) ? (dn_wr_.addr & ~31u) : dn_wr_.addr)
+                             : 0;
+  dn_ddr_io.aw.awlen   = dn_ddr_io.aw.awvalid ? dn_wr_.len : 0;
+  dn_ddr_io.aw.awsize  = sim_ddr::AXI_SIZE_CODE;
+  dn_ddr_io.aw.awburst = sim_ddr::AXI_BURST_INCR;
+
+  dn_ddr_io.w.wvalid = dn_wr_.act && dn_wr_.aw_done && !dn_wr_.w_done;
+  if (dn_ddr_io.w.wvalid) {
+    dn_ddr_io.w.wdata = (dn_wr_.beat == 0) ? pack_u32_beat(dn_wr_.wdata0) : sim_ddr::axi_data_t{};
+    dn_ddr_io.w.wstrb = pack_strb_32(uint32_t((dn_wr_.strb >> (dn_wr_.beat * 32u)) & 0xffffffffull));
+    dn_ddr_io.w.wlast = (dn_wr_.beat == dn_wr_.len);
+  } else {
+    dn_ddr_io.w.wdata = sim_ddr::axi_data_t{};
+    dn_ddr_io.w.wstrb = sim_ddr::axi_strb_t{};
+    dn_ddr_io.w.wlast = false;
+  }
+  dn_ddr_io.b.bready = true;
+
+  // Downstream MMIO AXI4 Master outputs
+  dn_mmio_io.ar.arvalid = mmio_rd_.active && !mmio_rd_.ar_done;
+  dn_mmio_io.ar.arid    = 0;
+  dn_mmio_io.ar.araddr  = dn_mmio_io.ar.arvalid ? mmio_rd_.addr : 0;
+  dn_mmio_io.ar.arlen   = 0;
+  dn_mmio_io.ar.arsize  = dn_mmio_io.ar.arvalid ? mmio_rd_.size_code : 2;
+  dn_mmio_io.ar.arburst = sim_ddr::AXI_BURST_INCR;
+  dn_mmio_io.r.rready   = mmio_rd_.active && mmio_rd_.ar_done && (up_r_q_[mmio_rd_.master].size() < kUpRQDepth);
+
+  dn_mmio_io.aw.awvalid = mmio_wr_.active && !mmio_wr_.aw_done;
+  dn_mmio_io.aw.awid    = 0;
+  dn_mmio_io.aw.awaddr  = dn_mmio_io.aw.awvalid ? mmio_wr_.addr : 0;
+  dn_mmio_io.aw.awlen   = 0;
+  dn_mmio_io.aw.awsize  = dn_mmio_io.aw.awvalid ? mmio_wr_.size_code : 2;
+  dn_mmio_io.aw.awburst = sim_ddr::AXI_BURST_INCR;
+
+  dn_mmio_io.w.wvalid = mmio_wr_.active && mmio_wr_.aw_done && !mmio_wr_.w_done;
+  dn_mmio_io.w.wdata  = dn_mmio_io.w.wvalid ? pack_u32_beat(mmio_wr_.wdata0) : sim_ddr::axi_data_t{};
+  dn_mmio_io.w.wstrb  = dn_mmio_io.w.wvalid ? pack_strb_32(mmio_wr_.wstrb4) : sim_ddr::axi_strb_t{};
+  dn_mmio_io.w.wlast  = dn_mmio_io.w.wvalid;
+  dn_mmio_io.b.bready = mmio_wr_.active && mmio_wr_.w_done && (up_b_q_[mmio_wr_.master].size() < kUpBQDepth);
+}
+
+// ============================================================================
+// Prefetcher Trigger Helper (DCache demand only; never PTW/ICache)
+// ============================================================================
+
+void AXI_L2::on_dcache_pf_trigger(uint32_t line_addr, uint16_t pc_hash, bool was_pf, bool from_bingo) {
+  const uint32_t line = line_addr >> 6;
+  if (!pf_ev_trig_v_) {
+    pf_ev_trig_v_ = true;
+    pf_ev_trig_pf_ = was_pf && from_bingo;
+    pf_ev_trig_bop_pf_ = was_pf && !from_bingo;
+    pf_ev_trig_line_ = line;
+    pf_ev_trig_pch_ = pc_hash;
+  }
+}
+
+// ============================================================================
+// Bank Resolve (End of Tag SRAM Latency)
+// ============================================================================
+
+void AXI_L2::resolve_bank_op(Bank &bk, PipeEnt &op) {
+  const uint32_t set = set_of(op.addr);
+  const uint32_t tag = tag_of(op.addr);
+  const size_t base = size_t(set) * bk.ways;
+
+  int hit_way = -1;
+  for (uint32_t w = 0; w < bk.ways; ++w) {
+    if (bk.valid[base + w] && bk.tag[base + w] == tag) {
+      hit_way = int(w);
+      break;
+    }
+  }
+
+  const uint32_t ret_lat = cfg_.data_lat + cfg_.resp_extra_lat;
+
+  auto maybe_evict_victim = [&](uint32_t vic) {
+    if (!bk.valid[base + vic]) return;
+    const uint32_t vaddr = addr_of(bk.id, set, bk.tag[base + vic]);
+    const bool is_dirty = (bk.dirty[base + vic] != 0);
+    if (cfg_.pf_bingo_enable && !pf_ev_evict_v_) {
+      pf_ev_evict_v_ = true;
+      pf_ev_evict_line_ = vaddr >> 6;
+    }
+    if (is_dirty || cfg_.send_clean_victims) {
+      const int vslot = bk.find_free_vqd();
+      assert(vslot >= 0 && "AXI_L2: VQD credit invariant violated on eviction");
+      if (is_dirty) {
+        stats_.dirty_evicts++;
+        if (cfg_.enforce_1rw_data) bk.ev_pend = true; // Cycle 1 reads dirty victim; Cycle 2 writes new line
+      } else {
+        stats_.clean_evicts_sent++;
+      }
+      VqdEnt &v = bk.vqd[vslot];
+      v = VqdEnt{};
+      v.state = VqdState::WAIT_AW;
+      v.addr = vaddr;
+      v.len = 1u;
+      v.is_bypass = false;
+      v.is_clean_victim = !is_dirty;
+      v.strb = ~0ull;
+    }
+  };
+
+  switch (op.kind) {
+    case OpKind::PTW_RD:
+    case OpKind::DEMAND_RD: {
+      const uint8_t m = op.master;
+      stats_.rd_access[m]++;
+      if (hit_way >= 0) {
+        stats_.rd_hit[m]++;
+        bk.rrpv[base + hit_way] = 0u;
+        bk.tag_port_used = true;
+        if (bk.pf_bit[base + hit_way]) {
+          const bool from_bingo = (bk.pf_src_bingo[base + hit_way] != 0);
+          bk.pf_bit[base + hit_way] = 0u;
+          bk.pf_src_bingo[base + hit_way] = 0u;
+          stats_.pf_useful++;
+          // Only DCache demand triggers BOP/Bingo; PTW/ICache never train L2 prefetcher
+          if (m == MASTER_DCACHE_R) {
+            on_dcache_pf_trigger(line_of(op.addr), op.pc_hash, true, from_bingo);
+          }
+        }
+        bk.data_port_used = true;
+        PipeEnt d = op;
+        d.delay_left = ret_lat > 0 ? (ret_lat - 1u) : 0u;
+        bk.data_pipe.push_back(d);
+      } else {
+        stats_.rd_miss[m]++;
+        if (m == MASTER_DCACHE_R) {
+          on_dcache_pf_trigger(line_of(op.addr), op.pc_hash, false, false);
+        }
+        const int slot = bk.find_free_mshr();
+        assert(slot >= 0 && "AXI_L2: MSHR credit invariant violated on DEMAND/PTW RD");
+        MshrEnt &ms = bk.mshr[slot];
+        ms = MshrEnt{};
+        ms.state = MshrState::WAIT_AR;
+        ms.addr = line_of(op.addr);
+        ms.len = 1u;
+        ms.is_pf = false;
+        ms.is_ptw = (op.kind == OpKind::PTW_RD);
+        ms.is_bypass = false;
+        ms.stale_drop = false;
+        ms.waiter_cnt = 1u;
+        ms.waiters[0] = MshrWaiter{m, op.id, op.addr};
+      }
+      break;
+    }
+
+    case OpKind::BYPASS_RD: {
+      const uint8_t m = op.master;
+      stats_.rd_access[m]++;
+      if (hit_way >= 0) {
+        stats_.rd_hit[m]++;
+        bk.data_port_used = true;
+        PipeEnt d = op;
+        d.delay_left = ret_lat > 0 ? (ret_lat - 1u) : 0u;
+        bk.data_pipe.push_back(d);
+      } else {
+        stats_.rd_miss[m]++;
+        const int slot = bk.find_free_mshr();
+        assert(slot >= 0 && "AXI_L2: MSHR credit invariant violated on BYPASS_RD");
+        MshrEnt &ms = bk.mshr[slot];
+        ms = MshrEnt{};
+        ms.state = MshrState::WAIT_AR;
+        ms.addr = op.addr;
+        ms.len = (op.total_size >= 32u) ? 1u : 0u;
+        ms.is_pf = false;
+        ms.is_ptw = false;
+        ms.is_bypass = true;
+        ms.stale_drop = false;
+        ms.waiter_cnt = 1u;
+        ms.waiters[0] = MshrWaiter{m, op.id, op.addr};
+      }
+      break;
+    }
+
+    case OpKind::PREFETCH: {
+      if (hit_way >= 0) {
+        stats_.pf_hit_drop++;
+      } else {
+        const int slot = bk.find_free_mshr();
+        assert(slot >= 0 && "AXI_L2: MSHR credit invariant violated on PREFETCH");
+        if (op.from_bingo) {
+          stats_.pf_bingo_issued++;
+          pf_ev_bingo_sent_ = true;
+        } else {
+          stats_.pf_bop_issued++;
+          if (bop_) bop_->stats_sent++;
+        }
+        MshrEnt &ms = bk.mshr[slot];
+        ms = MshrEnt{};
+        ms.state = MshrState::WAIT_AR;
+        ms.addr = line_of(op.addr);
+        ms.len = 1u;
+        ms.is_pf = true;
+        ms.pf_from_bingo = op.from_bingo;
+        ms.is_ptw = false;
+        ms.is_bypass = false;
+        ms.stale_drop = false;
+        ms.waiter_cnt = 0u;
+      }
+      break;
+    }
+
+    case OpKind::CACHE_WR: {
+      stats_.wr_access++;
+      bk.tag_port_used = true;
+      bk.data_port_used = true;
+      if (hit_way >= 0) {
+        stats_.wr_hit++;
+        bk.dirty[base + hit_way] = 1u;
+        bk.pf_bit[base + hit_way] = 0u;
+        bk.pf_src_bingo[base + hit_way] = 0u;
+        bk.rrpv[base + hit_way] = 0u;
+      } else {
+        stats_.wr_miss++;
+        const uint32_t vic = srrip_pick_victim(bk, set);
+        maybe_evict_victim(vic);
+        bk.valid[base + vic] = 1u;
+        bk.tag[base + vic] = tag;
+        bk.dirty[base + vic] = 1u;
+        bk.pf_bit[base + vic] = 0u;
+        bk.pf_src_bingo[base + vic] = 0u;
+        srrip_insert(bk, set, vic);
+      }
+      break;
+    }
+
+    case OpKind::BYPASS_WR: {
+      stats_.wr_access++;
+      const int vslot = bk.find_free_vqd();
+      assert(vslot >= 0 && "AXI_L2: VQD credit invariant violated on BYPASS_WR");
+      VqdEnt &v = bk.vqd[vslot];
+      v = VqdEnt{};
+      v.state = VqdState::WAIT_AW;
+      v.addr = op.addr;
+      v.len = (op.total_size >= 32u) ? 1u : 0u;
+      v.master = op.master;
+      v.up_id = op.id;
+      v.is_bypass = true;
+      v.is_clean_victim = false;
+      v.wdata0 = op.wdata0;
+      v.strb = op.strb;
+      break;
+    }
+
+    case OpKind::REFILL: {
+      MshrEnt &ms = bk.mshr[op.mshr_slot];
+      assert(ms.state == MshrState::WAIT_REFILL);
+      if (ms.stale_drop) {
+        stats_.pf_stale_drop++;
+        ms = MshrEnt{};
+        break;
+      }
+      if (!ms.is_bypass) {
+        bk.tag_port_used = true;
+        bk.data_port_used = true;
+        if (hit_way >= 0) {
+          bk.rrpv[base + hit_way] = 0u;
+        } else {
+          const uint32_t vic = srrip_pick_victim(bk, set);
+          maybe_evict_victim(vic);
+          bk.valid[base + vic] = 1u;
+          bk.tag[base + vic] = tag;
+          bk.dirty[base + vic] = 0u;
+          const bool pure_pf = (ms.is_pf && ms.waiter_cnt == 0u);
+          bk.pf_bit[base + vic] = pure_pf ? 1u : 0u;
+          bk.pf_src_bingo[base + vic] = (pure_pf && ms.pf_from_bingo) ? 1u : 0u;
+          srrip_insert(bk, set, vic);
+          if (bop_ && !pf_ev_fill_v_) {
+            pf_ev_fill_v_ = true;
+            pf_ev_fill_pf_ = pure_pf && !ms.pf_from_bingo;
+            pf_ev_fill_line_ = line_of(ms.addr) >> 6;
+          }
+        }
+      }
+      for (uint8_t i = 0; i < ms.waiter_cnt; ++i) {
+        bk.r_out_q.push_back(BankROut{ms.waiters[i].master, ms.waiters[i].id, ms.rdata0});
+      }
+      ms = MshrEnt{};
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+// ============================================================================
+// Bank Pipeline Advance & S0 Arbitration
+// ============================================================================
+
+void AXI_L2::step_bank_pipes(Bank &bk) {
+  bk.tag_port_used = false;
+  bk.data_port_used = bk.ev_pend; // Cycle 2 of dirty-victim eviction writes new line into 1RW Data SRAM
+  bk.ev_pend = false;
+  bk.s2_stalled = false;
+
+  // 1. Advance data/return pipeline -> r_out_q
+  if (!bk.data_pipe.empty()) {
+    std::vector<PipeEnt> next_dp;
+    next_dp.reserve(bk.data_pipe.size());
+    for (auto &d : bk.data_pipe) {
+      if (d.delay_left == 0u) {
+        bk.r_out_q.push_back(BankROut{d.master, d.id, 0u});
+      } else {
+        d.delay_left--;
+        next_dp.push_back(d);
+      }
+    }
+    bk.data_pipe.swap(next_dp);
+  }
+
+  // 2. Advance tag pipeline (stallable S1 -> S2) -> Resolve
+  if (!bk.tag_pipe.empty()) {
+    std::vector<PipeEnt> next_tp;
+    next_tp.reserve(bk.tag_pipe.size());
+    for (auto &t : bk.tag_pipe) {
+      if (t.delay_left == 0u) {
+        // 1RW Data SRAM conflict: if ev_pend or prior op already used this bank's 1RW Data port, stall S2 & S1
+        const bool needs_data = (t.kind == OpKind::CACHE_WR || t.kind == OpKind::REFILL ||
+                                 t.kind == OpKind::DEMAND_RD || t.kind == OpKind::PTW_RD ||
+                                 t.kind == OpKind::BYPASS_RD);
+        if (cfg_.enforce_1rw_data && bk.data_port_used && needs_data) {
+          stats_.data_1rw_stalls++;
+          bk.s2_stalled = true;
+          next_tp.push_back(t);
+        } else {
+          resolve_bank_op(bk, t);
+        }
+      } else {
+        if (!bk.s2_stalled) t.delay_left--;
+        next_tp.push_back(t);
+      }
+    }
+    bk.tag_pipe.swap(next_tp);
+  }
+}
+
+void AXI_L2::step_bank_s0(Bank &bk) {
+  uint32_t tp_mshr = 0, tp_pf = 0, tp_vqd = 0, tp_rout = 0;
+  for (const auto &p : bk.tag_pipe) {
+    if (p.kind == OpKind::DEMAND_RD || p.kind == OpKind::PTW_RD || p.kind == OpKind::BYPASS_RD) {
+      ++tp_mshr;
+      ++tp_rout;
+    } else if (p.kind == OpKind::PREFETCH) {
+      ++tp_mshr;
+      ++tp_pf;
+    } else if (p.kind == OpKind::CACHE_WR || p.kind == OpKind::BYPASS_WR) {
+      ++tp_vqd;
+    } else if (p.kind == OpKind::REFILL) {
+      const MshrEnt &m = bk.mshr[p.mshr_slot];
+      if (!m.stale_drop && !m.is_bypass) ++tp_vqd;
+      tp_rout += m.waiter_cnt;
+    }
+  }
+  const uint32_t dp_rout = uint32_t(bk.data_pipe.size());
+  const uint32_t free_mshr = bk.free_mshr_count();
+  const uint32_t free_vqd = bk.free_vqd_count();
+  const uint32_t avail_mshr = (free_mshr > tp_mshr) ? (free_mshr - tp_mshr) : 0u;
+  const uint32_t avail_vqd  = (free_vqd  > tp_vqd)  ? (free_vqd  - tp_vqd)  : 0u;
+  const uint32_t used_rout  = uint32_t(bk.r_out_q.size()) + dp_rout + tp_rout;
+  const uint32_t avail_rout = (kBankROutQDepth > used_rout) ? (kBankROutQDepth - used_rout) : 0u;
+
+  auto refill_in_tp = [&](uint8_t slot) {
+    for (const auto &p : bk.tag_pipe) {
+      if (p.kind == OpKind::REFILL && p.mshr_slot == slot) return true;
+    }
+    return false;
+  };
+
+  // Priority 1: Refill (WAIT_REFILL MSHRs) — never blocked by upstream queues -> deadlock-free
+  for (size_t i = 0; i < bk.mshr.size(); ++i) {
+    MshrEnt &m = bk.mshr[i];
+    if (m.state != MshrState::WAIT_REFILL) continue;
+    if (refill_in_tp(uint8_t(i))) continue;
+    const uint32_t line = line_of(m.addr);
+    if (m.stale_drop) {
+      stats_.pf_stale_drop++;
+      m = MshrEnt{};
+      return;
+    }
+    if (m.is_bypass) {
+      if (avail_rout < m.waiter_cnt) continue;
+      for (uint8_t w = 0; w < m.waiter_cnt; ++w) {
+        bk.r_out_q.push_back(BankROut{m.waiters[w].master, m.waiters[w].id, m.rdata0});
+      }
+      m = MshrEnt{};
+      return;
+    }
+    if (bk.s2_stalled || bk.tag_port_used) continue;
+    if (bk.line_in_tag_pipe(line)) continue;
+    if (avail_vqd < 1u || avail_rout < m.waiter_cnt) continue;
+    PipeEnt op{};
+    op.kind = OpKind::REFILL;
+    op.addr = m.addr;
+    op.mshr_slot = uint8_t(i);
+    op.delay_left = cfg_.tag_lat > 0 ? (cfg_.tag_lat - 1u) : 0u;
+    bk.tag_pipe.push_back(op);
+    return;
+  }
+
+  // 1RW Tag/Meta SRAM exclusion & pipeline stall: S0 cannot launch a new Tag read while S2 is stalled or writing Tag
+  if (bk.s2_stalled || bk.tag_port_used) return;
+
+  // Priority 2: L1D Writeback / Bypass Write (wr_q)
+  if (!bk.wr_q.empty()) {
+    const BankWrReq &w = bk.wr_q.front();
+    const uint32_t line = line_of(w.addr);
+    bool blocked = bk.line_in_tag_pipe(line) || bk.line_in_vqd(line) || (avail_vqd < 1u);
+    if (!blocked) {
+      const int ms = bk.find_mshr_by_line(line, false);
+      if (ms >= 0) {
+        MshrEnt &m = bk.mshr[ms];
+        if (!w.is_bypass && m.is_pf && m.waiter_cnt == 0u) {
+          if (m.state == MshrState::WAIT_AR && !(dn_ar_.valid && dn_ar_.bank == bk.id && dn_ar_.slot == uint8_t(ms))) {
+            stats_.pf_stale_drop++;
+            m = MshrEnt{};
+          } else {
+            m.stale_drop = true;
+          }
+        } else {
+          blocked = true;
+        }
+      }
+    }
+    if (!blocked) {
+      PipeEnt op{};
+      op.kind = w.is_bypass ? OpKind::BYPASS_WR : OpKind::CACHE_WR;
+      op.master = w.master;
+      op.addr = w.addr;
+      op.total_size = w.total_size;
+      op.id = w.id;
+      op.wdata0 = w.wdata0;
+      op.strb = w.strb;
+      op.delay_left = cfg_.tag_lat > 0 ? (cfg_.tag_lat - 1u) : 0u;
+      bk.tag_pipe.push_back(op);
+      bk.wr_q.pop_front();
+      return;
+    }
+  }
+
+  // Helper to launch a read from ptw_q or rd_q
+  auto try_launch_read = [&](std::deque<BankRdReq> &q, bool is_ptw) -> bool {
+    if (q.empty()) return false;
+    const BankRdReq &r = q.front();
+    const uint32_t line = line_of(r.addr);
+    if (bk.line_in_wr_q(line) || bk.line_in_tag_pipe(line) || bk.line_in_vqd(line)) return false;
+
+    const int ms = bk.find_mshr_by_line(line, false);
+    if (ms >= 0) {
+      MshrEnt &m = bk.mshr[ms];
+      if (!r.is_bypass && !m.is_bypass && m.waiter_cnt < kMaxWaiters && !refill_in_tp(uint8_t(ms))) {
+        stats_.rd_access[r.master]++;
+        stats_.rd_merge[r.master]++;
+        if (m.is_pf && m.waiter_cnt == 0u) {
+          stats_.pf_late++;
+          const bool from_bingo = m.pf_from_bingo;
+          m.is_pf = false;
+          if (r.master == MASTER_DCACHE_R) {
+            on_dcache_pf_trigger(line, r.pc_hash, true, from_bingo);
+          }
+        }
+        if (is_ptw) m.is_ptw = true;
+        m.waiters[m.waiter_cnt++] = MshrWaiter{r.master, r.id, r.addr};
+        q.pop_front();
+        return true;
+      }
+      return false;
+    }
+
+    // MSHR reservation check: PTW can use all MSHRs (>=1), non-PTW leaves ptw_res_mshr free
+    const uint32_t min_mshr = is_ptw ? 1u : (1u + cfg_.ptw_res_mshr);
+    if (avail_mshr >= min_mshr && avail_rout >= 1u) {
+      PipeEnt op{};
+      op.kind = r.is_bypass ? OpKind::BYPASS_RD : (is_ptw ? OpKind::PTW_RD : OpKind::DEMAND_RD);
+      op.master = r.master;
+      op.addr = r.addr;
+      op.total_size = r.total_size;
+      op.id = r.id;
+      op.pc_hash = r.pc_hash;
+      op.delay_left = cfg_.tag_lat > 0 ? (cfg_.tag_lat - 1u) : 0u;
+      bk.tag_pipe.push_back(op);
+      q.pop_front();
+      return true;
+    }
+    return false;
+  };
+
+  // Priority 3: PTW Read (highest read priority, reserved MSHRs)
+  if (try_launch_read(bk.ptw_q, true)) return;
+
+  // Priority 4: L1D / L1I / Extra Demand Read
+  if (try_launch_read(bk.rd_q, false)) return;
+
+  // Priority 5: L2 Prefetch (BOP / Bingo) — only when demand queues are idle
+  if (!bk.pf_q.empty() && bk.ptw_q.empty() && bk.rd_q.empty() && bk.wr_q.empty()) {
+    const BankPfReq pf = bk.pf_q.front();
+    const uint32_t line = line_of(pf.line_addr);
+    if (bk.line_in_tag_pipe(line) || bk.line_in_vqd(line) || bk.find_mshr_by_line(line, true) >= 0) {
+      bk.pf_q.pop_front();
+      return;
+    }
+    const uint32_t pf_inflight = bk.inflight_pf_count() + tp_pf;
+    if (avail_mshr > (cfg_.pf_res_mshr + cfg_.ptw_res_mshr) && pf_inflight < cfg_.pf_max_inflight) {
+      PipeEnt op{};
+      op.kind = OpKind::PREFETCH;
+      op.addr = line;
+      op.from_bingo = pf.from_bingo;
+      op.delay_left = cfg_.tag_lat > 0 ? (cfg_.tag_lat - 1u) : 0u;
+      bk.tag_pipe.push_back(op);
+      bk.pf_q.pop_front();
+      return;
+    }
+  }
+}
+
+// ============================================================================
+// Prefetcher Dispatch (BOP > Bingo -> Bank pf_q)
+// ============================================================================
+
+void AXI_L2::step_prefetchers() {
+  bool bingo_pop = false;
+
+  // Dispatch at most 1 candidate per cycle: BOP strictly prioritized over Bingo
+  if (!bop_q_.empty()) {
+    const uint32_t addr = bop_q_.front();
+    Bank &bk = banks_[bank_of(addr)];
+    if (bk.pf_q.size() < cfg_.pf_q_depth) {
+      bool dup = false;
+      for (const auto &e : bk.pf_q) if (e.line_addr == addr) { dup = true; break; }
+      if (!dup) bk.pf_q.push_back(BankPfReq{addr, false});
+      bop_q_.pop_front();
+    }
+  } else if (cfg_.pf_bingo_enable && !bingo_.q_empty()) {
+    const uint32_t addr = bingo_.q_head_line() << 6;
+    if (is_ram_line_ok(addr)) {
+      Bank &bk = banks_[bank_of(addr)];
+      if (bk.pf_q.size() < cfg_.pf_q_depth) {
+        bool dup = false;
+        for (const auto &e : bk.pf_q) if (e.line_addr == addr) { dup = true; break; }
+        if (!dup) bk.pf_q.push_back(BankPfReq{addr, true});
+        bingo_pop = true;
+      }
+    } else {
+      bingo_pop = true; // drop out-of-RAM line
+    }
+  }
+
+  if (bop_) {
+    if (pf_ev_fill_v_) {
+      bop_->fill(pf_ev_fill_line_, pf_ev_fill_pf_);
+    }
+    if (pf_ev_trig_v_) {
+      uint32_t cands[4];
+      const int n = bop_->trigger(pf_ev_trig_line_, cands, 4);
+      for (int i = 0; i < n; ++i) {
+        const uint32_t pa = cands[i] << 6;
+        if (!is_ram_line_ok(pa)) continue;
+        bool dup = false;
+        for (uint32_t q : bop_q_) if (q == pa) { dup = true; break; }
+        if (!dup) {
+          if (bop_q_.size() >= kBopQDepth) bop_q_.pop_front();
+          bop_q_.push_back(pa);
+        }
+      }
+      if (pf_ev_trig_bop_pf_) bop_->stats_useful++;
+    }
+  }
+
+  if (cfg_.pf_bingo_enable) {
+    bingo_.tick(bingo_pop, pf_ev_bingo_sent_,
+                pf_ev_trig_v_, pf_ev_trig_pf_, pf_ev_trig_line_, pf_ev_trig_pch_,
+                pf_ev_evict_v_, pf_ev_evict_line_);
+  }
+}
+
+// ============================================================================
+// Upstream Egress & Ingress
+// ============================================================================
+
+void AXI_L2::step_upstream_egress(const ReadMasterPort_t read_ports[NUM_READ_MASTERS],
+                                  const WriteMasterPort_t write_ports[NUM_WRITE_MASTERS]) {
+  // 1. Pop consumed upstream responses
+  for (uint32_t m = 0; m < NUM_READ_MASTERS; ++m) {
+    if (!up_r_q_[m].empty() && read_ports[m].resp.ready) {
+      up_r_q_[m].pop_front();
+    }
+  }
+  for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
+    if (!up_b_q_[w].empty() && write_ports[w].resp.ready) {
+      up_b_q_[w].pop_front();
+    }
+  }
+
+  // 2. Drain up to 1 ready read response per bank into master up_r_q
+  for (uint32_t k = 0; k < cfg_.banks; ++k) {
+    const uint32_t b = (up_r_rr_ + k) % cfg_.banks;
+    Bank &bk = banks_[b];
+    if (!bk.r_out_q.empty()) {
+      const BankROut &ro = bk.r_out_q.front();
+      if (up_r_q_[ro.master].size() < kUpRQDepth) {
+        UpReadResp r{};
+        r.id = ro.id;
+        r.data.clear();
+        r.data[0] = ro.data0;
+        up_r_q_[ro.master].push_back(r);
+        bk.r_out_q.pop_front();
+      }
+    }
+  }
+  up_r_rr_ = (up_r_rr_ + 1u) % cfg_.banks;
+
+  // 3. Provably race-free HoL avoidance on MASTER_ICACHE (1-cycle icache_axi_q safe):
+  // Cycle T (stall >= 16): set ic_switch_hold_ = true without modifying ic_rq.front().
+  // Cycle T+1: comb_outputs drives resp.valid=0 (so T+2 icache_axi_q.resp.valid==0).
+  //   - If resp.ready==1 on T+1, step 1 above already popped the original front FDIP!
+  //   - If resp.ready==0 on T+1, it is now guaranteed safe to promote oldest id<8 to front!
+  auto &ic_rq = up_r_q_[MASTER_ICACHE];
+  if (ic_switch_hold_) {
+    ic_switch_hold_ = false;
+    ic_front_stall_ = 0;
+    if (!read_ports[MASTER_ICACHE].resp.ready && ic_rq.size() > 1u && ic_rq.front().id >= 8u) {
+      for (size_t i = 1; i < ic_rq.size(); ++i) {
+        if (ic_rq[i].id < 8u) {
+          UpReadResp dem = ic_rq[i];
+          ic_rq.erase(ic_rq.begin() + ptrdiff_t(i));
+          ic_rq.push_front(dem);
+          break;
+        }
+      }
+    }
+  } else if (!ic_rq.empty() && !read_ports[MASTER_ICACHE].resp.ready && ic_rq.front().id >= 8u) {
+    if (ic_front_stall_ < 255u) ic_front_stall_++;
+    if (ic_front_stall_ >= 16u && ic_rq.size() > 1u) {
+      for (size_t i = 1; i < ic_rq.size(); ++i) {
+        if (ic_rq[i].id < 8u) {
+          ic_switch_hold_ = true;
+          break;
+        }
+      }
+    }
+  } else {
+    ic_front_stall_ = 0;
+  }
+}
+
+void AXI_L2::step_upstream_ingress(const ReadMasterPort_t read_ports[NUM_READ_MASTERS],
+                                   const WriteMasterPort_t write_ports[NUM_WRITE_MASTERS]) {
+  // 1. Dispatch captured up_wr_q slots -> MMIO or target Bank wr_q (Posted write B for cacheable 64B!)
+  for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
+    if (!up_wr_q_[w].valid) continue;
+    const UpWrSlot &s = up_wr_q_[w];
+    if (is_mmio_addr(s.addr)) {
+      if (!mmio_wr_.active) {
+        mmio_wr_ = {};
+        mmio_wr_.active = true;
+        mmio_wr_.master = uint8_t(w);
+        mmio_wr_.up_id = s.id;
+        mmio_wr_.addr = s.addr;
+        mmio_wr_.size_code = size_code_of(s.total_size);
+        mmio_wr_.wdata0 = s.wdata[0];
+        mmio_wr_.wstrb4 = uint8_t(uint64_t(s.wstrb) & 0xfu);
+        up_wr_q_[w].valid = false;
+      }
+      continue;
+    }
+    const uint64_t strb64 = uint64_t(s.wstrb);
+    const bool full_cacheable = !s.bypass && (s.total_size == 63u) && ((s.addr & 63u) == 0u) &&
+                                (strb64 == ~0ull) && is_ram_line_ok(s.addr);
+    Bank &bk = banks_[bank_of(s.addr)];
+    const bool can_push = bk.wr_q.size() < kBankWrQDepth;
+    const bool can_post_b = !full_cacheable || (up_b_q_[w].size() < kUpBQDepth);
+    if (can_push && can_post_b) {
+      BankWrReq req{};
+      req.master = uint8_t(w);
+      req.addr = s.addr;
+      req.total_size = s.total_size;
+      req.id = s.id;
+      req.is_bypass = !full_cacheable;
+      req.wdata0 = s.wdata[0];
+      req.strb = strb64;
+      bk.wr_q.push_back(req);
+      if (full_cacheable) {
+        up_b_q_[w].push_back(UpWriteResp{s.id, sim_ddr::AXI_RESP_OKAY});
+      }
+      up_wr_q_[w].valid = false;
+    }
+  }
+
+  // 2. Dispatch captured up_rd_q slots -> MMIO or target Bank ptw_q / rd_q (respect RAW vs pending up_wr_q)
+  for (uint32_t k = 0; k < NUM_READ_MASTERS; ++k) {
+    const uint32_t m = (up_rd_rr_ + k) % NUM_READ_MASTERS;
+    if (!up_rd_q_[m].valid) continue;
+    const UpRdSlot &s = up_rd_q_[m];
+    if (is_mmio_addr(s.addr)) {
+      if (!mmio_rd_.active) {
+        mmio_rd_ = {};
+        mmio_rd_.active = true;
+        mmio_rd_.master = uint8_t(m);
+        mmio_rd_.up_id = s.id;
+        mmio_rd_.addr = s.addr;
+        mmio_rd_.size_code = size_code_of(s.total_size);
+        up_rd_q_[m].valid = false;
+      }
+      continue;
+    }
+    // Preserve RAW ordering against any captured write to the same line
+    const uint32_t line = line_of(s.addr);
+    bool wr_haz = false;
+    for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
+      if (up_wr_q_[w].valid && line_of(up_wr_q_[w].addr) == line) { wr_haz = true; break; }
+    }
+    if (wr_haz) continue;
+
+    const bool cacheable = !s.bypass && (s.total_size == 63u) && ((s.addr & 63u) == 0u) && is_ram_line_ok(s.addr);
+    Bank &bk = banks_[bank_of(s.addr)];
+    auto &dst_q = (m == MASTER_PTW_R && cacheable) ? bk.ptw_q : bk.rd_q;
+    if (dst_q.size() < kBankRdQDepth) {
+      dst_q.push_back(BankRdReq{uint8_t(m), s.addr, s.total_size, s.id, !cacheable, s.pc_hash});
+      up_rd_q_[m].valid = false;
+    }
+  }
+  up_rd_rr_ = (up_rd_rr_ + 1u) % NUM_READ_MASTERS;
+
+  // 3. Accept new upstream read/write requests into free slots
+  for (uint32_t m = 0; m < NUM_READ_MASTERS; ++m) {
+    const bool same_cycle = (m == MASTER_DCACHE_R);
+    const bool can_acc = !up_rd_q_[m].valid && (same_cycle || !rd_acc_q_[m]);
+    if (can_acc && read_ports[m].req.valid) {
+      up_rd_q_[m].valid = true;
+      up_rd_q_[m].addr = read_ports[m].req.addr;
+      up_rd_q_[m].total_size = read_ports[m].req.total_size;
+      up_rd_q_[m].id = read_ports[m].req.id;
+      up_rd_q_[m].bypass = read_ports[m].req.bypass;
+      up_rd_q_[m].pc_hash = (m == MASTER_DCACHE_R) ? read_ports[m].req.pc_hash : uint16_t(0);
+      rd_acc_q_[m] = true;
+      rd_acc_id_q_[m] = read_ports[m].req.id;
+    } else {
+      rd_acc_q_[m] = false;
+      rd_acc_id_q_[m] = 0;
+    }
+  }
+
+  for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
+    const bool same_cycle = (w == MASTER_DCACHE_W);
+    const bool can_acc = !up_wr_q_[w].valid && (same_cycle || !wr_acc_q_[w]);
+    if (can_acc && write_ports[w].req.valid) {
+      up_wr_q_[w].valid = true;
+      up_wr_q_[w].addr = write_ports[w].req.addr;
+      up_wr_q_[w].total_size = write_ports[w].req.total_size;
+      up_wr_q_[w].id = write_ports[w].req.id;
+      up_wr_q_[w].bypass = write_ports[w].req.bypass;
+      up_wr_q_[w].wdata = write_ports[w].req.wdata;
+      up_wr_q_[w].wstrb = write_ports[w].req.wstrb;
+      wr_acc_q_[w] = true;
+    } else {
+      wr_acc_q_[w] = false;
+    }
+  }
+}
+
+// ============================================================================
+// Downstream DDR / L3 & MMIO Stepping
+// ============================================================================
+
+void AXI_L2::step_downstream_ddr() {
+  // 1. AR handshake completion
+  if (dn_ar_.valid && dn_ddr_io.ar.arready) {
+    MshrEnt &m = banks_[dn_ar_.bank].mshr[dn_ar_.slot];
+    if (m.state == MshrState::WAIT_AR) {
+      m.state = MshrState::WAIT_R;
+      m.beats_done = 0u;
+    }
+    dn_ar_.valid = false;
+  }
+
+  // 2. Receive R beat (rready is always true; ID = {bank[2:0], slot[2:0]})
+  if (dn_ddr_io.r.rvalid) {
+    const uint8_t rid = uint8_t(dn_ddr_io.r.rid);
+    const uint32_t b = (rid >> 3) & 0x7u;
+    const uint32_t slot = rid & 0x7u;
+    assert(b < cfg_.banks && slot < banks_[b].mshr.size());
+    MshrEnt &m = banks_[b].mshr[slot];
+    assert(m.state == MshrState::WAIT_R);
+    if (m.beats_done == 0u) {
+      m.rdata0 = axi_compat::get_u32(dn_ddr_io.r.rdata, 0);
+    }
+    m.beats_done++;
+    if (dn_ddr_io.r.rlast || m.beats_done > m.len) {
+      m.state = MshrState::WAIT_REFILL;
+    }
+  }
+
+  // 3. AW / W handshake completion
+  if (dn_wr_.act) {
+    if (!dn_wr_.aw_done && dn_ddr_io.aw.awready) {
+      dn_wr_.aw_done = true;
+    } else if (dn_wr_.aw_done && !dn_wr_.w_done && dn_ddr_io.w.wready) {
+      if (dn_wr_.beat == dn_wr_.len) {
+        dn_wr_.w_done = true;
+        banks_[dn_wr_.bank].vqd[dn_wr_.slot].state = VqdState::WAIT_B;
+        dn_wr_.act = false;
+      } else {
+        dn_wr_.beat++;
+      }
+    }
+  }
+
+  // 4. Receive B response (ID = {clean_victim[6], bank[5:3], slot[2:0]})
+  if (dn_ddr_io.b.bvalid) {
+    const uint8_t bid = uint8_t(dn_ddr_io.b.bid) & ~kAxiCleanVictimIdBit;
+    const uint32_t b = (bid >> 3) & 0x7u;
+    const uint32_t slot = bid & 0x7u;
+    assert(b < cfg_.banks && slot < banks_[b].vqd.size());
+    VqdEnt &v = banks_[b].vqd[slot];
+    assert(v.state == VqdState::WAIT_B);
+    if (v.is_bypass) {
+      up_b_q_[v.master].push_back(UpWriteResp{v.up_id, uint8_t(dn_ddr_io.b.bresp)});
+    }
+    v = VqdEnt{};
+  }
+
+  // 5. Launch next downstream AR (priority: PTW > Demand/Bypass > Prefetch)
+  if (!dn_ar_.valid) {
+    auto try_pick_ar = [&](int prio) -> bool {
+      for (uint32_t k = 0; k < cfg_.banks; ++k) {
+        const uint32_t b = (dn_ar_rr_ + k) % cfg_.banks;
+        Bank &bk = banks_[b];
+        for (size_t i = 0; i < bk.mshr.size(); ++i) {
+          const MshrEnt &m = bk.mshr[i];
+          if (m.state != MshrState::WAIT_AR || m.stale_drop) continue;
+          const bool is_pure_pf = (m.is_pf && m.waiter_cnt == 0u);
+          if (prio == 0 && !m.is_ptw) continue;
+          if (prio == 1 && (m.is_ptw || is_pure_pf)) continue;
+          if (prio == 2 && !is_pure_pf) continue;
+          if (bk.line_in_vqd(line_of(m.addr))) continue;
+          dn_ar_.valid = true;
+          dn_ar_.bank = uint8_t(b);
+          dn_ar_.slot = uint8_t(i);
+          dn_ar_.id = uint8_t((b << 3) | i);
+          dn_ar_.addr = m.addr;
+          dn_ar_.len = m.len;
+          dn_ar_.is_bypass = m.is_bypass;
+          dn_ar_rr_ = (b + 1u) % cfg_.banks;
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!try_pick_ar(0)) {
+      if (!try_pick_ar(1)) try_pick_ar(2);
+    }
+  }
+
+  // 6. Launch next downstream AW+W (round-robin across banks)
+  if (!dn_wr_.act) {
+    for (uint32_t k = 0; k < cfg_.banks; ++k) {
+      const uint32_t b = (dn_aw_rr_ + k) % cfg_.banks;
+      Bank &bk = banks_[b];
+      for (size_t i = 0; i < bk.vqd.size(); ++i) {
+        const VqdEnt &v = bk.vqd[i];
+        if (v.state != VqdState::WAIT_AW) continue;
+        // WAIT_AR waits for VQD to drain first; only defer VQD if an MSHR for this line is already in WAIT_R/WAIT_REFILL
+        const int ms = bk.find_mshr_by_line(line_of(v.addr), true);
+        if (ms >= 0 && bk.mshr[ms].state != MshrState::WAIT_AR) continue;
+        dn_wr_.act = true;
+        dn_wr_.aw_done = false;
+        dn_wr_.w_done = false;
+        dn_wr_.bank = uint8_t(b);
+        dn_wr_.slot = uint8_t(i);
+        dn_wr_.id = uint8_t(((b & 0x7u) << 3) | (i & 0x7u) | (v.is_clean_victim ? kAxiCleanVictimIdBit : 0u));
+        dn_wr_.addr = v.addr;
+        dn_wr_.len = v.len;
+        dn_wr_.beat = 0u;
+        dn_wr_.is_bypass = v.is_bypass;
+        dn_wr_.wdata0 = v.wdata0;
+        dn_wr_.strb = v.strb;
+        dn_aw_rr_ = (b + 1u) % cfg_.banks;
+        return;
+      }
+    }
+  }
+}
+
+void AXI_L2::step_downstream_mmio() {
+  if (mmio_rd_.active) {
+    if (!mmio_rd_.ar_done) {
+      if (dn_mmio_io.ar.arready) mmio_rd_.ar_done = true;
+    } else if (dn_mmio_io.r.rvalid && (up_r_q_[mmio_rd_.master].size() < kUpRQDepth)) {
+      UpReadResp r{};
+      r.id = mmio_rd_.up_id;
+      r.data.clear();
+      r.data[0] = axi_compat::get_u32(dn_mmio_io.r.rdata, 0);
+      up_r_q_[mmio_rd_.master].push_back(r);
+      mmio_rd_ = {};
+    }
+  }
+
+  if (mmio_wr_.active) {
+    if (!mmio_wr_.aw_done) {
+      if (dn_mmio_io.aw.awready) mmio_wr_.aw_done = true;
+    } else if (!mmio_wr_.w_done) {
+      if (dn_mmio_io.w.wready) mmio_wr_.w_done = true;
+    } else if (dn_mmio_io.b.bvalid && (up_b_q_[mmio_wr_.master].size() < kUpBQDepth)) {
+      up_b_q_[mmio_wr_.master].push_back(UpWriteResp{mmio_wr_.up_id, uint8_t(dn_mmio_io.b.bresp)});
+      mmio_wr_ = {};
+    }
+  }
+}
+
+// ============================================================================
+// Clock Edge Update (seq)
+// ============================================================================
+
+void AXI_L2::seq() {
+  if (!enabled_) return;
+
+  pf_ev_trig_v_ = false;
+  pf_ev_trig_pf_ = false;
+  pf_ev_trig_bop_pf_ = false;
+  pf_ev_trig_line_ = 0;
+  pf_ev_trig_pch_ = 0;
+  pf_ev_fill_v_ = false;
+  pf_ev_fill_pf_ = false;
+  pf_ev_fill_line_ = 0;
+  pf_ev_evict_v_ = false;
+  pf_ev_evict_line_ = 0;
+  pf_ev_bingo_sent_ = false;
+
+  // 1. Egress: pop consumed upstream responses & drain bank r_out_q
+  step_upstream_egress(read_ports, write_ports);
+  // 2. Downstream: step DDR/L3 and MMIO AXI4 channels
+  step_downstream_ddr();
+  step_downstream_mmio();
+  // 3. Advance per-bank Tag/Data pipelines
+  for (auto &bk : banks_) step_bank_pipes(bk);
+  // 4. Per-bank S0 arbitration (Refill > Write > PTW > Demand > Prefetch)
+  for (auto &bk : banks_) step_bank_s0(bk);
+  // 5. Prefetchers (BOP + Bingo 4KB)
+  step_prefetchers();
+  // 6. Upstream ingress: dispatch captured slots & accept new requests
+  step_upstream_ingress(read_ports, write_ports);
+}
+
+} // namespace axi_interconnect

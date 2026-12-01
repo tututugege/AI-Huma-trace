@@ -117,6 +117,8 @@ struct PendingWrite {
     wire<DCACHE_SET_BITS> set_idx  = 0;
     wire<DCACHE_WAY_BITS> way_idx  = 0;
     wire<DCACHE_OFFSET_BITS> word_off = 0;
+    wire<1>     l2_valid = false;
+    wire<3>     l2_word  = 0;
 };
 struct FillWrite {
     wire<1>     valid    = false;
@@ -192,6 +194,10 @@ struct AddrFields {
 };
 
 AddrFields decode(uint32_t addr);
+uint32_t dcache_runtime_bank_mask();
+bool dcache_runtime_1rw();
+bool dcache_runtime_word_bank();
+int dcache_runtime_swb_entries();
 uint32_t get_addr(uint32_t set_idx, uint32_t tag, uint32_t word_off);
 uint32_t choose_plru_tree_victim(const bool plru_tree[DCACHE_PLRU_TREE_BITS], const bool valid[DCACHE_WAYS_NUM]);
 bool cache_line_match(uint32_t addr1, uint32_t addr2);
@@ -212,7 +218,7 @@ public:
     void plru_touch_way(uint32_t set_idx, uint32_t way);
     bool warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line);   // fast-warmup replay (EXP-011)
     void begin_data_bank_cycle();
-    void check_data_bank_access(uint32_t set_idx, const char *op, const char *source);
+    void check_data_bank_access(uint32_t set_idx, uint32_t word_off, const char *op, const char *source, bool all_banks = false);
 
 private:
     struct DataBankAccessRecord {
