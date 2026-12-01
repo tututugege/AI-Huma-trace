@@ -2,7 +2,7 @@ test,status,wall_s,cycles
 add.bin,0,0,1457
 add-longlong.bin,0,0,1441
 atomic-boundary.bin,0,0,1988
-bit.bin,0,0,1690
+bit.bin,0,0,1691
 bitmanip-boundary.bin,0,0,2060
 bubble-sort.bin,0,0,4563
 crc32.bin,0,0,4217
@@ -30,7 +30,7 @@ load-store-aligned.bin,0,0,1762
 matrix-mul.bin,0,0,2814
 max.bin,0,0,1932
 memory-boundary.bin,0,0,1604
-memory-stress-small.bin,0,0,218716
+memory-stress-small.bin,0,0,218164
 mersenne.bin,0,0,1677
 min3.bin,0,0,2260
 mov-c.bin,0,0,1298
@@ -40,7 +40,7 @@ pascal.bin,0,0,2245
 pf-stress.bin,0,0,399487
 prime.bin,0,0,5959
 quick-sort.bin,0,0,4345
-recursion.bin,0,0,3186
+recursion.bin,0,0,3187
 select-sort.bin,0,0,4695
 shift.bin,0,0,1710
 shuixianhua.bin,0,0,4249
@@ -54,7 +54,7 @@ supervisor-trap-delegation.bin,0,0,1921
 switch.bin,0,0,1252
 test.bin,0,0,1547
 timer-interrupt-mask.bin,0,0,4469
-timer-mmio.bin,0,0,242076
+timer-mmio.bin,0,0,241964
 to-lower-case.bin,0,0,1470
 trap-boundary.bin,0,0,1966
 trap-precise-store.bin,0,0,1454

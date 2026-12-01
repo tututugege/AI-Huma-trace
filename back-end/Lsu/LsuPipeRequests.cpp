@@ -34,11 +34,11 @@ void RealLsu::dis2lsu() {
     e.epoch = ep;
     e.id = d.ldq_id[i];
     {
-      if (MemDepPred::kClr && (long long)sim_time >= mdp_.next_clear) {
-        std::fill(mdp_.table.begin(), mdp_.table.end(), false);
-        mdp_.next_clear = (long long)sim_time + MemDepPred::kClr;
-      }
-      e.wait = mdp_.wait(e.pc());
+      const uint16_t lx = MemDepPred::idx(e.pc());
+      e.mdp = lx;
+      const bool active = mdp_.ssit_ld_v[lx] && (mdp_.ssit_ld_conf[lx] >= MemDepPred::kConfTh);
+      e.ss_v = active ? 1 : 0;
+      e.ssid = active ? mdp_.ssit_ld_id[lx] : 0;
     }
     e.st = L_ALLOC;
   }
@@ -54,6 +54,12 @@ void RealLsu::dis2lsu() {
     e.rob_flag = u.rob_flag;
     e.pc = u.dbg.pc;
     e.func3 = u.func3;
+    {
+      const uint16_t sx = MemDepPred::idx(e.pc);
+      e.mdp = sx;
+      e.ss_v = mdp_.ssit_st_v[sx] ? 1 : 0;
+      e.ssid = e.ss_v ? mdp_.ssit_st_id[sx] : 0;
+    }
     pnxt.stq_count++;
   }
 }
@@ -62,7 +68,6 @@ void RealLsu::dis2lsu() {
 // flush / mispredict / clear_mask
 // ---------------------------------------------------------------------------------------------------------------
 void RealLsu::flush() {
-  const lp::LsuPipeState &pcur = pcur_;
   if (in.rob_bcast->flush) {
     msd::clear_all();  // every stale value dies with the flush
     for (PLdq &l : pnxt.ldq) {
@@ -111,10 +116,14 @@ void RealLsu::flush() {
     pnxt.stq_ccount = std::min<uint32_t>(pnxt.stq_ccount, pnxt.stq_count);
     pnxt.stq_commit = stq_idx_after(pnxt.stq_head, pnxt.stq_ccount);
   }
-  if (in.rob_bcast->flush || dec.mispred) {  // replay registers of dead entries
+  if (in.rob_bcast->flush || dec.mispred) {  // replay registers & post-DTLB violation check of dead entries
     for (int r = 0; r < RP_MAX; r++)
       if (pnxt.rp[r].v && pnxt.ldq[pnxt.rp[r].ldq].st == L_EMPTY) pnxt.rp[r].v = 0;
     if (pnxt.srp.v && stq_rank(pnxt.srp.ldq, pnxt.stq_head) >= pnxt.stq_count) pnxt.srp.v = 0;
+    for (int k = 0; k < STA; k++)
+      if (pnxt.sta_chk[k].v &&
+          (in.rob_bcast->flush || stq_rank(pnxt.sta_chk[k].stq, pnxt.stq_head) >= pnxt.stq_count))
+        pnxt.sta_chk[k].v = 0;
   }
 }
 
@@ -421,6 +430,10 @@ void RealLsu::wake_loads() {
       if ((ev_sta | pw.ev_ret) & b) {  // STA broadcast: confirm against the store now (same decision as L2)
         const PStq &s = pcur.stq[e.blk_idx];   // registered store (no same-cycle bypass)
         const Conf c = stlf_confirm(e, s, stq_rank(e.blk_idx, pcur.stq_head) < pcur.stq_count && !(pw.ev_ret & b));  // B
+        if (e.mdp_blk && c != CF_NOADDR) {
+          if (ev_sta & b) mdp_.set_fb(i, c != CF_REPLAY);
+          e.mdp_blk = 0;
+        }
         if (c == CF_REPLAY) e.st = L_RDY;
         else if (c == CF_HOLD) e.rcause = RC_HOLD;
         else if (c == CF_DATA) e.rcause = RC_DATA;

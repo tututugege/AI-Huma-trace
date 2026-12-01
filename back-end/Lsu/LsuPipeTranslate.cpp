@@ -13,7 +13,6 @@ static bool lsutr_on() {
   return lo >= 0 && (long)g_dbg_cycle >= lo && (long)g_dbg_cycle <= hi;
 }
 void RealLsu::exe2lsu() {
-  const lp::LsuPipeState &pcur = pcur_;
   const ExeLsuIO &x = (*in.exe2lsu);
   for (int i = 0; i < LSU_SDU_COUNT; i++) {
     if (!x.sdu_req[i].valid) continue;
@@ -40,8 +39,6 @@ void RealLsu::exe2lsu() {
     }
   }
   int ns = 0;
-  int vio_new = 0;  // loads marked as violating in this cycle
-  uint64_t vio_set = 0;
   for (int p = 0; p < LSU_AGU_COUNT; p++) {
     if (!(x.agu_req[p].valid && x.agu_req[p].uop.op == UOP_STA)) continue;
     const MicroOp &inst = x.agu_req[p].uop;
@@ -70,32 +67,6 @@ void RealLsu::exe2lsu() {
     pw.s1[ss].phys = p;
     ns++;
     pw.ev_sta |= (stq_mask_t)1 << inst->stq_idx;  // the partial address is known from now on
-    {  // memory-order check: younger loads that passed this store while its address was unknown
-      const uint32_t j = inst->stq_idx;
-      const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
-      const uint32_t sw = ld_width(inst->func3);
-      for (int i = 0; i < LDQ_SIZE; i++) {
-        PLdq &l = pnxt.ldq[i];
-        if (!l.spec || l.vio || l.second) continue;
-        // L_RPW too: a load parked behind an older store (ADDR / HOLD / DATA) forwards from it when woken, without another CAM pass, and would
-        // miss a younger store whose address it passed (found by the RTL Linux check, s06: stale byte forwarded)
-        if (l.st != L_PIPE && l.st != L_DCW && l.st != L_WBP && l.st != L_WB3 && l.st != L_SPD && l.st != L_RPW) continue;
-        const uint32_t b = (l.snap_flag ? STQ_SIZE : 0) + l.snap_idx;
-        const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pcur.stq_count);
-        if (stq_rank(j, pcur.stq_head) >= older) continue;  // the store is younger than the load
-        if (range_rel(l.vaddr, ld_width(l.uop().func3), inst.result, sw, 12) == DISJOINT) continue;
-        vio_new++;
-        vio_set |= 1ULL << i;
-        l.vio = 1;
-        if (l.st == L_SPD) {  // already written back: re-execute with the store visible
-          l.second = 1;
-          l.st = L_RDY;
-        }
-      }
-    }
-  }
-  if (vio_new) {
-    mdp_.trn |= vio_set;
   }
   int nl = 0;
   for (int p = 0; p < LSU_AGU_COUNT; p++) {
@@ -315,6 +286,13 @@ void RealLsu::tlb_in_stq() {
       s.paddr = resp.paddr;
       s.mmio = lsu_is_mmio_addr(resp.paddr);
       if (s.data_v && !s.wbp && !s.wbd) s.wbp = 1;
+      pnxt.sta_chk[k].v = 1;
+      pnxt.sta_chk[k].stq = s1.stq;
+      pnxt.sta_chk[k].rob_idx = s.rob_idx;
+      pnxt.sta_chk[k].rob_flag = s.rob_flag;
+      pnxt.sta_chk[k].paddr = resp.paddr;
+      pnxt.sta_chk[k].func3 = s.func3;
+      pnxt.sta_chk[k].mdp = s.mdp;
     } else {  // page fault: completes without data, raised at commit
       s.pf = 1;
       nxt.lrsc_unit.reserve_valid = false;

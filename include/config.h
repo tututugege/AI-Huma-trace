@@ -279,17 +279,13 @@ constexpr int REN_CKPT_INTERVAL = CFG_REN_CKPT_INTERVAL;
 // the same rename group (Ren::elim_refs_ok, "1 hop").
 // Staged LSU (RealLsuPipe.cpp, docs/LSU_PIPE.md). Its critical-path cuts are fixed (the former masks CUT 127 / L2 115; RTL: LP_CUT 262143 /
 // LP_L2 1907); the variants, the legacy LSU and the run-time LSU knobs were deleted 2026-11-15 (exp/tm-cleanup).
-// Memory-dependence speculation (EXP-018): loads pass older stores whose address is unknown. Such a load writes its result back at once
-// (consumers wake) but its ROB completion is deferred until all older store addresses are known; a store address that overlaps it is a
-// violation: the load is replayed with the store visible and its ROB entry flushes the younger instructions at commit (flush_pipe).
-// Wait table of the memory-dependence predictor: 2^CFG_LSU_MDP_BITS one-bit entries indexed by a PC hash, cleared lazily at the first load
-// dispatch CFG_LSU_MDP_CLR cycles after the previous clear; flag-register training (one entry per cycle, two cycles after the violation). Exported to the RTL.
-#ifndef CFG_LSU_MDP_BITS
-#define CFG_LSU_MDP_BITS 6
-#endif
-#ifndef CFG_LSU_MDP_CLR
-#define CFG_LSU_MDP_CLR 2000
-#endif
+// Memory-dependence speculation (EXP-018 / EXP-077): loads pass older stores whose address is unknown unless predicted
+// dependent by the LSU Store Sets predictor (ssit_ld / ssit_st, 2^LSU_MDP_BITS entries, LSU_MDP_SSID_BITS-bit SSID,
+// LSU_MDP_CONF_BITS-bit saturating confidence counter with false-wait decay, no periodic bulk clear). Violations are
+// checked 1 cycle post-DTLB on 32-bit physical addresses (sta_chk). Exported to the RTL.
+constexpr int LSU_MDP_BITS = 9;
+constexpr int LSU_MDP_SSID_BITS = 5;
+constexpr int LSU_MDP_CONF_BITS = 4;
 // Value path of the speculative window (EXP-020 / EXP-040, back-end/include/MsData.h): the model follows the stale value a speculative load
 // reads, taints its consumers (branches resolve on it, stores write stale data / to stale addresses) like the RTL does.
 // Front-end fast paths (EXP-019 / EXP-051, docs/history/FRONTEND_NOTES.md), all built in: the BPU issues the first block in the redirect cycle, PTAB

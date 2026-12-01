@@ -32,7 +32,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
   一个 load 与 STA 合并的访存队列 64 项(`CFG_MEM_IQ_SIZE`,入队 `IQ_MEM_ENQ_WIDTH` 6),STD 16(入队 4),BR 64(`CFG_BR_IQ_SIZE`,入队 5),FP 32(`CFG_FP_IQ_SIZE`)。
 - 发射口:6 个整数 ALU 口(其中 4 个带 MUL/DIV/FP/CSR 能力,`CFG_PLAIN_ALU_PORTS` 2 个为纯 ALU),`CFG_BR_PORTS` 2,`CFG_LD_PORTS` 4,`CFG_STA_PORTS` 3(其中 `CFG_LSU_AGU_SHARED` 2 个 AGU 与 load 口共用),`CFG_STD_PORTS` 3。
   乘法器 `CONFIG_MUL_LATENCY` 3 周期;除法器最长 `CONFIG_DIV_LATENCY` 17 周期(radix-16 提前结束)。
-- LSU(`back-end/Lsu/`,分级 load/store 流水,唯一的 LSU):LDQ/STQ 各 64 项,访存依赖推测(值通路 MsData,wait-table 预测器 `CFG_LSU_MDP_BITS` 6),
+- LSU(`back-end/Lsu/`,分级 load/store 流水,唯一的 LSU):LDQ/STQ 各 64 项,访存依赖推测(值通路 MsData,512 项 LSU Store Sets 预测器 `LSU_MDP_BITS` 9 / `LSU_MDP_SSID_BITS` 5 / `LSU_MDP_CONF_BITS` 4,无周期清表 + 1 拍寄存 Post-DTLB 32 位 PA 违例检查,EXP-077),
   4 个 replay 寄存器(`CFG_LSU_PIPE_RP`),已提交 store 经 4 项 write buffer 排空(`CFG_LSU_PIPE_WBUF` 4,EXP-024)。
 - 存储系统(`MemSubSystem/`、`axi-interconnect-kit/`):64 KiB 4 路 L1D(64 B 行,8-bank `addr[5:3]` 字交错真 6T 1RW + 8 项 Load 优先写合并缓冲 SWB,`CFG_DCACHE_MSHR` 16 个 MSHR,EXP-076)配 L1D 预取器 Berti 硬件版(`PF_KIND` 4,`PF_ENABLE` 1);PTW 仅查 L1D 一致性探测(不污染 L1D),缺失经专用 `MASTER_PTW_R = 2` 直连私有 L2;
   **三级全真 1RW Cache 层次(EXP-076)**:私有 L2 `AXI_L2`(1 MiB 8 路 4-bank 1RW,`tag=2`/`data=3`,NINE,SRRIP,每 bank 6 MSHR + 4 VQD,预留 PTW 1 / PF 2,内置 BOP + Bingo 4KB)→ 共享 L3 `AXI_L3`(16 MiB 16 路 4-slice 1RW,XOR slice 哈希,`tag=3`/`data=5` + 10 拍片上互连延迟,NINE,SRRIP,每 slice 8 MSHR + 8 VQD,内置 32 项双向 Stream 预取器);
@@ -50,7 +50,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 - 发射口:`CFG_PLAIN_ALU_PORTS` 2、`CFG_LD_PORTS` 4、`CFG_STA_PORTS` 3、`CFG_STD_PORTS` 3、`CFG_BR_PORTS` 2、`CFG_LSU_AGU_SHARED` 2;
 - 队列:`CFG_LDQ_SIZE` 64、`CONFIG_STQ_SIZE` 64;D-cache `CFG_DCACHE_MSHR` 16;
 - move elimination:总是开,没有引用计数上界(见下);
-- LSU:`CFG_LSU_MDP_BITS` 6、`CFG_LSU_MDP_CLR` 2000、`CFG_LSU_PIPE_WBUF` 4,以及 `_WBMAX` 2、`_WBINS` 4、`_WBSCAN` 4、`_DRAIN` 2、`_DCAND` 4、`_RP` 4;
+- LSU:`LSU_MDP_BITS` 9、`LSU_MDP_SSID_BITS` 5、`LSU_MDP_CONF_BITS` 4、`CFG_LSU_PIPE_WBUF` 4,以及 `_WBMAX` 2、`_WBINS` 4、`_WBSCAN` 4、`_DRAIN` 2、`_DCAND` 4、`_RP` 4;
 - 存储:`CONFIG_CPU_FREQ_MHZ` 2000(`gmake CPU_FREQ_MHZ=...`)、`CONFIG_AXI_LLC_*`、`CONFIG_DDR_*_LATENCY_NS`(合计 32 ns 固定非核延迟)。
 
 ## 来源与历史
@@ -79,9 +79,9 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
    全部以 difftest Success 结束。关预取版:`PF_ENABLE=0 BASELINE=results/baseline/baseline_nopf.csv bash scripts/run_gate.sh ...`。2026-11-28(exp/fe-2ahead)删 20 个 `FE_*` 开关时三张基线以新默认配置重写。默认配置即等于 RTL 配置,与 RTL 比周期无需任何环境变量。
    Linux 上复现 2026-11-28 的周期基线时，测试镜像使用 Clang 和 LLD 23.1.6。运行上述构建脚本前将 `LLVM` 指向含 `clang`、`llvm-objcopy` 的目录，并将 `LLD` 设为对应 `ld.lld` 的绝对路径。普通组 `add.bin` 的 SHA-256 为 `7f968aaab97a791b67c27a50d55e38ebd8cf86fcb5d184c8e6d36040cb579e21`（1850 拍），RVC 组为 `def7f46cb1015779a8100e18077684edb6e940cd41bdf6583fb5318c1915f4ea`（1770 拍）。Ubuntu Clang 18.1.3 生成的指令流不同，直接比较同名测试的周期会误报。
    **旧设计回归**(旧 LSU + 旧 BPU):两者都已删除(BPU_PIPE 0..2 在 exp/rvc-carry,旧 LSU / `LSU_PIPE=0` 与 `legacy_lsu_baseline*.csv` 于 2026-11-15 删除);要用请查历史。
-4. 大程序(源码和二进制在 `AI-Huma/rtl/programs/big`;clang + 桩 libc 头文件;缩短版构建自 2026-11-04 起固定为标准)。**当前默认值(2026-12-01,EXP-076 三级全真 1RW Cache 层次 + PTW→L2 + L1D 8-bank 字交错 1RW + 8 项 SWB;`docs/MAIN_RECORDS.md`):**
-   dhrystone 64 次 93,757 (IPC 2.756);coremark 2 次迭代 255,064 (IPC 2.477);memory-stress-small 218,716 (IPC 4.795)。
-   上一版 EXP-075(2026-11-30,trace-model `954c652`):dhrystone 103,290 (2.501);coremark 291,324 (2.169);memory-stress-small 317,271 (3.305);EXP-074 后续前端优化(2026-11-29,trace-model `af2dc61`):dhrystone 101,277 (2.551);coremark 283,942 (2.225);memory-stress-small 311,812 (3.363);EXP-073(2026-11-28):dhrystone 102,117 (2.530);coremark 280,555 (2.252);memory-stress-small 311,806 (3.363);更早 EXP-072(2026-11-28):dhrystone 93,749 (2.756);coremark 267,717 (2.360);memory-stress-small 310,480 (3.378);更早 EXP-070(2026-11-27):dhrystone 93,928 (2.751);coremark 267,370 (2.363);memory-stress-small 310,550 (3.377);更早 EXP-069(2026-11-26):dhrystone 88,338 (2.925);coremark 206,578 (3.059);memory-stress-small 312,146 (3.360)。
+4. 大程序(源码和二进制在 `AI-Huma/rtl/programs/big`;clang + 桩 libc 头文件;缩短版构建自 2026-11-04 起固定为标准)。**当前默认值(2026-12-01,EXP-077 LSU 512 项 Store Sets + Post-DTLB 32 位 PA 检查;`docs/MAIN_RECORDS.md`):**
+   dhrystone 64 次 83,920 (IPC 3.079);coremark 2 次迭代 255,042 (IPC 2.477);memory-stress-small 218,164 (IPC 4.807)。
+   上一版 EXP-076(2026-12-01,trace-model `2b7a52a`):dhrystone 93,757 (2.756);coremark 255,064 (2.477);memory-stress-small 218,716 (4.795);EXP-075(2026-11-30,trace-model `954c652`):dhrystone 103,290 (2.501);coremark 291,324 (2.169);memory-stress-small 317,271 (3.305);EXP-074 后续前端优化(2026-11-29,trace-model `af2dc61`):dhrystone 101,277 (2.551);coremark 283,942 (2.225);memory-stress-small 311,812 (3.363);EXP-073(2026-11-28):dhrystone 102,117 (2.530);coremark 280,555 (2.252);memory-stress-small 311,806 (3.363);更早 EXP-072(2026-11-28):dhrystone 93,749 (2.756);coremark 267,717 (2.360);memory-stress-small 310,480 (3.378);更早 EXP-070(2026-11-27):dhrystone 93,928 (2.751);coremark 267,370 (2.363);memory-stress-small 310,550 (3.377);更早 EXP-069(2026-11-26):dhrystone 88,338 (2.925);coremark 206,578 (3.059);memory-stress-small 312,146 (3.360)。
    更早的配置列在 `docs/MAIN_RECORDS.md`(每次合并一行)。
    这些周期数以 EXP-066 的存储系统为前提:DRAMsim3 `DDR4_8Gb_x8_3200` 加 32 ns 固定非核延迟,核频 2 GHz。
 5. 小 LLC 检查(`scripts/llc_small_check.sh $PWD <baseline-sim/src 的绝对路径>`(必须用绝对路径)):默认 4 MiB LLC 在小测试里从不发生替换,所以脚本用 64 KiB LLC 构建两个模拟器,在会发生替换的程序上比较周期。
