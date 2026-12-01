@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AXI_Interconnect_IO.h"
 #include "DcacheConfig.h"
 #include "FrontTop.h"
 #include "IO.h"
@@ -51,6 +52,7 @@ struct MemRouteIn {
   ICacheMemPortReq *icache_req;
 
   PtwReq *ptw_walk_req;
+  const axi_interconnect::ReadMasterPort_t *ptw_axi = nullptr;
 };
 
 struct MemRouteOut {
@@ -63,6 +65,7 @@ struct MemRouteOut {
   PtwEvent *ptw_events;
 
   ReplayWakeup *wakeup;
+  axi_interconnect::ReadMasterPort_t *ptw_axi = nullptr;
 };
 struct IssueTag {
   Owner owner = Owner::NONE;
@@ -77,11 +80,18 @@ struct MemRouteBlockState {
   uint32_t lsu_replay_req_id;
 
   uint32_t next_req_id;
+
+  // Direct PTW -> L2 (MASTER_PTW_R) channel state when PTW_L2=1
+  bool ptw_l2_busy = false;
+  bool ptw_l2_sent = false;
+  uint32_t ptw_l2_addr = 0;
+  uint32_t ptw_l2_req_id = 0;
+  uint8_t ptw_l2_axi_id = 0;
 };
 
 // Comb phases in this block's own ports (MemSubsystem::init binds them; scripts/comb/modules.py checks them):
-//   CONTRACT comb_response  in: in.dcache_resp out.lsu_resp  out: out.icache_resp out.lsu_resp out.ptw_events out.wakeup
-//   CONTRACT comb_request  in: in.icache_req in.lsu_req in.ptw_walk_req  out: out.dcache_req out.ptw_grant
+//   CONTRACT comb_response  in: in.dcache_resp in.ptw_axi.req.accepted in.ptw_axi.resp.valid out.lsu_resp  out: out.icache_resp out.lsu_resp out.ptw_events out.wakeup
+//   CONTRACT comb_request  in: in.icache_req in.lsu_req in.ptw_walk_req  out: out.dcache_req out.ptw_axi.req.addr out.ptw_axi.req.bypass out.ptw_axi.req.id out.ptw_axi.req.total_size out.ptw_axi.req.valid out.ptw_axi.resp.ready out.ptw_grant
 class MemRouteBlock {
 public:
   using Regs = MemRouteBlockState;   // registers: q (read in comb through a const reference, written only by seq / init) and d (comb writes it; d == q at the start of every cycle)
@@ -89,6 +99,12 @@ public:
   int wait_walk_ = -1;
   Owner req_owner_ = Owner::NONE;
   uint32_t req_addr_ = 0;
+  bool ptw_l2_enable_ = false;
+  bool ptw_l2_acc_ = false;
+  bool ptw_l2_done_ = false;
+  bool ptw_l2_start_ = false;
+  uint32_t ptw_l2_start_addr_ = 0;
+  uint32_t ptw_l2_start_id_ = 0;
   const Regs &q() const { return q_; }
   MemRouteIn in;
   MemRouteOut out;

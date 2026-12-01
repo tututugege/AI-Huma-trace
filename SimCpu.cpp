@@ -55,6 +55,7 @@ void SimCpu::init() {
   mem_subsystem.icache_req = &icache_req;
   mem_subsystem.dcache_axi_r = &axi.interconnect.read_ports[axi_interconnect::MASTER_DCACHE_R];
   mem_subsystem.dcache_axi_w = &axi.interconnect.write_ports[axi_interconnect::MASTER_DCACHE_W];
+  mem_subsystem.ptw_axi_r = &axi.interconnect.read_ports[axi_interconnect::MASTER_PTW_R];
   mem_subsystem.extra_axi_r = &axi.interconnect.read_ports[axi_interconnect::MASTER_EXTRA_R];
   mem_subsystem.extra_axi_w = &axi.interconnect.write_ports[axi_interconnect::MASTER_EXTRA_W];
   mem_subsystem.icache_resp = &icache_resp;

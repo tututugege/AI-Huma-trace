@@ -37,6 +37,9 @@ void RealDcache::init() {
     d.s1s2 = {};
     q_.bank_retry = {};
     d.bank_retry = {};
+    for (int k = 0; k < kMaxSwbEntries; ++k) { q_.swb[k] = {}; d.swb[k] = {}; }
+    fill_victim_ = 0;
+    fill_way_tgt_ = 0;
     bank_retry_issue_wires = {};
     for (int i = 0; i < LSU_LDU_COUNT; i++) {
         bank_retry_load_blocked[i] = false;
@@ -69,26 +72,98 @@ void RealDcache::stage1() {
     q.s1s2.fill_write.set_idx == fill_f.set_idx &&
     q.s1s2.fill_write.tag == fill_f.tag;
 
+    const bool word_bank = dcache_runtime_word_bank();
+    const int swb_cap = dcache_runtime_swb_entries();
+    const bool hw_swb = word_bank && dcache_runtime_1rw() && (swb_cap > 0);
+
     const bool hold_fill_in_s2 =
         same_fill_already_in_s2 && !fill_write_.valid;
     const bool fillout_needs_snapshot =
         in.mshr2dcache->fill_req.valid &&
-        !(same_fill_already_in_s2 && fill_write_.valid);
+        !(same_fill_already_in_s2 && fill_write_.valid) &&
+        !(hw_swb && fill_write_.valid);
+    const bool fill_blocks_banks =
+        fillout_needs_snapshot || (hw_swb && fill_write_.valid);
 
     bool bank_valid[DCACHE_BANK_NUM] = {};
     uint32_t bank_line_id[DCACHE_BANK_NUM] = {};
     bool bank_from_fillout[DCACHE_BANK_NUM] = {};
+    bool s1_rd_bank_busy[8] = {};
     bool fillout_granted = false;
     uint64_t same_line_merge_count = 0;
     uint64_t fillout_bank_conflict_count = 0;
 
-    if (fillout_needs_snapshot) {
-        const uint32_t bank = bank_index(fill_f);
-        bank_valid[bank] = true;
-        bank_line_id[bank] = fill_line_id;
-        bank_from_fillout[bank] = true;
-        fillout_granted = true;
+    auto pw_bank_of = [&](const PendingWrite &pw) -> uint32_t {
+        if (word_bank) return (static_cast<uint32_t>(pw.word_off) >> 1) & 0x7u;
+        return static_cast<uint32_t>(pw.set_idx) & dcache_runtime_bank_mask();
+    };
 
+    if (fill_blocks_banks) {
+        if (word_bank) {
+            for (uint32_t b = 0; b < 8u; ++b) {
+                bank_valid[b] = true;
+                bank_line_id[b] = fill_line_id;
+                bank_from_fillout[b] = true;
+                s1_rd_bank_busy[b] = true;
+            }
+        } else {
+            const uint32_t bank = bank_index(fill_f);
+            bank_valid[bank] = true;
+            bank_line_id[bank] = fill_line_id;
+            bank_from_fillout[bank] = true;
+        }
+        fillout_granted = fillout_needs_snapshot;
+    }
+
+    for (int k = 0; k < kMaxSwbEntries; ++k) d.swb[k] = q.swb[k];
+    bool swb_pick_any[8] = {};
+    int  swb_pick_idx[8] = {};
+    bool st_swb_full = false;
+    if (hw_swb) {
+        int used_q = 0;
+        for (int k = 0; k < swb_cap; ++k) if (q.swb[k].valid) ++used_q;
+        int s2_st_cnt = 0;
+        for (int i = 0; i < LSU_STA_COUNT; ++i) {
+            if (q.s1s2.stores[i].valid && !q.s1s2.stores[i].replayed) ++s2_st_cnt;
+        }
+        for (int b = 0; b < 8; ++b) {
+            for (int k = 0; k < swb_cap; ++k) {
+                if (q.swb[k].valid && ((q.swb[k].bank_mask >> b) & 1u)) {
+                    swb_pick_any[b] = true;
+                    swb_pick_idx[b] = k;
+                    break;
+                }
+            }
+        }
+        const bool preempt_active = !fill_blocks_banks && (used_q + s2_st_cnt > swb_cap - LSU_STA_COUNT);
+        if (preempt_active) {
+            for (int b = 0; b < 8; ++b) {
+                if (swb_pick_any[b]) {
+                    bank_valid[b] = true;
+                    bank_line_id[b] = 0xffffffffu;
+                }
+            }
+        }
+        int used_after_preempt = 0;
+        for (int k = 0; k < swb_cap; ++k) {
+            if (!q.swb[k].valid) continue;
+            uint8_t rem = q.swb[k].bank_mask;
+            if (preempt_active) {
+                for (int b = 0; b < 8; ++b) {
+                    if (swb_pick_any[b] && swb_pick_idx[b] == k) rem &= static_cast<uint8_t>(~(1u << b));
+                }
+            }
+            if (rem != 0) ++used_after_preempt;
+        }
+        st_swb_full = (used_after_preempt + s2_st_cnt > swb_cap - LSU_STA_COUNT);
+    } else if (dcache_runtime_1rw()) {
+        for (int i = 0; i < LSU_STA_COUNT; i++) {
+            if (pending_writes_[i].valid) {
+                const uint32_t pw_bank = pw_bank_of(pending_writes_[i]);
+                bank_valid[pw_bank] = true;
+                bank_line_id[pw_bank] = 0xffffffffu;
+            }
+        }
     }
 
     auto try_grant_bank = [&](const AddrFields &f, uint32_t req_line_id) -> bool {
@@ -97,6 +172,7 @@ void RealDcache::stage1() {
             bank_valid[bank] = true;
             bank_line_id[bank] = req_line_id;
             bank_from_fillout[bank] = false;
+            if (word_bank) s1_rd_bank_busy[bank] = true;
             return true;
         }
         if (bank_line_id[bank] == req_line_id) {
@@ -268,6 +344,14 @@ void RealDcache::stage1() {
             lsu_req.valid ? lsu_req.req_id
                           : (use_pending_retry ? pending_retry.req_id
                                                : new_retry.req_id);
+        const bool req_l2_valid =
+            lsu_req.valid ? static_cast<bool>(lsu_req.l2_valid)
+                          : (use_pending_retry ? static_cast<bool>(pending_retry.l2_valid)
+                                               : static_cast<bool>(new_retry.l2_valid));
+        const uint8_t req_l2_word =
+            lsu_req.valid ? static_cast<uint8_t>(lsu_req.l2_word)
+                          : (use_pending_retry ? static_cast<uint8_t>(pending_retry.l2_word)
+                                               : static_cast<uint8_t>(new_retry.l2_word));
         S1S2Reg::StoreSlot &slot = d.s1s2.stores[i];
         int idx       = LSU_LDU_COUNT + i;
         if (use_pending_retry) {
@@ -283,15 +367,19 @@ void RealDcache::stage1() {
             slot.replayed = false;
             slot.bank_conflict = false;
             slot.perf_replay = false;
+            slot.l2_valid = false;
+            slot.l2_word = 0;
             out.dcache2wb->merge_req[i].valid = false;
         }
         else{
             AddrFields f  = decode(req_addr);
-            const bool bank_granted = try_grant_bank(f, line_id(req_addr));
+            const bool bank_granted = !st_swb_full && try_grant_bank(f, line_id(req_addr));
             slot.valid    = true;
             slot.addr     = req_addr;
             slot.strb     = req_strb;
             slot.req_id   = req_id;
+            slot.l2_valid = req_l2_valid;
+            slot.l2_word  = req_l2_word;
             slot.replayed = !bank_granted;
             slot.bank_conflict = !bank_granted;
             slot.perf_replay = use_hidden_retry ? true : lsu_req.replay;
@@ -336,6 +424,48 @@ void RealDcache::stage1() {
         }
     }
 
+    // Hardware SWB next-state update (drain on idle/preempted banks, fill eviction invalidation, S2 store hit enqueue):
+    if (hw_swb) {
+        for (int b = 0; b < 8; ++b) {
+            if (!s1_rd_bank_busy[b] && swb_pick_any[b]) {
+                const int k = swb_pick_idx[b];
+                d.swb[k].bank_mask &= static_cast<uint8_t>(~(1u << b));
+                if (d.swb[k].bank_mask == 0) d.swb[k].valid = false;
+            }
+        }
+        if (fill_write_.valid) {
+            for (int k = 0; k < swb_cap; ++k) {
+                if (d.swb[k].valid && d.swb[k].set_idx == fill_write_.set_idx &&
+                    (d.swb[k].way_idx == fill_victim_ || d.swb[k].way_idx == fill_way_tgt_)) {
+                    d.swb[k] = {};
+                }
+            }
+        }
+        for (int i = 0; i < LSU_STA_COUNT; ++i) {
+            if (!pending_writes_[i].valid) continue;
+            const uint16_t sidx = static_cast<uint16_t>(pending_writes_[i].set_idx);
+            const uint8_t way = static_cast<uint8_t>(pending_writes_[i].way_idx);
+            uint8_t wmask = static_cast<uint8_t>(1u << ((static_cast<uint32_t>(pending_writes_[i].word_off) >> 1) & 0x7u));
+            if (pending_writes_[i].l2_valid) {
+                wmask |= static_cast<uint8_t>(1u << (static_cast<uint32_t>(pending_writes_[i].l2_word) & 0x7u));
+            }
+            bool merged = false;
+            int free_slot = -1;
+            for (int k = 0; k < swb_cap; ++k) {
+                if (d.swb[k].valid && d.swb[k].set_idx == sidx && d.swb[k].way_idx == way) {
+                    d.swb[k].bank_mask |= wmask;
+                    merged = true;
+                    break;
+                }
+                if (!d.swb[k].valid && free_slot < 0) free_slot = k;
+            }
+            if (!merged) {
+                Assert(free_slot >= 0 && "DCache SWB overflow (invariant violated)");
+                d.swb[free_slot] = SwbEntry{true, sidx, way, wmask};
+            }
+        }
+    }
+
     fill_out_.valid = fillout_granted;
     fill_out_.set_idx = fillout_granted ? fill_f.set_idx : 0;
 
@@ -356,6 +486,8 @@ void RealDcache::stage2() {
     out.dcache2mshr->fill_resp.done = false;
     
     fill_write_.valid = false;
+    fill_victim_ = 0;
+    fill_way_tgt_ = 0;
     for(int i=0;i<LSU_LDU_COUNT + LSU_STA_COUNT;i++){
         lru_updates_[i].valid = false;
         pending_writes_[i].valid = false;
@@ -367,6 +499,15 @@ void RealDcache::stage2() {
 
     if(q.s1s2.fill_write.valid){
         int select_way = choose_plru_tree_victim(fill_in_.plru_tree_state, fill_in_.valid_snap);
+        int target_way = select_way;
+        for (int w = 0; w < DCACHE_WAYS_NUM; w++) {
+            if (fill_in_.valid_snap[w] && fill_in_.tag_snap[w] == q.s1s2.fill_write.tag) {
+                target_way = w;
+                break;
+            }
+        }
+        fill_victim_ = static_cast<uint32_t>(select_way);
+        fill_way_tgt_ = static_cast<uint32_t>(target_way);
         if(fill_in_.valid_snap[select_way] && fill_in_.dirty_snap[select_way]){
             if(in.wb2dcache->free>0){
                 out.dcache2wb->dirty_info.valid = true;
@@ -533,6 +674,8 @@ void RealDcache::stage2() {
                 bank_retry_issue_wires.stores[i].addr = slot.addr;
                 bank_retry_issue_wires.stores[i].strb = slot.strb;
                 bank_retry_issue_wires.stores[i].req_id = slot.req_id;
+                bank_retry_issue_wires.stores[i].l2_valid = slot.l2_valid;
+                bank_retry_issue_wires.stores[i].l2_word = slot.l2_word;
 
                 continue;
             }
@@ -584,7 +727,9 @@ void RealDcache::stage2() {
                     true,
                     f.set_idx,
                     hit_way,
-                    f.word_off
+                    f.word_off,
+                    slot.l2_valid,
+                    slot.l2_word
                 };
                 lru_updates_[LSU_LDU_COUNT + i] = {true, f.set_idx, hit_way};
             }

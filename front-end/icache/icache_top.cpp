@@ -27,7 +27,8 @@ namespace {
 constexpr int kLineSlots = ICACHE_LINE_SIZE / SLOT_BYTES;
 inline void snapshot_icache_line(uint32_t paddr, uint32_t *dst) {
   const uint32_t base = paddr & ~uint32_t(ICACHE_LINE_SIZE - 1u);
-  for (uint32_t w = 0; w < ICACHE_WORD_NUM; ++w) dst[w] = tbhook::mem_read(base + 4u * w);
+  // Committed memory only: uncommitted speculative ROB stores never reach L1D/L2/L3/DDR (matching RTL icache_arr).
+  for (uint32_t w = 0; w < ICACHE_WORD_NUM; ++w) dst[w] = tbhook::mem_read_committed(base + 4u * w);
 }
 inline uint32_t read_line_window(const uint32_t *line, uint32_t byte_off) {
   const uint32_t w = (byte_off & (ICACHE_LINE_SIZE - 1u)) >> 2;
@@ -75,7 +76,7 @@ void ICacheTop::drive_fetch_group(ICacheOut *co) {
   co->fetch_single_word = o.ifu_resp_single_word;
   const bool pf = o.ifu_page_fault;
   if (o.ifu_resp_single_word) {   // an uncached single word
-    co->fetch_group[0] = pf ? INST_NOP : tbhook::mem_read(o.ifu_resp_paddr);
+    co->fetch_group[0] = pf ? INST_NOP : tbhook::mem_read_committed(o.ifu_resp_paddr);
     co->page_fault_inst[0] = pf;
     co->inst_valid[0] = true;
     if (kRvc) {   // one 4-byte word = two 2-byte slots; the window of the second slot is the word's upper half plus the next word

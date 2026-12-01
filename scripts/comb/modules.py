@@ -54,6 +54,8 @@ SUBMODULES = {
     'ICacheTop': [(r'\bitlb\s*\.\s*(\w+)\s*\(', 'TlbMmu', {'walk_req': 'out.itlb_walk', 'walk_resp': 'in.itlb_walk'})],
     'PeripheralAxi': [(r'\bperipheral_model\s*->\s*(\w+)\s*\(', 'PeripheralModel', {'csr_interrupt_inject': 'out.csr_interrupt_inject'})],
     'AxiSubsystem': [(r'\binterconnect\s*\.\s*(\w+)\s*\(', 'AXI_Interconnect',
+                      {'read_ports': 'out.read_ports', 'write_ports': 'out.write_ports'}),
+                     (r'\bl2\s*\.\s*(\w+)\s*\(', 'AXI_L2',
                       {'read_ports': 'out.read_ports', 'write_ports': 'out.write_ports'})],
 }
 # a call through a port to an object's method: the part of the object it reads or writes (else: a const method reads it,

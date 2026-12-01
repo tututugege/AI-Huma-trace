@@ -175,7 +175,11 @@ void RealLsu::lsu2dcache_ldq() {
 // ---------------------------------------------------------------------------------------------------------------
 void RealLsu::lsu2dcache_stq() {
   auto &ports = out.lsu2dcache->req_ports.store_ports;
-  for (int i = 0; i < LSU_STA_COUNT; i++) ports[i].valid = ports[i].replay = false;
+  for (int i = 0; i < LSU_STA_COUNT; i++) {
+    ports[i].valid = ports[i].replay = false;
+    ports[i].l2_valid = false;
+    ports[i].l2_word = 0;
+  }
   const uint32_t n = std::min<uint32_t>(pcur_.stq_ccount, pnxt.stq_count);  // H: stores committed at the cycle start
   bool rdy[STQ_SIZE] = {};  // by rank
   drain_countdown(n, rdy);
@@ -255,6 +259,8 @@ void RealLsu::wb_drain(uint32_t n, const bool *rdy) {
       p.strb = get_store_strb(lead.paddr, lead.func3);
       p.req_id = w.mem[0];
       p.replay = lead.rtype != (uint8_t)ReplayType::HIT;
+      p.l2_valid = (w.cnt > 1);
+      p.l2_word = (w.cnt > 1) ? ((pnxt.stq[w.mem[1]].paddr >> 3) & 7u) : 0u;
       lead.mf = 0;
       lead.iss = 1;
       for (int x = 1; x < w.cnt; x++) {

@@ -1,6 +1,6 @@
 # trace-model 环境变量
 
-`build/simulator` 运行时读取的环境变量（2026-11-28 对着源码 `grep getenv` 核对）。写法：`NAME=值 build/simulator prog.bin`。分三类：常用的运行与 RTL 对照变量（集中在 `include/env.h` 的 `sim_env()`，另有 DRAMsim3 的三个）、设计空间参数（不设 = 默认配置）、调试打印。参考核（function-model）自己的 `REF_*` 变量不在这里，见 function-model 的文档。
+`build/simulator` 运行时读取的环境变量（2026-12-01 对着源码 `grep getenv` 核对）。写法：`NAME=值 build/simulator prog.bin`。分三类：常用的运行与 RTL 对照变量（集中在 `include/env.h` 的 `sim_env()`，另有 DRAMsim3 的三个）、设计空间参数（不设 = 默认配置）、调试打印。参考核（function-model）自己的 `REF_*` 变量不在这里，见 function-model 的文档。
 
 > **模型的默认配置就是 RTL 配置**：和 RTL 比周期不需要设任何环境变量。下面第二类参数只在 DSE / 预取 / 替换策略研究里用，默认值就是 RTL 配置；改了它们周期就不再对得上 RTL。
 
@@ -14,7 +14,7 @@
 | `PMU_OUT` | `pmu` | PMU 输出文件名前缀 | 同上 |
 | `PMU_INTERVAL` | 0 | 每隔这么多周期记一行时间序列 | 同上 |
 | `PMU_PCPROF` | 开 | 设 `0` 关掉按 PC 的统计 | 同上 |
-| `PF_ENABLE` | 1 | 设 `0` 关掉 L1D 预取器（nopf 门禁 / RTL 的 nopf 表用） | `include/env.h` → `MemSubSystem/include/DataPrefetcher.h` |
+| `PF_ENABLE` | 1 | 设 `0` 关掉全部硬件预取器（L1D Berti、L2 BOP/Bingo 与 L3 Stream；nopf 门禁 / RTL 的 nopf 表用） | `include/env.h` → `MemSubSystem/include/DataPrefetcher.h`、`AxiSubsystem.cpp` |
 | `FPR` | 关 | 设 bin 周期数：打印 BPU 的对齐指纹（`FPR PT/UP bin= n= h=`），`rtl/scripts/align_check.py` 和 RTL 的同名输出比对 | `include/env.h` → `front-end/BPU/fpr.h` |
 | `FPR_DUMP` | 关 | `<from>:<to>`：逐条打印这段周期里的 BPU 事件（`FPRRAW`）；也是 `ISSUE_TRACE` 的周期窗口 | 同上 |
 | `TB_TRACE_COMMIT` | 关 | 每条提交打印 `[COMMIT] cyc pc inst rd v`；`rtl/scripts/first_diff.sh` 用它和 RTL 的 `SOC_TB_COMMIT` 找第一处分歧 | `include/env.h` → `bridge/trace_hook.cpp` |
@@ -53,6 +53,13 @@
 | `PARK_TRACE` | LSU 停放 / 重放调试 | `back-end/Lsu/LsuPipeRequests.cpp`、`LsuPipeWriteback.cpp` |
 | `BRIDGE_CHECK` / `BRIDGE_TRACE` / `REWIND_TRACE` / `IRQ_TRACE` | trace bridge 自检与打印 | `bridge/TraceBridge.cpp`（`REWIND_TRACE` 也在 `back-end/Rob.cpp`） |
 | `FMC_REG` | 打印参考核某个寄存器的提交值 | `bridge/trace_hook.cpp` |
+
+## 已删除（2026-12-01，EXP-076 三级全真 1RW Cache 层次 + L1D 8-bank 1RW + SWB）
+
+EXP-076 开发与 386 点 DSE 期间加的全部存储层次与 L1D 实验开关，已固化为默认配置（与 RTL 逐拍一致）并删除非默认分支：
+- `CACHE_HIER`（固定三级：1 MiB 4-bank 1RW 私有 L2 + 16 MiB 4-slice 1RW SRRIP NINE 共享 L3）、`PTW_L2`（固定开：L1D 仅查找探测 + 缺失经 `MASTER_PTW_R=2` 直连 L2）。
+- L1D：`DCACHE_BANKS`（固定 8）、`DCACHE_1RW`（固定 1）、`DCACHE_WORD_BANK`（固定 1：按 `addr[5:3]` 64-bit 字交错）、`DCACHE_SWB`（固定 8 项 Load 优先写合并缓冲）。
+- L2 / L3：`L2_SIZE_KB`、`L2_WAYS`、`L2_BANKS`、`L2_TAG_LAT`、`L2_DATA_LAT`、`L2_MSHR`、`L2_VQD`、`L2_BOP`、`L2_BINGO`、`L2_REPL`、`L2_1RW`、`L3_SIZE_KB`、`L3_WAYS`、`L3_SLICES`、`L3_TAG_LAT`、`L3_DATA_LAT`、`L3_EXTRA_LAT`、`L3_MSHR`、`L3_VQD`、`L3_VICTIM`、`L3_REPL`、`L3_PF`、`L3_1RW`、`L2_L3_STATS`、`L2_L3_DEBUG_CYCLE`（均固化为 RTL 定型参数；`PF_ENABLE=0` 仍可统一关闭 L1D/L2/L3 预取器）。
 
 ## 已删除（2026-11-28，exp/fe-2ahead）
 

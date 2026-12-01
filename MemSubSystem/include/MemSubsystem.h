@@ -51,6 +51,7 @@ public:
   // (bound by SimCpu::init before init())
   axi_interconnect::ReadMasterPort_t *dcache_axi_r = nullptr;
   axi_interconnect::WriteMasterPort_t *dcache_axi_w = nullptr;
+  axi_interconnect::ReadMasterPort_t *ptw_axi_r = nullptr;
   axi_interconnect::ReadMasterPort_t *extra_axi_r = nullptr;
   axi_interconnect::WriteMasterPort_t *extra_axi_w = nullptr;
 
