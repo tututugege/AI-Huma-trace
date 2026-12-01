@@ -4,7 +4,9 @@
 # - each test gets SIM_MAX_CYCLES = max(3000, 4 x baseline cycles): a hang is reported at once (exit 3)
 # - one hard deadline per test as a last resort (default 20 s)
 # - prints PASS/FAIL per test, a summary, and exits non-zero on any failure
-SIM=$1; OUT=$2; JOBS=${3:-8}
+NCPU=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)
+DJOBS=$(( NCPU / 2 )); [ "$DJOBS" -lt 8 ] && DJOBS=8; [ "$DJOBS" -gt 16 ] && DJOBS=16
+SIM=$1; OUT=$2; JOBS=${3:-$DJOBS}
 T=$(cd "$(dirname "$0")/.." && pwd); BASE=${BASELINE:-$T/results/baseline/baseline.csv}
 rm -rf "$OUT"; mkdir -p "$OUT/logs"
 one() {
