@@ -275,11 +275,13 @@ void MemSubsystem::init() {
   mshr_.in.s1_q = &dcache_.s1_q();
   mshr_.out.mshr2dcache = &mshr_dcache_io_;   // MSHR output → DCache input
 
-  Assert(dcache_axi_r && dcache_axi_w && extra_axi_r && extra_axi_w && "MemSubsystem: AXI master ports not bound");
+  Assert(dcache_axi_r && dcache_axi_w && ptw_axi_r && extra_axi_r && extra_axi_w && "MemSubsystem: AXI master ports not bound");
   mshr_.in.axi = dcache_axi_r;       // MSHR <-> the DCACHE_R master port
   mshr_.out.axi = dcache_axi_r;
   wb_.in.axi = dcache_axi_w;         // write buffer <-> the DCACHE_W master port
   wb_.out.axi = dcache_axi_w;
+  mem_route_block.in.ptw_axi = ptw_axi_r;   // PTW direct L2 master port (MASTER_PTW_R)
+  mem_route_block.out.ptw_axi = ptw_axi_r;
 
   // Internal WriteBuffer ↔ DCache wires.
   dcache_.in.wb2dcache = &wb_dcache_io_;  // WB output → DCache input

@@ -9,10 +9,15 @@
 
 
 namespace {
-inline uint32_t data_bank_from_set(uint32_t set_idx) {
-    return set_idx & (DCACHE_BANK_NUM - 1);
+inline uint32_t data_bank_from_addr(uint32_t /*set_idx*/, uint32_t word_off) {
+    return (word_off >> 1) & 0x7u; // EXP-076: 8 doubleword (64-bit) banks: addr[5:3]
 }
 }  // namespace
+
+uint32_t dcache_runtime_bank_mask() { return 0x7u; }
+bool dcache_runtime_1rw()           { return true; }
+bool dcache_runtime_word_bank()     { return true; }
+int dcache_runtime_swb_entries()    { return 8; }
 
 void DcacheArrays::begin_data_bank_cycle() {
     for (auto &record : data_bank_access) {
@@ -20,8 +25,25 @@ void DcacheArrays::begin_data_bank_cycle() {
     }
 }
 
-void DcacheArrays::check_data_bank_access(uint32_t set_idx, const char *op, const char *source) {
-    const uint32_t bank = data_bank_from_set(set_idx);
+void DcacheArrays::check_data_bank_access(uint32_t set_idx, uint32_t word_off, const char *op, const char *source, bool all_banks) {
+    if (all_banks && dcache_runtime_word_bank()) {
+        for (uint32_t bank = 0; bank < 8u; ++bank) {
+            auto &record = data_bank_access[bank];
+            if (record.valid) {
+                std::fprintf(stderr,
+                             "[DCacheConfig] word-bank conflict: bank=%u new=%s/%s set=%u previous=%s/%s set=%u\n",
+                             bank, op, source, set_idx, record.op, record.source, record.set_idx);
+                std::fflush(stderr);
+                std::abort();
+            }
+            record.valid = true;
+            record.op = op;
+            record.source = source;
+            record.set_idx = set_idx;
+        }
+        return;
+    }
+    const uint32_t bank = data_bank_from_addr(set_idx, word_off);
     auto &record = data_bank_access[bank];
     if (record.valid) {
         std::fprintf(stderr,
@@ -79,7 +101,8 @@ AddrFields decode(uint32_t addr)
     f.tag = addr >> (DCACHE_SET_BITS + DCACHE_OFFSET_BITS);
     f.set_idx = (addr >> DCACHE_OFFSET_BITS) & (DCACHE_SETS_NUM - 1);
     f.word_off = (addr >> 2) & (DCACHE_WORD_NUM - 1);
-    f.bank = f.set_idx & (DCACHE_BANK_NUM - 1);
+    f.bank = dcache_runtime_word_bank() ? ((f.word_off >> 1) & 0x7u)
+                                        : (f.set_idx & dcache_runtime_bank_mask());
     return f;
 }
 
@@ -115,7 +138,7 @@ uint32_t choose_plru_tree_victim(const bool plru_tree[DCACHE_PLRU_TREE_BITS], co
 
 void DcacheArrays::write_dcache_line(uint32_t set_idx, uint32_t way, uint32_t tag)
 {
-    check_data_bank_access(set_idx, "write", "fill_line");
+    check_data_bank_access(set_idx, 0, "write", "fill_line", /*all_banks=*/true);
 
     uint32_t target_way = way;
     for (uint32_t w = 0; w < DCACHE_WAYS_NUM; w++)
@@ -146,7 +169,7 @@ void Dcache_Read(DcacheArrays &a, const DcacheLineReadReq read_req[LSU_LDU_COUNT
             resp[i] = {};
             continue;
         }
-        a.check_data_bank_access(req.set_idx, "read", "read_req");
+        a.check_data_bank_access(req.set_idx, req.word_off, "read", "read_req");
         memcpy(resp[i].valid, a.valid_array[req.set_idx], sizeof(a.valid_array[req.set_idx]));
         memcpy(resp[i].tag, a.tag_array[req.set_idx], sizeof(a.tag_array[req.set_idx]));
         memcpy(resp[i].dirty, a.dirty_array[req.set_idx], sizeof(a.dirty_array[req.set_idx]));

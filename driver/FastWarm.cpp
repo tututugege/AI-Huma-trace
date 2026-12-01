@@ -199,7 +199,29 @@ bool fast_warm_replay(SimCpu &cpu, bool skip_until_mret, uint64_t steps, FastWar
         ++st.ifetch_lines;
         if (W.l1i.access(ipa)) {
           ++st.ifetch_miss;
-          if (W.llc.enabled()) { ++st.llc_acc; if (W.llc.access(ipa, false)) ++st.llc_miss; }
+          if (cpu.axi.l2.enabled()) {
+            bool l2_ev_dirty = false, l2_miss = false;
+            ++st.llc_acc;
+            const uint32_t l2_ev = cpu.axi.l2.warm_access(ipa, false, &l2_ev_dirty, &l2_miss);
+            if (l2_miss) ++st.llc_miss;
+            if (cpu.axi.l3.enabled()) {
+              const bool vmode = cpu.axi.l3.get_config().victim_mode;
+              if (l2_ev != 0xffffffffu && (l2_ev_dirty || vmode)) {
+                cpu.axi.l3.warm_access(l2_ev, l2_ev_dirty);
+              }
+              if (l2_miss && !vmode) {
+                cpu.axi.l3.warm_access(ipa, false);
+              }
+            }
+          } else if (W.llc.enabled()) {
+            ++st.llc_acc;
+            if (W.llc.access(ipa, false)) {
+              ++st.llc_miss;
+              if (cpu.axi.l3.enabled() && !cpu.axi.l3.get_config().victim_mode) {
+                cpu.axi.l3.warm_access(ipa, false);
+              }
+            }
+          }
         }
       }
       last_iline = iline;
@@ -246,10 +268,36 @@ bool fast_warm_replay(SimCpu &cpu, bool skip_until_mret, uint64_t steps, FastWar
         uint32_t wb;
         if (cpu.mem_subsystem.dcache_warm_access(pa, wr, &wb)) {
           ++st.l1d_miss;
-          if (W.llc.enabled()) {
+          if (cpu.axi.l2.enabled()) {
+            const bool vmode = cpu.axi.l3.enabled() && cpu.axi.l3.get_config().victim_mode;
+            if (wb != 0xffffffffu) {
+              bool l2_ev_dirty = false;
+              const uint32_t l2_ev = cpu.axi.l2.warm_access(wb, true, &l2_ev_dirty);
+              if (cpu.axi.l3.enabled() && l2_ev != 0xffffffffu && (l2_ev_dirty || vmode)) {
+                cpu.axi.l3.warm_access(l2_ev, l2_ev_dirty);
+              }
+            }
+            bool l2_ev_dirty = false, l2_miss = false;
+            ++st.llc_acc;
+            const uint32_t l2_ev = cpu.axi.l2.warm_access(pa, false, &l2_ev_dirty, &l2_miss);
+            if (l2_miss) ++st.llc_miss;
+            if (cpu.axi.l3.enabled()) {
+              if (l2_ev != 0xffffffffu && (l2_ev_dirty || vmode)) {
+                cpu.axi.l3.warm_access(l2_ev, l2_ev_dirty);
+              }
+              if (l2_miss && !vmode) {
+                cpu.axi.l3.warm_access(pa, false);
+              }
+            }
+          } else if (W.llc.enabled()) {
             if (wb != 0xffffffffu) W.llc.access(wb, true);
             ++st.llc_acc;
-            if (W.llc.access(pa, false)) ++st.llc_miss;
+            if (W.llc.access(pa, false)) {
+              ++st.llc_miss;
+              if (cpu.axi.l3.enabled() && !cpu.axi.l3.get_config().victim_mode) {
+                cpu.axi.l3.warm_access(pa, false);
+              }
+            }
           }
         }
       }
@@ -267,7 +315,7 @@ void fast_warm_install(SimCpu &cpu) {
   cpu.front.warm_icache(W.l1i.tag, W.l1i.valid);
   cpu.front.warm_itlb(W.itlb.e.data(), int(W.itlb.e.size()), W.itlb.ptr);
   cpu.back.warm_dtlb(W.dtlb.e.data(), int(W.dtlb.e.size()), W.dtlb.ptr);
-  if (W.llc.enabled()) {
+  if (!cpu.axi.l2.enabled() && W.llc.enabled()) {
     for (uint32_t set = 0; set < W.llc.sets; ++set) {
       const size_t b = size_t(set) * W.llc.ways;
       cpu.mem_subsystem.llc_warm_set(set, &W.llc.tag[b], &W.llc.valid[b], &W.llc.dirty[b], W.llc.repl[set]);

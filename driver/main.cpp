@@ -128,6 +128,9 @@ void exit_handler() {
   std::cout << "\033[38;5;34m-----------------------------\033[0m" << std::endl;
   std::cout << "Simulation Exited. Printing Perf Stats..." << std::endl;
   cpu.ctx.perf.perf_print();
+  if (cpu.axi.l2.enabled() || cpu.axi.l3.enabled()) {
+    cpu.axi.print_cache_stats();
+  }
   std::cout << "\033[38;5;34m-----------------------------\033[0m" << std::endl;
 }
 
@@ -418,6 +421,7 @@ int main(int argc, char *argv[]) {
                 << ") and measure (" << config.max_commit_inst << ") count from its mret." << std::endl;
     } else if (cpu.ctx.ckpt_warmup_commit_target == 0) {
       cpu.ctx.perf.perf_reset();
+      cpu.axi.reset_cache_stats();
       cpu.ctx.perf.perf_start = true;
       std::cout << "[Plan] O3 warmup skipped: target = 0. Measure phase "
                    "starts immediately."
@@ -443,6 +447,7 @@ int main(int argc, char *argv[]) {
     // Regression guard: SIM_MAX_CYCLES stops a run that does not terminate (exit code 3) instead of
     // waiting for an external timeout.
     const long long cycle_limit = sim_env().sim_max_cycles_set ? sim_env().sim_max_cycles : (long long)MAX_SIM_TIME;
+    bool prev_perf_start = cpu.ctx.perf.perf_start;
     for (; sim_time < (long long)MAX_SIM_TIME; sim_time++) {
       if (sim_time >= cycle_limit) {
         std::cout << "[sim] SIM_MAX_CYCLES=" << cycle_limit << " reached without termination" << std::endl;
@@ -454,6 +459,10 @@ int main(int argc, char *argv[]) {
       }
 
       cpu.cycle();
+      if (!prev_perf_start && cpu.ctx.perf.perf_start) {
+        cpu.axi.reset_cache_stats();
+      }
+      prev_perf_start = cpu.ctx.perf.perf_start;
       if (g_dse_fork_pending) {  // EXP-047: the parent forks the configurations and waits; a child carries on
         const int rc = dse_fork();
         if (rc >= 0) {
