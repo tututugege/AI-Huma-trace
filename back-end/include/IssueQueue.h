@@ -438,6 +438,15 @@ private:
   std::vector<int> committed_indices;
   bool grants_live = true;  // out.issue_grants may hold a payload (conservative until the first comb_issue)
 
+  static bool port_uop_allowed(int phys_port, const Uop &u) {
+    // Only STD0 handles AMOs (cutting INT src1 read port from STD1); only the last FP port writes INT PRF.
+    if (phys_port > IQ_STD_PORT_BASE && phys_port < IQ_STD_PORT_BASE + LSU_SDU_COUNT && u->is_atomic)
+      return false;
+    if (phys_port >= IQ_FP_PORT_BASE && phys_port < ISSUE_WIDTH - 1 && u.dest_en && !u->dest_fp)
+      return false;
+    return true;
+  }
+
   // Statistics (EXP-046): a ready uop that the select did not pick could have been granted on this port.
   bool alt_exists(int phys_port) const {
     int local = -1;
@@ -447,6 +456,7 @@ private:
       if (inst_issued[idx]) continue;
       const uint64_t bit = 1ULL << static_cast<uint32_t>(q_.entry[idx].uop.op);
       if (!(ports[local].capability_mask & bit)) continue;
+      if (!port_uop_allowed(phys_port, q_.entry[idx].uop)) continue;
       if (!in.gate_probe || in.gate_probe(q_.entry[idx].uop, phys_port) == 0) return true;
     }
     return false;
@@ -532,6 +542,7 @@ private:
 
         if ((ports[p].capability_mask & op_bit) &&
             !(port_no_pc && q_.entry[idx].uop->src1_is_pc) &&
+            port_uop_allowed(ports[p].port_idx, q_.entry[idx].uop) &&
             (!in.presel_ok || in.presel_ok(q_.entry[idx].uop, ports[p].port_idx))) {
           result.push_back({idx, ports[p].port_idx});
           inst_issued[idx] = 1;

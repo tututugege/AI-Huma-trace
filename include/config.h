@@ -375,7 +375,7 @@ constexpr uint64_t OP_MASK_FPQ = OP_MASK_FMA | OP_MASK_FMISC | OP_MASK_FDIV;   /
 #define CFG_STA_PORTS 3
 #endif
 #ifndef CFG_STD_PORTS
-#define CFG_STD_PORTS 3
+#define CFG_STD_PORTS 2
 #endif
 // One memory issue queue for the loads and the store addresses: one slot array of CFG_MEM_IQ_SIZE entries shared by both, served by the
 // load and the STA issue ports (the load ports pick the oldest ready load, the STA ports the oldest ready store address, each port its own).
@@ -388,7 +388,7 @@ constexpr int IQ_MEM_ENQ_WIDTH = 6;
 #endif
 constexpr int LSU_AGU_SHARED = CFG_LSU_AGU_SHARED;
 #ifndef CFG_STD_IQ_SIZE
-#define CFG_STD_IQ_SIZE 16
+#define CFG_STD_IQ_SIZE 24
 #endif
 // Two INT issue queues (IQ_INT: ports 0, 1, 4; IQ_INT1: ports 2, 3, 5), 32 slots and 4 enqueue lanes each.
 // Dispatch steers a uop by position: CSR to IQ_INT, I2F to IQ_INT1, the others by the parity of the ROB index.
