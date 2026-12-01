@@ -148,27 +148,80 @@ private:
   int pf_walk_port_ = -1;   // EXP-048: the DTLB port of this cycle's prefetch translation (-1: none)
   struct PfX { bool valid = false; uint64_t va = 0; bool llc = false; };
   PfX pf_x_[LSU_LDU_COUNT + LSU_STA_COUNT];   // EXP-048 XPORT: the prefetch translation on each DTLB port this cycle
-  // Wait table of the memory-dependence predictor (Alpha 21264 style, EXP-018/019): 2^CFG_LSU_MDP_BITS one-bit entries
-  // indexed by a PC hash, set when a load of that PC violated, cleared every CFG_LSU_MDP_CLR cycles. A load whose bit is
-  // set does not pass unknown-address stores. Training as in the RTL: the violators of a cycle are only flagged (trn, one
-  // bit per LDQ entry); one flagged live entry per cycle (the lowest LDQ index) trains the table in the following cycle
-  // (pend), and the bit is written at the start of the cycle after that. Updated in place (read before written).
+  // LSU Store Sets predictor (EXP-077, RTL: lp_mdp):
+  //   - ssit_ld: 2^LSU_MDP_BITS entries {v, ssid(5b), conf(4b)}, active iff v && conf >= 8 (conf[3])
+  //   - ssit_st: 2^LSU_MDP_BITS entries {v, ssid(5b)}
+  //   - Single registered write port per cycle (priority: violation train > confidence feedback):
+  //     cycle T sets trn / fb_v+fb_hit flags; cycle T+1 selects lowest live LDQ entry into pend_wr;
+  //     posedge T+1->T+2 (applied at start of cal() in cycle T+2) writes ssit_ld / ssit_st.
   struct MemDepPred {
-    static constexpr unsigned kBits = CFG_LSU_MDP_BITS, kClr = CFG_LSU_MDP_CLR;
-    uint64_t trn = 0;           // flagged violators (LDQ bit mask)
-    std::vector<int> pend;      // table indices trained in the previous cycle, written at the start of this one
-    std::vector<bool> table;
-    long long next_clear = 0;
-    static uint32_t idx(uint32_t pc) { return ((pc >> SLOT_SHIFT) ^ (pc >> (SLOT_SHIFT + kBits))) & ((1u << kBits) - 1); }   // (RVC=1: 2-byte aligned)
-    bool wait(uint32_t pc) {
-      if (table.empty()) table.assign(1u << kBits, false);
-      return table[idx(pc)];
+    static constexpr unsigned kBits = LSU_MDP_BITS;
+    static constexpr unsigned kN = 1u << kBits;
+    static constexpr unsigned kSsidBits = LSU_MDP_SSID_BITS;
+    static constexpr uint8_t kSsidMask = static_cast<uint8_t>((1u << kSsidBits) - 1u);
+    static constexpr uint8_t kConfMax = static_cast<uint8_t>((1u << LSU_MDP_CONF_BITS) - 1u);  // 15
+    static constexpr uint8_t kConfTh = static_cast<uint8_t>(1u << (LSU_MDP_CONF_BITS - 1));    // 8
+    static constexpr uint8_t kConfInc = 8, kConfHit = 3, kConfDec = 1;
+
+    enum class PendKind : uint8_t { NONE = 0, TRAIN = 1, FB = 2 };
+    struct PendWr {
+      PendKind kind = PendKind::NONE;
+      uint16_t l_ix = 0;
+      uint16_t s_ix = 0;
+      bool hit = false;
+    };
+
+    bool ssit_ld_v[kN] = {};
+    uint8_t ssit_ld_id[kN] = {};
+    uint8_t ssit_ld_conf[kN] = {};
+    bool ssit_st_v[kN] = {};
+    uint8_t ssit_st_id[kN] = {};
+    uint8_t next_ssid = 0;
+    uint64_t trn = 0;       // flagged violators (LDQ bit mask)
+    uint64_t fb_v = 0;      // flagged confidence feedbacks (LDQ bit mask)
+    uint64_t fb_hit = 0;    // 1 = true overlap (+3), 0 = false wait (-1)
+    PendWr pend_wr{};       // staged update written at next cycle's cal() (matches lp_mdp.sv always_ff)
+
+    void reset() {
+      *this = {};
     }
-    void write_pending() {
-      if (pend.empty()) return;
-      if (table.empty()) table.assign(1u << kBits, false);
-      for (int ix : pend) table[ix] = true;
-      pend.clear();
+    static uint16_t idx(uint32_t pc) {
+      return static_cast<uint16_t>(((pc >> SLOT_SHIFT) ^ (pc >> (SLOT_SHIFT + kBits))) & (kN - 1u));
+    }
+    void apply_pending() {
+      if (pend_wr.kind == PendKind::TRAIN) {
+        const uint16_t lx = pend_wr.l_ix, sx = pend_wr.s_ix;
+        const bool lv = ssit_ld_v[lx], sv = ssit_st_v[sx];
+        const uint8_t old_conf = lv ? ssit_ld_conf[lx] : uint8_t(0);
+        uint8_t id = 0;
+        if (!lv && !sv) {
+          id = next_ssid & kSsidMask;
+          next_ssid = static_cast<uint8_t>((next_ssid + 1u) & kSsidMask);
+        } else if (sv) {
+          id = ssit_st_id[sx];
+        } else {
+          id = ssit_ld_id[lx];
+        }
+        ssit_ld_v[lx] = true;
+        ssit_ld_id[lx] = id;
+        ssit_ld_conf[lx] = static_cast<uint8_t>(std::min<unsigned>(kConfMax, unsigned(old_conf) + kConfInc));
+        ssit_st_v[sx] = true;
+        ssit_st_id[sx] = id;
+      } else if (pend_wr.kind == PendKind::FB) {
+        const uint16_t lx = pend_wr.l_ix;
+        if (ssit_ld_v[lx]) {
+          uint8_t &c = ssit_ld_conf[lx];
+          if (pend_wr.hit) c = static_cast<uint8_t>(std::min<unsigned>(kConfMax, unsigned(c) + kConfHit));
+          else c = static_cast<uint8_t>(c > kConfDec ? c - kConfDec : 0u);
+        }
+      }
+      pend_wr = {};
+    }
+    void set_fb(int ldq_idx, bool hit) {
+      const uint64_t bit = 1ULL << ldq_idx;
+      fb_v |= bit;
+      if (hit) fb_hit |= bit;
+      else fb_hit &= ~bit;
     }
   };
   uint32_t agu_raw_ = 0, raw_ld_ = 0, raw_st_ = 0;   // valid AGU requests of this cycle: DTLB ports, load slots, STA slots

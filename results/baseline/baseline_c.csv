@@ -2,7 +2,7 @@ test,status,wall_s,cycles
 add.bin,0,0,1416
 add-longlong.bin,0,0,1458
 atomic-boundary.bin,0,0,1983
-bit.bin,0,0,1670
+bit.bin,0,0,1671
 bitmanip-boundary.bin,0,0,2024
 bubble-sort.bin,0,0,4302
 crc32.bin,0,0,4176
@@ -31,7 +31,7 @@ load-store-aligned.bin,0,0,1755
 matrix-mul.bin,0,0,2484
 max.bin,0,0,1886
 memory-boundary.bin,0,0,1520
-memory-stress-small.bin,0,0,208053
+memory-stress-small.bin,0,0,207437
 mersenne.bin,0,0,1689
 min3.bin,0,0,2103
 mov-c.bin,0,0,1215
@@ -41,7 +41,7 @@ pascal.bin,0,0,2274
 pf-stress.bin,0,0,400473
 prime.bin,0,0,5639
 quick-sort.bin,0,0,4074
-recursion.bin,0,0,3112
+recursion.bin,0,0,3111
 rvc-fencei.bin,0,0,110808
 rvc-flow.bin,0,0,135232
 rvc-irq.bin,0,0,3494

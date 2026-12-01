@@ -88,14 +88,22 @@ struct PLdq {
   wire<EPOCH_W> epoch = 0;
   wire<1> spec = 0;           // memory speculation: passed an older store whose address was unknown at issue
   wire<1> vio = 0;            // a store address that arrived later overlaps this load: result is stale, re-execute
-  wire<1> wait = 0;           // predictor: this load waited for unknown-address stores (no speculation)
+  wire<1> ss_v = 0;           // Store Set predictor: valid & confident (blocks matching unknown-address stores)
+  wire<LSU_MDP_SSID_BITS> ssid = 0;
+  wire<1> mdp_blk = 0;        // blocked on an unknown-address store by Store Set; awaiting confirm feedback
+  wire<STQ_IDX_WIDTH + 1> spec_lo_tag = 0;  // STQ tag lower bound for violation check (excludes cand & older)
+  wire<LSU_MDP_BITS> mdp = 0; // load PC hash index into ssit_ld
+  wire<LSU_MDP_BITS> vio_smdp = 0;  // violating store PC hash index into ssit_st
   wire<1> second = 0;         // second pass (completion write-back or re-execution): no further speculation, no wake-up
   wire<1> no_l1_spec = 0;     // parked on doomed polling replay (RC_TLB / MSHR miss): skip L1 spec wake until filled
 };
 
 struct PStq {
   uint16_t id = 0;            // the STA uop (its write-back carries it)
-  wire<32> pc = 0;            // store PC (predictor mode 1)
+  wire<32> pc = 0;            // store PC
+  wire<1> ss_v = 0;           // Store Set valid bit read from ssit_st at dispatch
+  wire<LSU_MDP_SSID_BITS> ssid = 0;
+  wire<LSU_MDP_BITS> mdp = 0; // store PC hash index into ssit_st
   wire<1> va_v = 0;           // STA arrived (vaddr[11:0] + size known: partial CAM can compare)
   wire<XLEN> vaddr = 0;
   wire<1> pa_v = 0;           // DTLB hit: paddr known
@@ -170,6 +178,16 @@ struct PCn {
   wire<1> v = 0;
   wire<PRF_IDX_WIDTH> preg = 0;
 };
+// 1-cycle registered post-DTLB 32-bit PA violation check entry (one per STA port)
+struct PStaChk {
+  wire<1> v = 0;
+  wire<STQ_IDX_WIDTH> stq = 0;
+  wire<ROB_IDX_WIDTH> rob_idx = 0;
+  wire<1> rob_flag = 0;
+  wire<32> paddr = 0;
+  wire<3> func3 = 0;
+  wire<LSU_MDP_BITS> mdp = 0;
+};
 // replay register: entry picked by a replay port, re-enters at L1
 struct PRp {
   wire<1> v = 0;
@@ -211,6 +229,7 @@ struct LsuPipeState {
   uint8_t l1_hit_pred[256] = {};            // 256x2b PC-indexed L1D hit confidence predictor (init 2, spec wake iff >= 2)
   wire<1> sc_req_v = 0;                     // V2: 1-cycle pre-registered pending SC request
   wire<STQ_IDX_WIDTH> sc_req_idx = 0;       // V2: STQ index of pre-registered SC request
+  PStaChk sta_chk[STA];                     // EXP-077: 1-cycle registered post-DTLB 32-bit PA violation check
 };
 
 // per-cycle combinational values that travel between the LSU comb phases (not registers)
@@ -250,6 +269,7 @@ struct PCycle {
   bool fill = false;
   uint32_t fill_addr = 0;
   int mmio_ld = -1;              // LDQ entry whose MMIO response arrived this cycle (FM: exempt from the F cut)
+  uint64_t l2a_cam_mask = 0;     // LDQ entries whose L2a STQ CAM ran this cycle (already saw registered PA of sta_chk)
 };
 
 }  // namespace lp
