@@ -52,15 +52,14 @@ inline uint32_t replay_wait(ReplayType r) {
   return r == ReplayType::MSHR_HIT || r == ReplayType::MSHR_FULL ? LSU_REPLAY_WAIT_CYCLES : 0;
 }
 
-// Wait table (Alpha 21264 style, EXP-018/019): 2^CFG_LSU_MDP_BITS one-bit entries indexed by a PC hash, set when a load of that PC
-// violated, cleared every CFG_LSU_MDP_CLR cycles. A load whose bit is set does not pass unknown-address stores. Training as in the RTL:
-// the violators of a cycle are only flagged (one bit per LDQ entry, a register); one flagged live entry per cycle (the lowest LDQ index)
-// trains the table in the following cycle, and the bit is written at the start of the cycle after that.
-// youngest older store that may conflict (partial CAM on page offset + size; unknown address always conflicts).
+// Store Sets + L2 STQ CAM (EXP-077): youngest older store that may conflict.
+// Unknown-address stores are passed when spec_ok unless both load and store belong to the same Store Set (ss_v && ssid match).
 struct CamRes {
   bool v = false;
   uint8_t idx = 0;
   bool unk = false;  // memory speculation: an older store younger than the candidate had no address (the load passes it)
+  bool mdp_blk = false;  // candidate is an unknown-address store blocked by Store Set (tracks confidence feedback)
+  uint8_t lo_tag = 0;    // 7-bit STQ tag lower bound for post-DTLB violation check (excludes candidate & older)
   stq_mask_t skip = 0; // LSU_MS_DATA: the unknown-address stores that were passed (bit = STQ index)
 };
 // `ov`: STQ entries whose STA arrives in this very cycle (AGU output): their vaddr/size bypass into the CAM (a 4x4
@@ -69,15 +68,16 @@ inline CamRes stq_cam(const LsuPipeState &s, const LsuPipeState &n, stq_mask_t o
   CamRes r;
   int unk_rank = -1;
   const uint32_t head = s.stq_head;
+  const uint32_t h = (s.stq_head_flag ? STQ_SIZE : 0) + head;
   uint32_t older = 0;
   {  // distance(head tag, snapshot tag) on the 2N tag ring, clipped to the allocated count
-    const uint32_t h = (s.stq_head_flag ? STQ_SIZE : 0) + head;
     const uint32_t b = (l.snap_flag ? STQ_SIZE : 0) + l.snap_idx;
     older = (b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE);
     older = std::min<uint32_t>(older, s.stq_count);
   }
   const uint32_t lw = ld_width(l.uop().func3);
   int best = -1;
+  bool best_unk = false;
   for (uint32_t j = 0; j < STQ_SIZE; j++) {  // 64 parallel comparators in hardware
     const uint32_t rank = stq_rank(j, head);
     if (rank >= older) continue;
@@ -85,8 +85,11 @@ inline CamRes stq_cam(const LsuPipeState &s, const LsuPipeState &n, stq_mask_t o
     if (st.suppress) continue;
     const PStq &sv = (ov >> j & 1) ? n.stq[j] : st;  // address view with the STA bypass
     bool c;
+    bool is_unk = false;
     if (!sv.va_v) {
-      if (spec_ok) {  // pass the unknown-address store (checked when its address arrives)
+      is_unk = true;
+      const bool ss_blk = l.ss_v && st.ss_v && l.ssid == st.ssid;
+      if (spec_ok && !ss_blk) {  // pass the unknown-address store (checked post-DTLB when its PA arrives)
         unk_rank = std::max(unk_rank, (int)rank);
         r.skip |= (stq_mask_t)1 << j;
         continue;
@@ -99,11 +102,14 @@ inline CamRes stq_cam(const LsuPipeState &s, const LsuPipeState &n, stq_mask_t o
     }
     if (c && (int)rank > best) {
       best = rank;
+      best_unk = is_unk;
       r.v = true;
       r.idx = j;
     }
   }
   r.unk = unk_rank > best;
+  r.mdp_blk = r.v && best_unk && spec_ok;
+  r.lo_tag = static_cast<uint8_t>(r.v ? ((h + uint32_t(best) + 1u) % (2u * STQ_SIZE)) : h);
   return r;
 }
 

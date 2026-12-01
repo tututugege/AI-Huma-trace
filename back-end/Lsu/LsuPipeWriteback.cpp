@@ -87,7 +87,12 @@ void RealLsu::l2_decide() {
     const uint32_t j = sb.cand;
     const PStq &s = pcur.stq[j];
     const uint32_t rank = stq_rank(j, pcur.stq_head);
-    switch (stlf_confirm(e, s, rank < pcur.stq_count)) {
+    const Conf cf = stlf_confirm(e, s, rank < pcur.stq_count);
+    if (pcur.ldq[sb.ldq].mdp_blk && cf != CF_NOADDR) {
+      mdp_.set_fb(sb.ldq, cf != CF_REPLAY);
+      e.mdp_blk = 0;
+    }
+    switch (cf) {
     case CF_REPLAY: e.st = L_RDY; break;
     case CF_NOADDR: park(e, RC_ADDR, j, 0); break;
     case CF_HOLD: park(e, RC_HOLD, j, 0); break;
@@ -148,8 +153,11 @@ void RealLsu::l2_decide() {
       continue;
     }
     // L2a STQ CAM (registered STQ + registered paddr, parallel with DCache response)
-    const CamRes c = stq_cam(pcur, pcur, /*ov=*/0, e, /*full=*/true, /*spec_ok=*/!e.second && !e.lrsc && !e.wait);
+    const CamRes c = stq_cam(pcur, pcur, /*ov=*/0, e, /*full=*/true, /*spec_ok=*/!e.second && !e.lrsc);
     e.spec = c.unk;
+    e.spec_lo_tag = c.lo_tag;
+    e.mdp_blk = c.mdp_blk;
+    pw.l2a_cam_mask |= 1ULL << sl.ldq;
     ms_ldq_[sl.ldq].forwarded = false;
     ms_ldq_[sl.ldq].skip = c.skip;
     {
@@ -354,6 +362,49 @@ void RealLsu::lsu2exe() {
   const lp::LsuPipeState &pcur = pcur_;
   const LsuState &cur = cur_;
   out.lsu2exe = {};
+  {  // EXP-077: 1-cycle registered post-DTLB 32-bit PA violation check (pure FF->FF, Sv39 synonym-safe)
+    uint64_t vio_set = 0;
+    const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
+    bool sc_v[STA] = {};
+    uint32_t sc_rank[STA] = {};
+    for (int k = 0; k < STA; k++) {
+      const PStaChk &sc = pcur.sta_chk[k];
+      if (!sc.v) continue;
+      const uint32_t j = sc.stq;
+      const uint32_t r = stq_rank(j, pcur.stq_head);
+      if (r >= pcur.stq_count) continue;
+      const PStq &s = pcur.stq[j];
+      if (s.rob_idx != sc.rob_idx || s.rob_flag != sc.rob_flag || !s.pa_v || s.suppress || s.pf) continue;
+      sc_v[k] = true;
+      sc_rank[k] = r;
+    }
+    for (int i = 0; i < LDQ_SIZE; i++) {
+      const PLdq &lc = pcur.ldq[i];
+      PLdq &l = pnxt.ldq[i];
+      if (!lc.spec || lc.vio || lc.second || (pw.l2a_cam_mask >> i & 1)) continue;
+      if (l.st != L_PIPE && l.st != L_DCW && l.st != L_WBP && l.st != L_WB3 && l.st != L_SPD && l.st != L_RPW) continue;
+      Assert(lc.pa_v);
+      const uint32_t b = (lc.snap_flag ? STQ_SIZE : 0) + lc.snap_idx;
+      const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pcur.stq_count);
+      const uint32_t lo_diff = (uint32_t(lc.spec_lo_tag) + 2 * STQ_SIZE - h) % (2 * STQ_SIZE);
+      const uint32_t spec_lo = (lo_diff >= STQ_SIZE) ? 0u : lo_diff;
+      const uint32_t lw = ld_width(lc.uop().func3);
+      for (int k = 0; k < STA; k++) {
+        if (!sc_v[k] || sc_rank[k] < spec_lo || sc_rank[k] >= older) continue;
+        const PStaChk &sc = pcur.sta_chk[k];
+        if (range_rel(lc.paddr, lw, sc.paddr, ld_width(sc.func3), 32) == DISJOINT) continue;
+        vio_set |= 1ULL << i;
+        l.vio = 1;
+        l.vio_smdp = sc.mdp;
+        if (l.st == L_SPD) {
+          l.second = 1;
+          l.st = L_RDY;
+        }
+        break;  // lowest matching STA port wins (matches RTL ttg_first_set)
+      }
+    }
+    if (vio_set) mdp_.trn |= vio_set;
+  }
   bool busy[LD] = {};
   for (int p = 0; p < LD; p++) {  // 1. the completions registered in L3 own their load port
     if (pcur.l3[p].v && pnxt.ldq[pcur.l3[p].ldq].st == L_WB3) {
@@ -436,7 +487,7 @@ void RealLsu::lsu2exe() {
       bool unknown = false;
       for (uint32_t k = 0; k < older && !unknown; k++) {
         const PStq &s = pnxt.stq[(pnxt.stq_head + k) % STQ_SIZE];
-        unknown = !s.va_v && !s.suppress;
+        unknown = !s.pa_v && !s.pf && !s.suppress;
       }
       if (!unknown) {
         l.second = 1;

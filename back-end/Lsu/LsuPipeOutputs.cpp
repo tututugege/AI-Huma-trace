@@ -5,17 +5,40 @@
 void RealLsu::cal() {
   const lp::LsuPipeState &pcur = pcur_;
   pw = {};
-  mdp_.write_pending();
-  {  // train one flagged live entry (flags of earlier cycles); entries that died are dropped
-    for (int i = 0; i < LDQ_SIZE && mdp_.trn; i++)  // the flag of an entry that died is dropped (the RTL clears it when the entry is EMPTY)
-      if ((mdp_.trn >> i & 1) && pcur.ldq[i].st == L_EMPTY) mdp_.trn &= ~(1ULL << i);
-    for (int i = 0; i < LDQ_SIZE && mdp_.trn; i++)
-      if (mdp_.trn >> i & 1) { mdp_.trn &= ~(1ULL << i); mdp_.pend.push_back(MemDepPred::idx(pcur.ldq[i].pc())); break; }
+  mdp_.apply_pending();
+  {  // single-port registered Store Set update (priority: violation train > confidence feedback); dead entries dropped
+    for (int i = 0; i < LDQ_SIZE; i++) {
+      if (pcur.ldq[i].st == L_EMPTY) {
+        mdp_.trn &= ~(1ULL << i);
+        mdp_.fb_v &= ~(1ULL << i);
+      }
+    }
+    bool trained = false;
+    for (int i = 0; i < LDQ_SIZE && mdp_.trn; i++) {
+      if (mdp_.trn >> i & 1) {
+        mdp_.trn &= ~(1ULL << i);
+        mdp_.pend_wr = {MemDepPred::PendKind::TRAIN, static_cast<uint16_t>(pcur.ldq[i].mdp),
+                        static_cast<uint16_t>(pcur.ldq[i].vio_smdp), false};
+        trained = true;
+        break;
+      }
+    }
+    if (!trained) {
+      for (int i = 0; i < LDQ_SIZE && mdp_.fb_v; i++) {
+        if (mdp_.fb_v >> i & 1) {
+          mdp_.fb_v &= ~(1ULL << i);
+          mdp_.pend_wr = {MemDepPred::PendKind::FB, static_cast<uint16_t>(pcur.ldq[i].mdp), 0,
+                          static_cast<bool>(mdp_.fb_hit >> i & 1)};
+          break;
+        }
+      }
+    }
   }
   for (int k = 0; k < LD; k++) pnxt.l12[k] = {};  // L1/L2a/L2b/L3 registers are rewritten every cycle
   for (int k = 0; k < LD; k++) pnxt.l2b[k] = {};
   for (int k = 0; k < LD; k++) pnxt.l3[k] = {};
   for (int k = 0; k < LD; k++) pnxt.cn[k] = {};
+  for (int k = 0; k < STA; k++) pnxt.sta_chk[k] = {};
   for (auto &w : out.lsu_awake.wake) w = {};
   out.lsu_awake.spec_l1_mask = 0;
   for (int k = 0; k < LD; k++) {
