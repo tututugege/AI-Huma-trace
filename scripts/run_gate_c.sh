@@ -4,7 +4,9 @@
 #   usage: [BASELINE=<csv>] [FULL=1] [WRITE=<csv>] run_gate_c.sh <simulator> <outdir> [jobs]
 #   FULL=1 also runs the long generated tests (rvc-alu / rvc-mem / fd-rvc-mem, a few million cycles each); WRITE=<csv> records the cycles
 #   instead of comparing (new baseline).
-SIM=$1; OUT=$2; JOBS=${3:-4}
+NCPU=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)
+DJOBS=$(( NCPU / 2 )); [ "$DJOBS" -lt 4 ] && DJOBS=4; [ "$DJOBS" -gt 16 ] && DJOBS=16
+SIM=$1; OUT=$2; JOBS=${3:-$DJOBS}
 T=$(cd "$(dirname "$0")/.." && pwd); BASE=${BASELINE:-$T/results/baseline/baseline_c.csv}
 rm -rf "$OUT"; mkdir -p "$OUT/logs"
 one() {
