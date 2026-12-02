@@ -277,7 +277,7 @@ public:
     for (const auto &pair : scheduled_pairs) {
       int entry_idx = pair.first;
       int phys_port = pair.second;
-      if (in.issue_block) continue;
+      if (in.issue_block || is_cancelled(q.entry[entry_idx].uop)) continue;
       const int why = in.grant_gate ? in.grant_gate(q.entry[entry_idx].uop, phys_port) : 0;
       if (!why) {
         out.issue_grants[phys_port].valid = true;
@@ -477,7 +477,7 @@ private:
     for (size_t w = 0; w < ready_bits.size(); w++)
       for (uint64_t m = ready_bits[w]; m; m &= m - 1) {
         const int idx = int(w * 64) + __builtin_ctzll(m);
-        if (!is_cancelled(q_.entry[idx].uop)) ready_indices.push_back(idx);
+        ready_indices.push_back(idx);
       }
 
     // 2. Port-centric scheduling: ready_indices is already sorted by slot index (lowest first).

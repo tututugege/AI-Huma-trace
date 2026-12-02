@@ -81,6 +81,8 @@ void AXI_L3::Slice::reset(uint32_t slice_id, const AXI_L3Config &cfg) {
   data_rd_hold_q = false;
   ev_st_q = EvState::IDLE;
   ev_vqd_slot_q = 0;
+  ev_cap_v_q = false;
+  ev_cap_vqd_slot_q = 0;
   snap_mshr.clear();
   snap_vqd.clear();
   snap_tp.clear();
@@ -962,10 +964,16 @@ void AXI_L3::step_slice_pipes(Slice &sl) {
   EvState next_ev_st = EvState::IDLE;
   uint8_t next_ev_vqd_slot = sl.ev_vqd_slot_q;
 
+  bool next_ev_cap_v = false;
+  uint8_t next_ev_cap_vqd_slot = sl.ev_vqd_slot_q;
+
+  if (sl.ev_cap_v_q) {
+    sl.vqd[sl.ev_cap_vqd_slot_q].state = VqdState::WAIT_AW;
+  }
   if (sl.ev_st_q == EvState::WAIT_RD) {
     next_ev_st = EvState::DO_WR;
   } else if (sl.ev_st_q == EvState::DO_WR) {
-    sl.vqd[sl.ev_vqd_slot_q].state = VqdState::WAIT_AW;
+    next_ev_cap_v = true;
     next_ev_st = EvState::IDLE;
   }
 
@@ -1030,6 +1038,8 @@ void AXI_L3::step_slice_pipes(Slice &sl) {
   sl.data_rd_hold_q = next_data_rd_hold;
   sl.ev_st_q = next_ev_st;
   sl.ev_vqd_slot_q = next_ev_vqd_slot;
+  sl.ev_cap_v_q = next_ev_cap_v;
+  sl.ev_cap_vqd_slot_q = next_ev_cap_vqd_slot;
 }
 
 void AXI_L3::step_slice_s0(Slice &sl) {

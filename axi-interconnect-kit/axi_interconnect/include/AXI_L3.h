@@ -270,6 +270,8 @@ private:
     bool data_rd_hold_q = false;
     EvState ev_st_q = EvState::IDLE;
     uint8_t ev_vqd_slot_q = 0;
+    bool ev_cap_v_q = false;
+    uint8_t ev_cap_vqd_slot_q = 0;
 
     // Start-of-cycle snapshots for decoupled Steps 2-5 (Wave 1c)
     std::vector<MshrEnt> snap_mshr;
