@@ -65,6 +65,7 @@ public:
     int c_head = 0, c_count = 0; bool c_hflag = false;
     // control-flow instructions / fetch-block ends committed last cycle (still on their way to the BPU queues)
     int c_prev_ctl = 0, c_prev_blk = 0;
+    bool head_inst_valid = false;  // ROB_INST_WORD SRAM read valid for current c_head (registered head_q read)
     int stall_cycle = 0;   // cycles without a commit (deadlock watchdog)
     RobStoredEntry &cent(int idx) { return entry[idx % ROB_BANK_NUM][idx / ROB_BANK_NUM]; }
     const RobStoredEntry &cent(int idx) const { return entry[idx % ROB_BANK_NUM][idx / ROB_BANK_NUM]; }
