@@ -145,7 +145,7 @@ void RealLsu::l2_decide() {
     }
     if (sl.tlb == 1) {
       e.no_l1_spec = 1;
-      park(e, RC_TLB, 0, 0);
+      e.st = L_RDY;
       continue;
     }
     if (sl.mmio) {
