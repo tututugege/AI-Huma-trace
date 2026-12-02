@@ -213,7 +213,7 @@ void RealLsu::drain_countdown(uint32_t n, bool *rdy) {
 
 // 2. the head store, when MMIO, takes the uncached unit
 void RealLsu::mmio_store_issue(uint32_t n, const bool *rdy) {
-  if (n > 0 && rdy[0] && pnxt.stq[pnxt.stq_head].mmio && !nxt.uncached_unit.valid) {  // MMIO store: only the head
+  if (n > 0 && rdy[0] && pnxt.stq[pnxt.stq_head].mmio && !cur_.uncached_unit.valid) {  // MMIO store: only the head (registered unc_valid_q)
     PStq &s = pnxt.stq[pnxt.stq_head];
     UncachedUnit &u = nxt.uncached_unit;
     u.valid = true;
@@ -404,8 +404,13 @@ void RealLsu::wake_loads() {
   ev_d_.data = pw.ev_data;
   for (int i = 0; i < LDQ_SIZE; i++) {
     PLdq &e = pnxt.ldq[i];
-    if (e.st != L_RPW) continue;
+    // Wake-up runs only on entries already registered as L_RPW (decouples P3 L2b from P13 wake_loads; level fallback below)
+    if (pcur.ldq[i].st != L_RPW || e.st != L_RPW) continue;
     const stq_mask_t b = (stq_mask_t)1 << e.blk_idx;
+    const uint32_t ld_tag = ((uint32_t)e.snap_flag << STQ_IDX_WIDTH) | e.snap_idx;
+    const uint32_t head_tag = ((uint32_t)pcur.stq_head_flag << STQ_IDX_WIDTH) | pcur.stq_head;
+    const uint32_t older_cnt = (ld_tag - head_tag) & (2u * STQ_SIZE - 1u);
+    const bool alive_b = stq_rank(e.blk_idx, pcur.stq_head) < older_cnt;
     switch (e.rcause) {
     case RC_TLB:
       if (e.rwait > 0) e.rwait--;
@@ -429,7 +434,7 @@ void RealLsu::wake_loads() {
     case RC_ADDR:
       if ((ev_sta | pw.ev_ret) & b) {  // STA broadcast: confirm against the store now (same decision as L2)
         const PStq &s = pcur.stq[e.blk_idx];   // registered store (no same-cycle bypass)
-        const Conf c = stlf_confirm(e, s, stq_rank(e.blk_idx, pcur.stq_head) < pcur.stq_count && !(pw.ev_ret & b));  // B
+        const Conf c = stlf_confirm(e, s, alive_b && !(pw.ev_ret & b));  // B
         if (e.mdp_blk && c != CF_NOADDR) {
           if (ev_sta & b) mdp_.set_fb(i, c != CF_REPLAY);
           e.mdp_blk = 0;
@@ -441,17 +446,23 @@ void RealLsu::wake_loads() {
           ms_capture_forward(ms_ldq_[i], e, s, ms_stq_[e.blk_idx]);
           e.st = L_WBP;
         }
+      } else if (!alive_b || pcur.stq[e.blk_idx].pa_v) {
+        e.mdp_blk = 0;
+        e.st = L_RDY;
       }
       break;
-    case RC_HOLD:
-      if ((pw.ev_ret | pw.ev_sc) & b) e.st = L_RDY;
+    case RC_HOLD: {
+      const PStq &s = pcur.stq[e.blk_idx];
+      const bool sc_ok = s.lrsc && (s.sc_pass || s.suppress);
+      if (((pw.ev_ret | pw.ev_sc) & b) || !alive_b || sc_ok) e.st = L_RDY;
       break;
+    }
     case RC_DATA:
       if (ev_data & b) {
         const PStq &s = pcur.stq[e.blk_idx];
         ms_capture_forward(ms_ldq_[i], e, s, ms_stq_[e.blk_idx]);
         e.st = L_WBP;  // the STD write is forwarded straight to the write-back (decision was already made at L2)
-      } else if (pw.ev_ret & b)
+      } else if ((pw.ev_ret & b) || !alive_b || pcur.stq[e.blk_idx].data_v)
         e.st = L_RDY;
       break;
     default: break;

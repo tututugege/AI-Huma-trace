@@ -151,7 +151,8 @@ public:
 
   void comb_begin() {
     const Regs &q = q_;
-    out.free_slots = dse_free(dse_iq_cap(id_, size), q.count);
+    const int eff_cnt = std::min(size, q.count + grant_free_prev_);
+    out.free_slots = dse_free(dse_iq_cap(id_, size), eff_cnt);
     // (the wake-up inputs, the enqueue requests and the FU ready masks are written by the Isu phases every cycle before they are read)
     in.issue_block = 0;
     in.flush_all = 0;
@@ -353,8 +354,11 @@ private:
     std::fill(q_.wake_matrix_src3.begin(), q_.wake_matrix_src3.end(), 0);
   }
 
+  int grant_free_prev_ = 0;
+
   // apply the issue selection (remove non-speculative picks; park L1-spec picks in spec_rr for 1-cycle cancel confirmation)
   void commit_issue(const std::vector<int> &indices) {
+    grant_free_prev_ = 0;
     for (int idx : indices) {
       if (!q_.entry[idx].valid) continue;
       clear_dep_bits_for_slot(q_.entry[idx], idx);
@@ -368,6 +372,7 @@ private:
         d_vmask[idx >> 6] &= ~(1ull << (idx & 63));
         mark_slot(idx);
         q_.count--;
+        grant_free_prev_++;
       }
     }
   }
@@ -415,8 +420,8 @@ public:
       const int success = enqueue(req);
       Assert(success && "issue queue overflow: dispatch logic error");
     }
-    if (in.flush_all) flush_all();
-    else if (in.flush_br) flush_br();
+    if (in.flush_all) { flush_all(); grant_free_prev_ = 0; }
+    else if (in.flush_br) { flush_br(); grant_free_prev_ = 0; }
     if (entry_dirty) {
       if (entry_all_dirty) {
         for (int i = 0; i < size; i++) refresh_ready(i);
