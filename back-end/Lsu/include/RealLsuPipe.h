@@ -188,6 +188,13 @@ struct PStaChk {
   wire<3> func3 = 0;
   wire<LSU_MDP_BITS> mdp = 0;
 };
+// 1-cycle registered L1D hit predictor training payload (cuts l1_hit_pred update from wbd_v)
+struct PL1Train {
+  wire<1> v = 0;
+  wire<1> hit = 0;
+  wire<8> pc8 = 0;
+};
+
 // replay register: entry picked by a replay port, re-enters at L1
 struct PRp {
   wire<1> v = 0;
@@ -227,6 +234,7 @@ struct LsuPipeState {
   wire<LDQ_IDX_WIDTH> rp_ptr = 0;           // round-robin start of the RDY find-first (fairness: no starvation of walk owners)
   uint64_t stq_bloom[4] = {};               // 256-bit registered bloom filter of STQ vaddr[10:3] (suppresses useless STLF DCache launches)
   uint8_t l1_hit_pred[256] = {};            // 256x2b PC-indexed L1D hit confidence predictor (init 2, spec wake iff >= 2)
+  PL1Train l1_train[LD];                    // 1-cycle delayed training payload into l1_hit_pred
   wire<1> sc_req_v = 0;                     // V2: 1-cycle pre-registered pending SC request
   wire<STQ_IDX_WIDTH> sc_req_idx = 0;       // V2: STQ index of pre-registered SC request
   PStaChk sta_chk[STA];                     // EXP-077: 1-cycle registered post-DTLB 32-bit PA violation check

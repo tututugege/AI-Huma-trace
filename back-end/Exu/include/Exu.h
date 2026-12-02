@@ -42,7 +42,7 @@ struct FuUnit {
 
 // Execution units. Contract (checked by scripts/comb/comb_graph.py against the code): the signals each phase reads (in)
 // and writes (out), and the outputs only this module drives.
-//   CONTRACT comb_exec  in: in.dec_bcast in.lsu2exe in.rob_bcast  out: out.exe2iss out.exe2lsu out.exu2id out.exu2rob out.prf_awake
+//   CONTRACT comb_exec  in: in.dec_bcast in.rob_bcast  out: out.exe2iss out.exe2lsu out.exu2id out.exu2rob out.prf_awake
 class Exu {
 public:
   void comb_exec();  // late load wakeup, the FUs, the port readiness for issue
@@ -85,10 +85,17 @@ private:
     wire<ROB_IDX_WIDTH> rob_idx = 0;
     wire<1> rob_flag = 0;
   };
+  // 1-cycle pipeline register for LSU -> ROB completions (cuts LSU -> exu_ctrl_wb_rob -> ROB/trap_val_q)
+  struct LsuRobReg {
+    bool valid = false;
+    Uop uop{};
+  };
   // registers: q_ (read in comb through const Regs &q) and d (written by comb); seq: q_ = d. (The FU state in `units`
   // is still updated in place in comb: not yet under the contract.)
   struct Regs {
     LoadWake lwake_r[LSU_LOAD_WB_WIDTH] = {};
+    LsuRobReg lsu_ld_rob_q[LSU_LOAD_WB_WIDTH] = {};
+    LsuRobReg lsu_sta_rob_q[LSU_STA_COUNT] = {};
     IssPrfIO rr_q{};  // ISS -> RR pipeline stage register
   };
   Regs q_;

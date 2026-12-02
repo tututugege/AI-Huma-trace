@@ -246,7 +246,8 @@ private:
     MshrWaiter waiters[kMaxWaiters]{};
   };
 
-  enum class VqdState : uint8_t { FREE = 0, WAIT_AW, WAIT_B };
+  enum class VqdState : uint8_t { FREE = 0, WAIT_AW, WAIT_B, WAIT_DATA };
+  enum class EvState  : uint8_t { IDLE = 0, WAIT_RD, DO_WR };
 
   struct VqdEnt {
     VqdState state = VqdState::FREE;
@@ -283,12 +284,28 @@ private:
     std::vector<MshrEnt> mshr;
     std::vector<VqdEnt> vqd;
 
-    bool tag_port_used = false;  // per-cycle 1RW tag/meta SRAM write occupancy (blocks S0 tag read)
-    bool data_port_used = false; // per-cycle 1RW data SRAM occupancy
-    bool ev_pend = false;        // 2nd cycle of dirty-victim eviction: write new line into Data SRAM
-    bool s2_stalled = false;     // S2 stalled on 1RW Data SRAM conflict (holds S1 & blocks S0)
+    bool tag_wr_busy_q = false;   // registered 1-entry tag_wr_q busy (blocks S0 tag read next cycle)
+    bool data_rd_hold_q = false;  // 2-cycle Data SRAM read hold (en=0 on cycle t+1, stalls S2)
+    EvState ev_st_q = EvState::IDLE; // 3-cycle dirty eviction: S2 data_re -> WAIT_RD -> DO_WR
+    uint8_t ev_vqd_slot_q = 0;
+
+    // Start-of-cycle snapshots for decoupled Step 2/3/4/5/6 (Wave 1c)
+    std::vector<MshrEnt> snap_mshr;
+    std::vector<VqdEnt> snap_vqd;
+    std::vector<PipeEnt> snap_tp;
+    std::vector<PipeEnt> snap_dp;
+    uint32_t snap_rout_cnt = 0;
+    uint32_t snap_wr_cnt = 0;
+    uint32_t snap_ptw_cnt = 0;
+    uint32_t snap_rd_cnt = 0;
+    uint32_t snap_pf_cnt = 0;
+    std::vector<uint32_t> snap_pf_lines;
+    std::vector<uint32_t> snap_wr_lines;
+    bool snap_tag_wr_busy = false;
+    bool snap_s2_stalled = false;
 
     void reset(uint32_t bank_id, const AXI_L2Config &cfg);
+    void capture_snapshot(uint32_t set_shift, uint32_t set_mask);
     uint32_t free_mshr_count() const;
     uint32_t inflight_pf_count() const;
     uint32_t free_vqd_count() const;
@@ -298,6 +315,17 @@ private:
     bool line_in_tag_pipe(uint32_t line) const;
     bool line_in_vqd(uint32_t line) const;
     bool line_in_wr_q(uint32_t line) const;
+    // Snapshot-based queries (reading *_q registered state only)
+    uint32_t snap_free_mshr_count() const;
+    uint32_t snap_inflight_pf_count() const;
+    uint32_t snap_free_vqd_count() const;
+    int snap_find_free_mshr() const;
+    int snap_find_free_vqd() const;
+    int snap_find_mshr_by_line(uint32_t line, bool include_stale = false) const;
+    bool snap_line_in_tag_pipe(uint32_t line) const;
+    bool snap_evict_set_haz(uint32_t set, uint32_t set_shift, uint32_t set_mask) const;
+    bool snap_line_in_vqd(uint32_t line) const;
+    bool snap_line_in_wr_q(uint32_t line) const;
   };
 
   // Downstream active AXI4 DDR AR / AW+W state (Moore outputs)
@@ -415,7 +443,8 @@ private:
   static void srrip_insert(Bank &bk, uint32_t set, uint32_t way);
 
   void on_dcache_pf_trigger(uint32_t line_addr, uint16_t pc_hash, bool was_pf, bool from_bingo);
-  void resolve_bank_op(Bank &bk, PipeEnt &op);
+  void resolve_bank_op(Bank &bk, PipeEnt &op, bool &next_tag_wr_busy, bool &next_data_rd_hold,
+                       EvState &next_ev_st, uint8_t &next_ev_vqd_slot);
   void step_bank_pipes(Bank &bk);
   void step_bank_s0(Bank &bk);
   void step_prefetchers();
@@ -425,6 +454,9 @@ private:
                              const WriteMasterPort_t write_ports[NUM_WRITE_MASTERS]);
   void step_downstream_ddr();
   void step_downstream_mmio();
+  // Start-of-cycle downstream state snapshot for decoupled AR/AW launch & stale_drop cleanup
+  DnArCur snap_dn_ar_{};
+  DnWrCur snap_dn_wr_{};
 };
 
 } // namespace axi_interconnect

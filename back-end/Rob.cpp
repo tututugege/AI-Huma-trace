@@ -89,6 +89,7 @@ void Rob::init() {
     for (int j = 0; j < ROB_BANK_NUM; j++) q_.entry[j][i].valid = false;
   q_.c_head = q_.c_count = 0;
   q_.c_hflag = false;
+  q_.head_inst_valid = false;
 }
 
 // Dispatch/CSR handshake: ready/empty, stall when a flush-type instruction heads the ROB, and the top-down
@@ -151,7 +152,8 @@ void Rob::commit() {
     if (intr) {
       single = true;  // the interrupt is taken on the head instruction (it retires with it)
     } else if (h_alone) {
-      single = rob_is_complete(h) && !(rob_is_fence(h) && in.lsu2rob->committed_store_pending);
+      single = rob_is_complete(h) && !(rob_is_fence(h) && in.lsu2rob->committed_store_pending) &&
+               !(h.illegal_inst && !q.head_inst_valid);
     } else {
       const int lim = front_stall ? 1 : COMMIT_WIDTH;  // BPU update back-pressure: one per cycle
       int blocks = 0, ctl = 0;
@@ -358,6 +360,7 @@ void Rob::seq() {
   fire(c_count);
   flush(c_head, c_count, c_hflag);
   q_.c_head = c_head; q_.c_count = c_count; q_.c_hflag = c_hflag;
+  q_.head_inst_valid = (count > 0) && !out.rob_bcast.flush && (cw_.n == 0);
   bc_prev_ = out.rob_bcast;
   pend_ = pend_nxt_;
 }

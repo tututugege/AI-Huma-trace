@@ -76,10 +76,120 @@ void AXI_L3::Slice::reset(uint32_t slice_id, const AXI_L3Config &cfg) {
   data_pipe.clear();
   mshr.assign(cfg.mshr_per_slice, MshrEnt{});
   vqd.assign(cfg.vqd_per_slice, VqdEnt{});
-  tag_port_used = false;
-  data_port_used = false;
-  ev_pend = false;
-  s2_stalled = false;
+  tag_wr_busy_q = false;
+  tag_rd_hold_q = false;
+  data_rd_hold_q = false;
+  ev_st_q = EvState::IDLE;
+  ev_vqd_slot_q = 0;
+  snap_mshr.clear();
+  snap_vqd.clear();
+  snap_tp.clear();
+  snap_dp.clear();
+  snap_rout_cnt = 0;
+  snap_wr_cnt = 0;
+  snap_rd_cnt = 0;
+  snap_pf_cnt = 0;
+  snap_pf_lines.clear();
+  snap_wr_lines.clear();
+  snap_tag_wr_busy = false;
+  snap_tag_rd_hold = false;
+  snap_s3_stalled = false;
+}
+
+void AXI_L3::Slice::capture_snapshot() {
+  snap_mshr = mshr;
+  snap_vqd = vqd;
+  snap_tp = tag_pipe;
+  snap_dp = data_pipe;
+  snap_rout_cnt = uint32_t(r_out_q.size());
+  snap_wr_cnt = uint32_t(wr_q.size());
+  snap_rd_cnt = uint32_t(rd_q.size());
+  snap_pf_cnt = uint32_t(pf_q.size());
+  snap_pf_lines.assign(pf_q.begin(), pf_q.end());
+  snap_wr_lines.clear();
+  for (const auto &w : wr_q) snap_wr_lines.push_back(w.addr & ~63u);
+  snap_tag_wr_busy = tag_wr_busy_q;
+  snap_tag_rd_hold = tag_rd_hold_q;
+  bool s3_v = false;
+  for (const auto &t : tag_pipe) {
+    if (t.delay_left == 0u && t.kind != OpKind::NONE) { s3_v = true; break; }
+  }
+  snap_s3_stalled = s3_v && (data_rd_hold_q || (ev_st_q != EvState::IDLE) || (tag_wr_busy_q && tag_rd_hold_q));
+}
+
+uint32_t AXI_L3::Slice::snap_free_mshr_count() const {
+  uint32_t c = 0;
+  for (const auto &m : snap_mshr) if (m.state == MshrState::FREE) ++c;
+  return c;
+}
+
+uint32_t AXI_L3::Slice::snap_inflight_pf_count() const {
+  uint32_t c = 0;
+  for (const auto &m : snap_mshr) {
+    if (m.state != MshrState::FREE && m.is_pf && m.waiter_cnt == 0 && !m.stale_drop) ++c;
+  }
+  return c;
+}
+
+uint32_t AXI_L3::Slice::snap_free_vqd_count() const {
+  uint32_t c = 0;
+  for (const auto &v : snap_vqd) if (v.state == VqdState::FREE) ++c;
+  return c;
+}
+
+int AXI_L3::Slice::snap_find_free_mshr() const {
+  for (size_t i = 0; i < snap_mshr.size(); ++i) {
+    if (snap_mshr[i].state == MshrState::FREE) return int(i);
+  }
+  return -1;
+}
+
+int AXI_L3::Slice::snap_find_free_vqd() const {
+  for (size_t i = 0; i < snap_vqd.size(); ++i) {
+    if (snap_vqd[i].state == VqdState::FREE) return int(i);
+  }
+  return -1;
+}
+
+int AXI_L3::Slice::snap_find_mshr_by_line(uint32_t line, bool include_stale) const {
+  for (size_t i = 0; i < snap_mshr.size(); ++i) {
+    const auto &m = snap_mshr[i];
+    if (m.state == MshrState::FREE) continue;
+    if (!include_stale && m.stale_drop) continue;
+    if ((m.addr & ~63u) == line) return int(i);
+  }
+  return -1;
+}
+
+bool AXI_L3::Slice::snap_line_in_tag_pipe(uint32_t line) const {
+  for (const auto &p : snap_tp) {
+    if (p.kind != OpKind::NONE && (p.addr & ~63u) == line) return true;
+  }
+  return false;
+}
+
+bool AXI_L3::Slice::snap_evict_set_haz(uint32_t set, uint32_t set_shift, uint32_t set_mask) const {
+  for (const auto &p : snap_tp) {
+    if ((p.kind == OpKind::REFILL || p.kind == OpKind::CACHE_WR) &&
+        (((p.addr >> set_shift) & set_mask) == set)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool AXI_L3::Slice::snap_line_in_vqd(uint32_t line) const {
+  for (const auto &v : snap_vqd) {
+    if (v.state != VqdState::FREE && (v.addr & ~63u) == line) return true;
+  }
+  return false;
+}
+
+bool AXI_L3::Slice::snap_line_in_wr_q(uint32_t line) const {
+  for (uint32_t ln : snap_wr_lines) {
+    if (ln == line) return true;
+  }
+  return false;
 }
 
 uint32_t AXI_L3::Slice::free_mshr_count() const {
@@ -158,17 +268,21 @@ void AXI_L3::StreamPrefetcher::init(const AXI_L3Config &cfg) {
   ram_max_addr = cfg.pf_ram_max_addr;
   plru_bits = 0;
   emit_rr = 0;
+  trn_v_q = false;
+  trn_line_q = 0;
+  trn_miss_q = false;
   for (auto &e : ent) e = Ent{};
 }
 
-void AXI_L3::StreamPrefetcher::touch_plru(uint32_t idx) {
+uint32_t AXI_L3::StreamPrefetcher::touch_plru_bits(uint32_t bits, uint32_t idx) {
   uint32_t node = 0;
   for (int lvl = 4; lvl >= 0; --lvl) {
     const uint32_t dir = (idx >> lvl) & 1u;
-    if (dir == 0u) plru_bits |= (1u << node);
-    else           plru_bits &= ~(1u << node);
+    if (dir == 0u) bits |= (1u << node);
+    else           bits &= ~(1u << node);
     node = (node << 1u) + 1u + dir;
   }
+  return bits;
 }
 
 uint32_t AXI_L3::StreamPrefetcher::pick_plru() const {
@@ -182,93 +296,164 @@ uint32_t AXI_L3::StreamPrefetcher::pick_plru() const {
   return idx;
 }
 
-void AXI_L3::StreamPrefetcher::train(uint32_t addr, bool is_miss) {
-  if (!enabled) return;
-  const uint32_t line = addr >> 6;
-  int hit = -1;
-  for (uint32_t i = 0; i < kMaxEntries; ++i) {
-    if (!ent[i].valid) continue;
-    const int64_t diff = int64_t(line) - int64_t(ent[i].last_line);
-    if (ent[i].dir == 0) {
-      if (diff != 0 && std::llabs(diff) <= 4 && (line >> 6) == (ent[i].last_line >> 6)) {
-        hit = int(i);
-        break;
-      }
-    } else {
-      const int64_t step = diff * int64_t(ent[i].dir);
-      if (step >= 1 && step <= int64_t(max_dist) + 4) {
-        hit = int(i);
-        break;
-      }
-    }
-  }
-  if (hit >= 0) {
-    Ent &e = ent[hit];
-    touch_plru(uint32_t(hit));
-    if (e.dir == 0) {
-      e.dir = (line > e.last_line) ? 1 : -1;
-      e.conf = 1;
-      e.last_line = line;
-      e.pf_line = line;
-    } else {
-      if (e.conf < 3u) e.conf++;
-      e.last_line = line;
-      if ((e.dir > 0 && e.pf_line < line) || (e.dir < 0 && e.pf_line > line)) {
-        e.pf_line = line;
-      }
-    }
-    const uint32_t target_dist = (e.conf == 1u) ? 4u : (e.conf == 2u) ? 8u : max_dist;
-    const int64_t ahead = (int64_t(e.pf_line) - int64_t(e.last_line)) * int64_t(e.dir);
-    if (ahead < int64_t(target_dist)) {
-      const uint32_t room = uint32_t(int64_t(target_dist) - ahead);
-      const uint32_t add = std::min<uint32_t>(degree, room);
-      e.pend_cnt = uint8_t(std::min<uint32_t>(uint32_t(e.pend_cnt) + add, room));
-    }
-  } else if (is_miss) {
-    uint32_t vic = kMaxEntries;
-    for (uint32_t i = 0; i < kMaxEntries; ++i) {
-      if (!ent[i].valid) { vic = i; break; }
-    }
-    if (vic == kMaxEntries) vic = pick_plru();
-    ent[vic] = Ent{true, 0, 0, line, line, 0};
-    touch_plru(vic);
-  }
+bool AXI_L3::StreamPrefetcher::check_next_ok(bool in_rng, uint32_t nln, uint32_t last_ln, uint8_t conf) const {
+  if (!in_rng) return false;
+  const bool page_ok = (conf >= 2u) || ((nln >> 6) == (last_ln >> 6));
+  const uint32_t paddr = nln << 6;
+  return page_ok && AXI_L3::is_ram_line_ok(paddr) && (uint64_t(paddr) + 64ull <= ram_max_addr);
 }
 
-bool AXI_L3::StreamPrefetcher::pop_candidate(uint32_t &out_addr) {
-  if (!enabled) return false;
-  for (uint32_t k = 0; k < kMaxEntries; ++k) {
-    const uint32_t idx = (emit_rr + k) % kMaxEntries;
-    Ent &e = ent[idx];
-    if (!e.valid || e.dir == 0 || e.pend_cnt == 0) continue;
-    const uint32_t target_dist = (e.conf == 1u) ? 4u : (e.conf == 2u) ? 8u : max_dist;
-    const int64_t ahead = (int64_t(e.pf_line) - int64_t(e.last_line)) * int64_t(e.dir);
-    if (ahead >= int64_t(target_dist)) {
-      e.pend_cnt = 0;
-      continue;
-    }
-    const int64_t next_line_s = int64_t(e.pf_line) + int64_t(e.dir);
-    if (next_line_s < 0 || next_line_s >= (1ll << 26)) {
-      e.pend_cnt = 0;
-      continue;
-    }
-    const uint32_t next_line = uint32_t(next_line_s);
-    if (e.conf < 2u && (next_line >> 6) != (e.last_line >> 6)) {
-      e.pend_cnt = 0;
-      continue;
-    }
-    const uint32_t paddr = next_line << 6;
-    if (!AXI_L3::is_ram_line_ok(paddr) || uint64_t(paddr) + 64ull > ram_max_addr) {
-      e.pend_cnt = 0;
-      continue;
-    }
-    e.pf_line = next_line;
-    e.pend_cnt--;
-    emit_rr = (idx + 1u) % kMaxEntries;
-    out_addr = paddr;
-    return true;
+bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool train_miss, uint32_t &out_addr) {
+  if (!enabled) {
+    trn_v_q = false;
+    trn_line_q = 0;
+    trn_miss_q = false;
+    return false;
   }
-  return false;
+
+  auto target_dist_of = [&](uint8_t conf) -> uint32_t {
+    return (conf == 1u) ? 4u : (conf == 2u) ? 8u : max_dist;
+  };
+
+  // Step A: Pure-FF eligibility + circular priority pick (reads pre-step ent[] only)
+  bool pop_elig[kMaxEntries]{};
+  bool pop_good[kMaxEntries]{};
+  int win_hi = -1;
+  int win_lo = -1;
+  for (uint32_t i = 0; i < kMaxEntries; ++i) {
+    const Ent &e = ent[i];
+    const uint32_t tdist = target_dist_of(e.conf);
+    pop_elig[i] = e.valid && (e.dir != 0) && (e.pend_cnt != 0);
+    pop_good[i] = pop_elig[i] && e.next_ok && (uint32_t(e.ahead) <= tdist);
+    if (pop_good[i]) {
+      if (win_lo < 0) win_lo = int(i);
+      if (i >= emit_rr && win_hi < 0) win_hi = int(i);
+    }
+  }
+  const int pop_win = (win_hi >= 0) ? win_hi : win_lo;
+  const bool cand_v = (pop_win >= 0);
+  uint32_t a_next_ln = 0;
+  bool a_next_ok = false;
+  uint8_t a_ahead = 0;
+  uint32_t emit_rr_d = emit_rr;
+  if (cand_v) {
+    const Ent &we = ent[pop_win];
+    out_addr = we.next_line << 6;
+    emit_rr_d = (uint32_t(pop_win) + 1u) % kMaxEntries;
+    const int64_t nxt_s = int64_t(we.next_line) + int64_t(we.dir);
+    const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
+    a_next_ln = uint32_t(nxt_s) & 0x03ffffffu;
+    a_next_ok = check_next_ok(in_rng, a_next_ln, we.last_line, we.conf);
+    a_ahead = (we.ahead < 31u) ? uint8_t(we.ahead + 1u) : 31u;
+  }
+
+  // Step B: Parallel train using 1-cycle registered trn_*_q (reads pre-step ent[] only)
+  int hit_idx = -1;
+  bool hit_pos = false;
+  uint32_t hit_step_m = 0;
+  int inv_idx = -1;
+  for (uint32_t i = 0; i < kMaxEntries; ++i) {
+    if (!ent[i].valid) {
+      if (inv_idx < 0) inv_idx = int(i);
+      continue;
+    }
+    if (hit_idx >= 0) continue;
+    const int64_t diff = int64_t(trn_line_q) - int64_t(ent[i].last_line);
+    const bool pos_ok = (diff >= 1) && (diff <= int64_t(max_dist) + 4);
+    const bool neg_ok = (diff <= -1) && (-diff <= int64_t(max_dist) + 4);
+    bool match = false;
+    if (ent[i].dir == 0) {
+      match = ((trn_line_q >> 6) == (ent[i].last_line >> 6)) &&
+              ((pos_ok && diff <= 4) || (neg_ok && -diff <= 4));
+    } else if (ent[i].dir > 0) {
+      match = pos_ok;
+    } else {
+      match = neg_ok;
+    }
+    if (match) {
+      hit_idx = int(i);
+      hit_pos = pos_ok;
+      hit_step_m = uint32_t(pos_ok ? diff : -diff);
+    }
+  }
+
+  Ent trn_hit_ent{};
+  Ent trn_alloc_ent{};
+  uint32_t vic_idx = (inv_idx >= 0) ? uint32_t(inv_idx) : pick_plru();
+  uint32_t plru_d = plru_bits;
+
+  if (trn_v_q) {
+    if (hit_idx >= 0) {
+      Ent e = ent[hit_idx];
+      const uint32_t old_pf_ahead = (e.ahead > 0u) ? uint32_t(e.ahead - 1u) : 0u;
+      uint32_t cur_ahead = 0;
+      if (e.dir == 0) {
+        e.dir = hit_pos ? 1 : -1;
+        e.conf = 1;
+        e.last_line = trn_line_q;
+        cur_ahead = 0;
+        const int64_t nxt_s = int64_t(trn_line_q) + int64_t(e.dir);
+        const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
+        e.next_line = uint32_t(nxt_s) & 0x03ffffffu;
+        e.next_ok = check_next_ok(in_rng, e.next_line, trn_line_q, 1u);
+        e.ahead = 1u;
+      } else {
+        if (e.conf < 3u) e.conf++;
+        e.last_line = trn_line_q;
+        if (old_pf_ahead > hit_step_m) {
+          cur_ahead = old_pf_ahead - hit_step_m;
+          e.ahead = uint8_t(cur_ahead + 1u);
+          e.next_ok = check_next_ok(true, e.next_line, trn_line_q, e.conf) &&
+                      ((e.dir > 0) ? (e.next_line > trn_line_q) : (e.next_line < trn_line_q));
+        } else {
+          cur_ahead = 0;
+          const int64_t nxt_s = int64_t(trn_line_q) + int64_t(e.dir);
+          const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
+          e.next_line = uint32_t(nxt_s) & 0x03ffffffu;
+          e.next_ok = check_next_ok(in_rng, e.next_line, trn_line_q, e.conf);
+          e.ahead = 1u;
+        }
+      }
+      const uint32_t tdist = target_dist_of(e.conf);
+      if (cur_ahead < tdist) {
+        const uint32_t room = tdist - cur_ahead;
+        const uint32_t add = std::min<uint32_t>(degree, room);
+        e.pend_cnt = uint8_t(std::min<uint32_t>(uint32_t(e.pend_cnt) + add, room));
+      }
+      trn_hit_ent = e;
+      plru_d = touch_plru_bits(plru_bits, uint32_t(hit_idx));
+    } else if (trn_miss_q) {
+      trn_alloc_ent = Ent{true, 0, 0, trn_line_q, trn_line_q, 0, false, 0};
+      plru_d = touch_plru_bits(plru_bits, vic_idx);
+    }
+  }
+
+  // Merge Step A and Step B into ent[] (Step B wins on collision)
+  for (uint32_t i = 0; i < kMaxEntries; ++i) {
+    if (pop_elig[i] && !pop_good[i]) {
+      ent[i].pend_cnt = 0;
+    }
+    if (cand_v && int(i) == pop_win) {
+      ent[i].next_line = a_next_ln;
+      ent[i].next_ok = a_next_ok;
+      ent[i].ahead = a_ahead;
+      ent[i].pend_cnt--;
+    }
+    if (trn_v_q) {
+      if (hit_idx >= 0 && int(i) == hit_idx) {
+        ent[i] = trn_hit_ent;
+      } else if (hit_idx < 0 && trn_miss_q && i == vic_idx) {
+        ent[i] = trn_alloc_ent;
+      }
+    }
+  }
+
+  plru_bits = plru_d;
+  emit_rr = emit_rr_d;
+  trn_v_q = train_v;
+  trn_line_q = train_addr >> 6;
+  trn_miss_q = train_miss;
+  return cand_v;
 }
 
 // ============================================================================
@@ -515,7 +700,8 @@ void AXI_L3::comb_outputs() {
 // Slice Resolve (End of Tag SRAM Latency)
 // ============================================================================
 
-void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
+void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op, bool &next_tag_wr_busy, bool &next_data_rd_hold,
+                              EvState &next_ev_st, uint8_t &next_ev_vqd_slot) {
   const uint32_t set = set_of(op.addr);
   const uint32_t tag = tag_of(op.addr);
   const size_t base = size_t(set) * sl.ways;
@@ -535,8 +721,8 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
       stats_.rd_access++;
       if (hit_way >= 0) {
         stats_.rd_hit++;
-        sl.tag_port_used = true;
-        sl.data_port_used = true;
+        next_tag_wr_busy = true;
+        if (cfg_.enforce_1rw_data) next_data_rd_hold = true;
         sl.rrpv[base + hit_way] = 0u;
         if (sl.pf_bit[base + hit_way]) {
           sl.pf_bit[base + hit_way] = 0u;
@@ -561,7 +747,7 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
           pf_ev_addr_ = line_of(op.addr);
           pf_ev_miss_ = true;
         }
-        const int slot = sl.find_free_mshr();
+        const int slot = sl.snap_find_free_mshr();
         assert(slot >= 0 && "AXI_L3: MSHR credit invariant violated on DEMAND_RD");
         MshrEnt &m = sl.mshr[slot];
         m = MshrEnt{};
@@ -580,7 +766,7 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
     case OpKind::BYPASS_RD: {
       stats_.bypass_rd++;
       if (hit_way >= 0) {
-        sl.data_port_used = true;
+        if (cfg_.enforce_1rw_data) next_data_rd_hold = true;
         PipeEnt d = op;
         d.resolved = true;
         d.hit = true;
@@ -595,7 +781,7 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
         d.delay_left = ret_lat > 0 ? (ret_lat - 1u) : 0u;
         sl.data_pipe.push_back(d);
       } else {
-        const int slot = sl.find_free_mshr();
+        const int slot = sl.snap_find_free_mshr();
         assert(slot >= 0 && "AXI_L3: MSHR credit invariant violated on BYPASS_RD");
         MshrEnt &m = sl.mshr[slot];
         m = MshrEnt{};
@@ -615,7 +801,7 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
       if (hit_way >= 0) {
         stats_.pf_hit_drop++;
       } else {
-        const int slot = sl.find_free_mshr();
+        const int slot = sl.snap_find_free_mshr();
         assert(slot >= 0 && "AXI_L3: MSHR credit invariant violated on PREFETCH");
         stats_.pf_issued++;
         MshrEnt &m = sl.mshr[slot];
@@ -633,13 +819,12 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
 
     case OpKind::CACHE_WR: {
       stats_.wr_access++;
-      sl.tag_port_used = true;
-      sl.data_port_used = true;
+      next_tag_wr_busy = true;
       const bool clean_vic = op.is_clean_victim;
       if (clean_vic) stats_.clean_vic_install++;
       if (hit_way >= 0) {
         stats_.wr_hit++;
-        if (!clean_vic) sl.dirty[base + hit_way] = 1u; // clean victim never clears existing dirty bit
+        if (!clean_vic) sl.dirty[base + hit_way] = 1u;
         sl.pf_bit[base + hit_way] = 0u;
         sl.rrpv[base + hit_way] = 0u;
         if (cfg_.track_data && !clean_vic) merge_line_bytes(sl.data[base + hit_way], op.data, op.strb);
@@ -647,12 +832,18 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
         stats_.wr_miss++;
         const uint32_t vic = rrip_pick_victim(sl, set);
         if (sl.valid[base + vic] && sl.dirty[base + vic]) {
-          const int vslot = sl.find_free_vqd();
+          const int vslot = sl.snap_find_free_vqd();
           assert(vslot >= 0 && "AXI_L3: VQD credit invariant violated on CACHE_WR");
           stats_.dirty_evicts++;
-          if (cfg_.enforce_1rw_data) sl.ev_pend = true; // Cycle 1 reads dirty victim; Cycle 2 writes new line
           VqdEnt &v = sl.vqd[vslot];
-          v.state = VqdState::WAIT_AW;
+          v = VqdEnt{};
+          if (cfg_.enforce_1rw_data) {
+            next_ev_st = EvState::WAIT_RD;
+            next_ev_vqd_slot = uint8_t(vslot);
+            v.state = VqdState::WAIT_DATA;
+          } else {
+            v.state = VqdState::WAIT_AW;
+          }
           v.addr = addr_of(sl.id, set, sl.tag[base + vic]);
           v.len = 1u;
           v.up_id = 0;
@@ -673,7 +864,6 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
     case OpKind::BYPASS_WR: {
       stats_.bypass_wr++;
       if (hit_way >= 0) {
-        sl.data_port_used = true;
         if (cfg_.track_data) {
           if (op.len == 0u && ((op.addr & 32u) != 0u)) {
             LineData shifted{};
@@ -685,9 +875,10 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
           }
         }
       }
-      const int vslot = sl.find_free_vqd();
+      const int vslot = sl.snap_find_free_vqd();
       assert(vslot >= 0 && "AXI_L3: VQD credit invariant violated on BYPASS_WR");
       VqdEnt &v = sl.vqd[vslot];
+      v = VqdEnt{};
       v.state = VqdState::WAIT_AW;
       v.addr = op.addr;
       v.len = op.len;
@@ -699,33 +890,36 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
     }
 
     case OpKind::REFILL: {
-      MshrEnt &m = sl.mshr[op.mshr_slot];
-      assert(m.state == MshrState::WAIT_REFILL);
-      if (m.stale_drop) {
+      const MshrEnt &mq = sl.snap_mshr[op.mshr_slot];
+      assert(mq.state == MshrState::WAIT_REFILL);
+      if (mq.stale_drop) {
         stats_.pf_stale_drop++;
-        m = MshrEnt{};
+        sl.mshr[op.mshr_slot] = MshrEnt{};
         break;
       }
-      // Victim/Mostly-Exclusive mode: demand fills bypass L3 allocation (allocated when evicted from L2);
-      // L3 prefetches still allocate in L3!
-      const bool should_alloc = !m.is_bypass && (!cfg_.victim_mode || (m.is_pf && m.waiter_cnt == 0u));
+      const bool should_alloc = !mq.is_bypass && (!cfg_.victim_mode || (mq.is_pf && mq.waiter_cnt == 0u));
       if (should_alloc) {
-        sl.tag_port_used = true;
-        sl.data_port_used = true;
+        next_tag_wr_busy = true;
         if (hit_way >= 0) {
           if (!sl.dirty[base + hit_way]) {
-            if (cfg_.track_data) sl.data[base + hit_way] = m.data;
+            if (cfg_.track_data) sl.data[base + hit_way] = mq.data;
           }
           sl.rrpv[base + hit_way] = 0u;
         } else {
           const uint32_t vic = rrip_pick_victim(sl, set);
           if (sl.valid[base + vic] && sl.dirty[base + vic]) {
-            const int vslot = sl.find_free_vqd();
+            const int vslot = sl.snap_find_free_vqd();
             assert(vslot >= 0 && "AXI_L3: VQD credit invariant violated on REFILL");
             stats_.dirty_evicts++;
-            if (cfg_.enforce_1rw_data) sl.ev_pend = true; // Cycle 1 reads dirty victim; Cycle 2 writes new line
             VqdEnt &v = sl.vqd[vslot];
-            v.state = VqdState::WAIT_AW;
+            v = VqdEnt{};
+            if (cfg_.enforce_1rw_data) {
+              next_ev_st = EvState::WAIT_RD;
+              next_ev_vqd_slot = uint8_t(vslot);
+              v.state = VqdState::WAIT_DATA;
+            } else {
+              v.state = VqdState::WAIT_AW;
+            }
             v.addr = addr_of(sl.id, set, sl.tag[base + vic]);
             v.len = 1u;
             v.up_id = 0;
@@ -736,20 +930,20 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
           sl.valid[base + vic] = 1u;
           sl.tag[base + vic] = tag;
           sl.dirty[base + vic] = 0u;
-          sl.pf_bit[base + vic] = (m.is_pf && m.waiter_cnt == 0) ? 1u : 0u;
-          if (cfg_.track_data) sl.data[base + vic] = m.data;
+          sl.pf_bit[base + vic] = (mq.is_pf && mq.waiter_cnt == 0) ? 1u : 0u;
+          if (cfg_.track_data) sl.data[base + vic] = mq.data;
           rrip_insert(sl, set, vic);
         }
       }
-      for (uint8_t i = 0; i < m.waiter_cnt; ++i) {
+      for (uint8_t i = 0; i < mq.waiter_cnt; ++i) {
         UpREnt resp{};
-        resp.id = m.waiters[i].up_id;
-        resp.len = m.waiters[i].len;
+        resp.id = mq.waiters[i].up_id;
+        resp.len = mq.waiters[i].len;
         resp.beat = 0u;
-        if (cfg_.track_data) resp.data = m.data;
+        if (cfg_.track_data) resp.data = mq.data;
         sl.r_out_q.push_back(resp);
       }
-      m = MshrEnt{};
+      sl.mshr[op.mshr_slot] = MshrEnt{};
       break;
     }
 
@@ -759,14 +953,39 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op) {
 }
 
 // ============================================================================
-// Slice Pipeline Advance & S0 Arbitration
+// Slice Pipeline Advance & S0 Arbitration (Wave 1c Decoupled + 2-Cycle Tag/Data)
 // ============================================================================
 
 void AXI_L3::step_slice_pipes(Slice &sl) {
-  sl.tag_port_used = false;
-  sl.data_port_used = sl.ev_pend; // Cycle 2 of dirty-victim eviction writes new line into 1RW Data SRAM
-  sl.ev_pend = false;
-  sl.s2_stalled = false;
+  bool next_tag_wr_busy = (sl.snap_tag_wr_busy && sl.snap_tag_rd_hold);
+  bool next_data_rd_hold = false;
+  EvState next_ev_st = EvState::IDLE;
+  uint8_t next_ev_vqd_slot = sl.ev_vqd_slot_q;
+
+  if (sl.ev_st_q == EvState::WAIT_RD) {
+    next_ev_st = EvState::DO_WR;
+  } else if (sl.ev_st_q == EvState::DO_WR) {
+    sl.vqd[sl.ev_vqd_slot_q].state = VqdState::WAIT_AW;
+    next_ev_st = EvState::IDLE;
+  }
+
+  auto refill_in_snap_tp = [&](uint8_t slot) {
+    for (const auto &p : sl.snap_tp) {
+      if (p.kind == OpKind::REFILL && p.mshr_slot == slot) return true;
+    }
+    return false;
+  };
+  for (size_t i = 0; i < sl.snap_mshr.size(); ++i) {
+    const MshrEnt &mq = sl.snap_mshr[i];
+    if (!mq.stale_drop) continue;
+    const bool drop_refill = (mq.state == MshrState::WAIT_REFILL) && !refill_in_snap_tp(uint8_t(i));
+    const bool drop_wait_ar = (mq.state == MshrState::WAIT_AR) &&
+                              !(snap_dn_ar_.valid && snap_dn_ar_.slice == sl.id && snap_dn_ar_.slot == uint8_t(i));
+    if (drop_refill || drop_wait_ar) {
+      stats_.pf_stale_drop++;
+      sl.mshr[i] = MshrEnt{};
+    }
+  }
 
   {
     std::vector<PipeEnt> next_dp;
@@ -787,33 +1006,39 @@ void AXI_L3::step_slice_pipes(Slice &sl) {
     sl.data_pipe.swap(next_dp);
   }
 
+  const bool s3_stalled = sl.snap_s3_stalled;
   {
     std::vector<PipeEnt> next_tp;
     next_tp.reserve(sl.tag_pipe.size());
     for (auto &t : sl.tag_pipe) {
       if (t.delay_left == 0u) {
-        const bool needs_data = (t.kind == OpKind::CACHE_WR || t.kind == OpKind::BYPASS_WR ||
-                                 t.kind == OpKind::REFILL ||
-                                 t.kind == OpKind::DEMAND_RD || t.kind == OpKind::BYPASS_RD);
-        if (cfg_.enforce_1rw_data && sl.data_port_used && needs_data) {
+        if (s3_stalled) {
           stats_.data_1rw_stalls++;
-          sl.s2_stalled = true;
           next_tp.push_back(t);
         } else {
-          resolve_slice_op(sl, t);
+          resolve_slice_op(sl, t, next_tag_wr_busy, next_data_rd_hold, next_ev_st, next_ev_vqd_slot);
         }
       } else {
-        if (!sl.s2_stalled) t.delay_left--;
+        if (!s3_stalled) t.delay_left--;
         next_tp.push_back(t);
       }
     }
     sl.tag_pipe.swap(next_tp);
   }
+
+  sl.tag_wr_busy_q = next_tag_wr_busy;
+  sl.data_rd_hold_q = next_data_rd_hold;
+  sl.ev_st_q = next_ev_st;
+  sl.ev_vqd_slot_q = next_ev_vqd_slot;
 }
 
 void AXI_L3::step_slice_s0(Slice &sl) {
+  sl.tag_rd_hold_q = false;
+  const bool tag_avail = !sl.snap_s3_stalled && !sl.snap_tag_wr_busy && !sl.snap_tag_rd_hold;
+  if (!tag_avail) return;
+
   uint32_t tp_mshr = 0, tp_pf = 0, tp_vqd = 0, tp_rout = 0;
-  for (const auto &p : sl.tag_pipe) {
+  for (const auto &p : sl.snap_tp) {
     if (p.kind == OpKind::DEMAND_RD || p.kind == OpKind::BYPASS_RD) {
       ++tp_mshr;
       ++tp_rout;
@@ -823,87 +1048,71 @@ void AXI_L3::step_slice_s0(Slice &sl) {
     } else if (p.kind == OpKind::CACHE_WR || p.kind == OpKind::BYPASS_WR) {
       ++tp_vqd;
     } else if (p.kind == OpKind::REFILL) {
-      const MshrEnt &m = sl.mshr[p.mshr_slot];
+      const MshrEnt &m = sl.snap_mshr[p.mshr_slot];
       if (!m.stale_drop && !m.is_bypass) ++tp_vqd;
       tp_rout += m.waiter_cnt;
     }
   }
-  const uint32_t dp_rout = uint32_t(sl.data_pipe.size());
-  const uint32_t free_mshr = sl.free_mshr_count();
-  const uint32_t free_vqd = sl.free_vqd_count();
+  const uint32_t dp_rout = uint32_t(sl.snap_dp.size());
+  const uint32_t free_mshr = sl.snap_free_mshr_count();
+  const uint32_t free_vqd = sl.snap_free_vqd_count();
   const uint32_t avail_mshr = (free_mshr > tp_mshr) ? (free_mshr - tp_mshr) : 0u;
   const uint32_t avail_vqd  = (free_vqd  > tp_vqd)  ? (free_vqd  - tp_vqd)  : 0u;
-  const uint32_t used_rout  = uint32_t(sl.r_out_q.size()) + dp_rout + tp_rout;
+  const uint32_t used_rout  = sl.snap_rout_cnt + dp_rout + tp_rout;
   const uint32_t avail_rout = (kSliceROutQDepth > used_rout) ? (kSliceROutQDepth - used_rout) : 0u;
 
   auto refill_in_tp = [&](uint8_t slot) {
-    for (const auto &p : sl.tag_pipe) {
+    for (const auto &p : sl.snap_tp) {
       if (p.kind == OpKind::REFILL && p.mshr_slot == slot) return true;
     }
     return false;
   };
 
-  // Priority 1: Refill
-  for (size_t i = 0; i < sl.mshr.size(); ++i) {
-    MshrEnt &m = sl.mshr[i];
-    if (m.state != MshrState::WAIT_REFILL) continue;
+  // Priority 1: Refill (including BYPASS_RD routed through S0->S1->S2->S3)
+  for (size_t i = 0; i < sl.snap_mshr.size(); ++i) {
+    const MshrEnt &m = sl.snap_mshr[i];
+    if (m.state != MshrState::WAIT_REFILL || m.stale_drop) continue;
     if (refill_in_tp(uint8_t(i))) continue;
     const uint32_t line = line_of(m.addr);
-    if (m.stale_drop) {
-      stats_.pf_stale_drop++;
-      m = MshrEnt{};
-      return;
-    }
     if (m.is_bypass) {
       if (avail_rout < m.waiter_cnt) continue;
-      for (uint8_t w = 0; w < m.waiter_cnt; ++w) {
-        UpREnt resp{};
-        resp.id = m.waiters[w].up_id;
-        resp.len = m.waiters[w].len;
-        resp.beat = 0u;
-        if (cfg_.track_data) resp.data = m.data;
-        sl.r_out_q.push_back(resp);
-      }
-      m = MshrEnt{};
-      return;
+    } else {
+      if (sl.snap_line_in_tag_pipe(line)) continue;
+      if (avail_vqd < 1u || avail_rout < m.waiter_cnt) continue;
     }
-    if (sl.s2_stalled || sl.tag_port_used) continue;
-    if (sl.line_in_tag_pipe(line)) continue;
-    if (avail_vqd < 1u || avail_rout < m.waiter_cnt) continue;
     PipeEnt op{};
     op.kind = OpKind::REFILL;
     op.addr = m.addr;
     op.mshr_slot = uint8_t(i);
     op.delay_left = cfg_.tag_lat > 0 ? (cfg_.tag_lat - 1u) : 0u;
     sl.tag_pipe.push_back(op);
+    if (!m.is_bypass) sl.tag_rd_hold_q = true;
     return;
   }
 
-  // 1RW Tag/Meta SRAM exclusion & pipeline stall: S0 cannot launch a new Tag read while Tag pipe is stalled or writing Tag
-  if (sl.s2_stalled || sl.tag_port_used) return;
-
   // Priority 2: L2 Writeback / Clean Victim / Bypass Write
-  if (!sl.wr_q.empty()) {
+  if (sl.snap_wr_cnt != 0u) {
     const SliceWrReq &w = sl.wr_q.front();
     const uint32_t line = line_of(w.addr);
-    bool blocked = sl.line_in_tag_pipe(line) || sl.line_in_vqd(line) || (avail_vqd < 1u);
+    const uint32_t wset = set_of(w.addr);
+    bool blocked = sl.snap_line_in_tag_pipe(line) || sl.snap_line_in_vqd(line) || (avail_vqd < 1u) ||
+                   (!w.is_bypass && sl.snap_evict_set_haz(wset, set_shift_, set_mask_));
+    int mark_stale_ms = -1;
     if (!blocked) {
-      const int ms = sl.find_mshr_by_line(line, false);
+      const int ms = sl.snap_find_mshr_by_line(line, false);
       if (ms >= 0) {
-        MshrEnt &m = sl.mshr[ms];
-        if (!w.is_bypass && m.is_pf && m.waiter_cnt == 0u) {
-          if (m.state == MshrState::WAIT_AR && !(dn_ar_.valid && dn_ar_.slice == sl.id && dn_ar_.slot == uint8_t(ms))) {
-            stats_.pf_stale_drop++;
-            m = MshrEnt{};
-          } else {
-            m.stale_drop = true;
-          }
+        const MshrEnt &mq = sl.snap_mshr[ms];
+        if (!w.is_bypass && mq.is_pf && mq.waiter_cnt == 0u) {
+          mark_stale_ms = ms;
         } else {
           blocked = true;
         }
       }
     }
     if (!blocked) {
+      if (mark_stale_ms >= 0) {
+        sl.mshr[mark_stale_ms].stale_drop = true;
+      }
       PipeEnt op{};
       op.kind = w.is_bypass ? OpKind::BYPASS_WR : OpKind::CACHE_WR;
       op.addr = w.addr;
@@ -915,27 +1124,32 @@ void AXI_L3::step_slice_s0(Slice &sl) {
       op.delay_left = cfg_.tag_lat > 0 ? (cfg_.tag_lat - 1u) : 0u;
       sl.tag_pipe.push_back(op);
       sl.wr_q.pop_front();
+      sl.tag_rd_hold_q = true;
       return;
     }
   }
 
   // Priority 3: Demand Read / Bypass Read
-  if (!sl.rd_q.empty()) {
+  if (sl.snap_rd_cnt != 0u) {
     const SliceRdReq &r = sl.rd_q.front();
     const uint32_t line = line_of(r.addr);
-    const bool haz = sl.line_in_wr_q(line) || sl.line_in_tag_pipe(line) || sl.line_in_vqd(line);
+    const uint32_t rset = set_of(r.addr);
+    const bool haz = sl.snap_line_in_wr_q(line) || sl.snap_line_in_tag_pipe(line) ||
+                     sl.snap_line_in_vqd(line) || sl.snap_evict_set_haz(rset, set_shift_, set_mask_);
     if (!haz) {
-      const int ms = sl.find_mshr_by_line(line, false);
+      const int ms = sl.snap_find_mshr_by_line(line, false);
       if (ms >= 0) {
-        MshrEnt &m = sl.mshr[ms];
-        if (!r.is_bypass && !m.is_bypass && m.waiter_cnt < kMaxWaiters && !refill_in_tp(uint8_t(ms))) {
+        const MshrEnt &mq = sl.snap_mshr[ms];
+        if (!r.is_bypass && !mq.is_bypass && mq.waiter_cnt < kMaxWaiters && !refill_in_tp(uint8_t(ms))) {
+          MshrEnt &m = sl.mshr[ms];
           stats_.rd_access++;
           stats_.rd_merge++;
-          if (m.is_pf && m.waiter_cnt == 0u) {
+          if (mq.is_pf && mq.waiter_cnt == 0u) {
             stats_.pf_late++;
             m.is_pf = false;
           }
-          m.waiters[m.waiter_cnt++] = MshrWaiter{r.up_id, r.len, r.addr};
+          m.waiters[mq.waiter_cnt] = MshrWaiter{r.up_id, r.len, r.addr};
+          m.waiter_cnt = uint8_t(mq.waiter_cnt + 1u);
           if (!pf_ev_v_) {
             pf_ev_v_ = true;
             pf_ev_addr_ = line;
@@ -953,27 +1167,31 @@ void AXI_L3::step_slice_s0(Slice &sl) {
         op.delay_left = cfg_.tag_lat > 0 ? (cfg_.tag_lat - 1u) : 0u;
         sl.tag_pipe.push_back(op);
         sl.rd_q.pop_front();
+        sl.tag_rd_hold_q = true;
         return;
       }
     }
   }
 
   // Priority 4: Hardware Stream Prefetch
-  if (!sl.pf_q.empty() && sl.rd_q.empty() && sl.wr_q.empty()) {
+  if (sl.snap_pf_cnt != 0u && sl.snap_rd_cnt == 0u && sl.snap_wr_cnt == 0u) {
     const uint32_t addr = sl.pf_q.front();
     const uint32_t line = line_of(addr);
-    if (sl.line_in_tag_pipe(line) || sl.line_in_vqd(line) || sl.find_mshr_by_line(line, true) >= 0) {
+    const uint32_t pset = set_of(addr);
+    if (sl.snap_line_in_tag_pipe(line) || sl.snap_line_in_vqd(line) || sl.snap_find_mshr_by_line(line, true) >= 0) {
       sl.pf_q.pop_front();
       return;
     }
-    const uint32_t pf_inflight = sl.inflight_pf_count() + tp_pf;
-    if (avail_mshr > cfg_.pf_res_mshr && pf_inflight < cfg_.pf_max_inflight) {
+    const uint32_t pf_inflight = sl.snap_inflight_pf_count() + tp_pf;
+    if (!sl.snap_evict_set_haz(pset, set_shift_, set_mask_) &&
+        avail_mshr > cfg_.pf_res_mshr && pf_inflight < cfg_.pf_max_inflight) {
       PipeEnt op{};
       op.kind = OpKind::PREFETCH;
       op.addr = addr;
       op.delay_left = cfg_.tag_lat > 0 ? (cfg_.tag_lat - 1u) : 0u;
       sl.tag_pipe.push_back(op);
       sl.pf_q.pop_front();
+      sl.tag_rd_hold_q = true;
       return;
     }
   }
@@ -1031,7 +1249,7 @@ void AXI_L3::step_upstream_ingress() {
       }
       const bool full_cacheable =
           (aw.len == 1u) && ((aw.addr & 63u) == 0u) && (strb64 == ~0ull) && is_ram_line_ok(aw.addr);
-      const bool can_push_wr = sl.wr_q.size() < kSliceWrQDepth;
+      const bool can_push_wr = sl.snap_wr_cnt < kSliceWrQDepth;
       const bool can_post_b  = !full_cacheable || (up_b_q_.size() < kUpBQDepth);
       if (can_push_wr && can_post_b) {
         SliceWrReq req{};
@@ -1060,26 +1278,23 @@ void AXI_L3::step_upstream_ingress() {
       if (line_of(aw.addr) == line) { aw_haz = true; break; }
     }
     Slice &sl = slices_[slice_of(ar.addr)];
-    if (!aw_haz && sl.rd_q.size() < kSliceRdQDepth) {
+    if (!aw_haz && sl.snap_rd_cnt < kSliceRdQDepth) {
       sl.rd_q.push_back(SliceRdReq{ar.addr, ar.id, ar.len, ar.is_bypass});
       up_ar_q_.pop_front();
     }
   }
 
   uint32_t pf_addr = 0;
-  if (pf_.pop_candidate(pf_addr)) {
+  if (pf_.tick(pf_ev_v_, pf_ev_addr_, pf_ev_miss_, pf_addr)) {
     Slice &sl = slices_[slice_of(pf_addr)];
-    if (sl.pf_q.size() < cfg_.pf_q_depth) {
+    if (sl.snap_pf_cnt < cfg_.pf_q_depth) {
       bool dup = false;
-      for (uint32_t a : sl.pf_q) if (a == pf_addr) { dup = true; break; }
+      for (uint32_t a : sl.snap_pf_lines) if (a == pf_addr) { dup = true; break; }
       if (!dup) {
         sl.pf_q.push_back(pf_addr);
         stats_.pf_gen++;
       }
     }
-  }
-  if (pf_ev_v_) {
-    pf_.train(pf_ev_addr_, pf_ev_miss_);
   }
 }
 
@@ -1162,16 +1377,18 @@ void AXI_L3::step_downstream() {
   }
 
   if (!dn_ar_.valid) {
+    const bool ar_just_hs = snap_dn_ar_.valid && dn_io.ar.arready;
     auto try_pick_ar = [&](bool want_pf) -> bool {
       for (uint32_t k = 0; k < cfg_.slices; ++k) {
         const uint32_t s = (dn_ar_rr_ + k) % cfg_.slices;
         Slice &sl = slices_[s];
-        for (size_t i = 0; i < sl.mshr.size(); ++i) {
-          const MshrEnt &m = sl.mshr[i];
+        for (size_t i = 0; i < sl.snap_mshr.size(); ++i) {
+          const MshrEnt &m = sl.snap_mshr[i];
           if (m.state != MshrState::WAIT_AR || m.stale_drop) continue;
+          if (ar_just_hs && snap_dn_ar_.slice == uint8_t(s) && snap_dn_ar_.slot == uint8_t(i)) continue;
           const bool is_pure_pf = (m.is_pf && m.waiter_cnt == 0u);
           if (is_pure_pf != want_pf) continue;
-          if (sl.line_in_vqd(line_of(m.addr))) continue;
+          if (sl.snap_line_in_vqd(line_of(m.addr))) continue;
           dn_ar_.valid = true;
           dn_ar_.slice = uint8_t(s);
           dn_ar_.slot = uint8_t(i);
@@ -1189,15 +1406,17 @@ void AXI_L3::step_downstream() {
   }
 
   if (!dn_wr_.act) {
+    const bool w_just_last = snap_dn_wr_.act && snap_dn_wr_.aw_done && !snap_dn_wr_.w_done &&
+                             dn_io.w.wready && (snap_dn_wr_.beat == snap_dn_wr_.len);
     for (uint32_t k = 0; k < cfg_.slices; ++k) {
       const uint32_t s = (dn_aw_rr_ + k) % cfg_.slices;
       Slice &sl = slices_[s];
-      for (size_t i = 0; i < sl.vqd.size(); ++i) {
-        const VqdEnt &v = sl.vqd[i];
+      for (size_t i = 0; i < sl.snap_vqd.size(); ++i) {
+        const VqdEnt &v = sl.snap_vqd[i];
         if (v.state != VqdState::WAIT_AW) continue;
-        // WAIT_AR waits for VQD to drain first; only defer VQD if an MSHR for this line is already in WAIT_R/WAIT_REFILL
-        const int ms = sl.find_mshr_by_line(line_of(v.addr), true);
-        if (ms >= 0 && sl.mshr[ms].state != MshrState::WAIT_AR) continue;
+        if (w_just_last && snap_dn_wr_.slice == uint8_t(s) && snap_dn_wr_.slot == uint8_t(i)) continue;
+        const int ms = sl.snap_find_mshr_by_line(line_of(v.addr), true);
+        if (ms >= 0 && sl.snap_mshr[ms].state != MshrState::WAIT_AR) continue;
         dn_wr_.act = true;
         dn_wr_.aw_done = false;
         dn_wr_.w_done = false;
@@ -1226,6 +1445,9 @@ void AXI_L3::seq() {
   pf_ev_v_ = false;
   pf_ev_addr_ = 0;
   pf_ev_miss_ = false;
+  snap_dn_ar_ = dn_ar_;
+  snap_dn_wr_ = dn_wr_;
+  for (auto &sl : slices_) sl.capture_snapshot();
   step_upstream_egress();
   step_downstream();
   for (auto &sl : slices_) step_slice_pipes(sl);

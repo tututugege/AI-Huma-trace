@@ -111,6 +111,17 @@ void Exu::seq() {
     l.rob_idx = e.uop->rob_idx;
     l.rob_flag = e.uop->rob_flag;
   }
+  // 1-cycle register for LSU -> ROB completion reports (matches exu_ctrl_wb_rob)
+  for (int i = 0; i < LSU_LOAD_WB_WIDTH; i++) {
+    const auto &e = in.lsu2exe->wb_req[i];
+    q_.lsu_ld_rob_q[i].valid = !in.rob_bcast->flush && e.valid && !is_br_killed(e.uop, (*in.dec_bcast));
+    if (q_.lsu_ld_rob_q[i].valid) q_.lsu_ld_rob_q[i].uop = e.uop;
+  }
+  for (int i = 0; i < LSU_STA_COUNT; i++) {
+    const auto &s = in.lsu2exe->sta_wb_req[i];
+    q_.lsu_sta_rob_q[i].valid = !in.rob_bcast->flush && s.valid && !is_br_killed(s.uop, (*in.dec_bcast));
+    if (q_.lsu_sta_rob_q[i].valid) q_.lsu_sta_rob_q[i].uop = s.uop;
+  }
   if (in.rob_bcast->flush) {
     for (int p = 0; p < ISSUE_WIDTH; p++) port_slot_valid[p] = false;
     q_.rr_q = {};
@@ -296,7 +307,7 @@ void Exu::exec() {
     else if (f.mode == FuMode::ITER) { f.busy = false; f.done = 0; }
   }
 
-  // LSU write-backs: a load (or SC) and a store address complete in the ROB
+  // LSU write-backs (1-cycle registered): a load (or SC) and a store address complete in the ROB
   auto rob_complete = [&](int ch, const Uop &u) {
     if (!(flush || is_br_killed(u, (*in.dec_bcast)))) {
       out.exu2rob.entry[ch].valid = true;
@@ -304,11 +315,11 @@ void Exu::exec() {
     }
   };
   for (int i = 0; i < LSU_LOAD_WB_WIDTH; i++) {
-    if (!in.lsu2exe->wb_req[i].valid) continue;
-    rob_complete(ROB_WB_LD_BASE + i, in.lsu2exe->wb_req[i].uop);
+    if (!q_.lsu_ld_rob_q[i].valid) continue;
+    rob_complete(ROB_WB_LD_BASE + i, q_.lsu_ld_rob_q[i].uop);
   }
   for (int i = 0; i < LSU_STA_COUNT; i++)
-    if (in.lsu2exe->sta_wb_req[i].valid) rob_complete(ROB_WB_STA_BASE + i, in.lsu2exe->sta_wb_req[i].uop);
+    if (q_.lsu_sta_rob_q[i].valid) rob_complete(ROB_WB_STA_BASE + i, q_.lsu_sta_rob_q[i].uop);
 
   // branch resolution: every resolved branch frees its mask bit, the oldest mispredict redirects
   bool mispred = false;

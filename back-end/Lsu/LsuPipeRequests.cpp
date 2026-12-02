@@ -476,7 +476,7 @@ void RealLsu::fill_replay_registers() {
       break;
     }
   }
-  if (!pnxt.srp.v) {  // STA replay register: store with a pending DTLB retry, round-robin over the STQ index
+  if (!pnxt.srp.v && !in.rob_bcast->flush && !in.dec_bcast->mispred) {  // STA replay register: store with a pending DTLB retry, round-robin over the STQ index (blocked on flush/mispred to decouple trp_vec from alive_post)
     // Liveness: the DTLB walk is shared, a store of another page only gets RETRY (OTHER_WALK_ACTIVE) until the owner of the walk
     // asks again. Always taking the oldest store starves a younger walk owner (Linux boot, ROB deadlock), so the pick rotates
     // (like rp_ptr for the loads).

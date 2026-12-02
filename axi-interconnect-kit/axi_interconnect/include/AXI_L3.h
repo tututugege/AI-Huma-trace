@@ -226,7 +226,8 @@ private:
     MshrWaiter waiters[kMaxWaiters]{};
   };
 
-  enum class VqdState : uint8_t { FREE = 0, WAIT_AW, WAIT_B };
+  enum class VqdState : uint8_t { FREE = 0, WAIT_AW, WAIT_B, WAIT_DATA };
+  enum class EvState  : uint8_t { IDLE = 0, WAIT_RD, DO_WR };
 
   struct VqdEnt {
     VqdState state = VqdState::FREE;
@@ -264,12 +265,29 @@ private:
     std::vector<MshrEnt> mshr;
     std::vector<VqdEnt> vqd;
 
-    bool tag_port_used = false;
-    bool data_port_used = false;
-    bool ev_pend = false;
-    bool s2_stalled = false;
+    bool tag_wr_busy_q = false;
+    bool tag_rd_hold_q = false;
+    bool data_rd_hold_q = false;
+    EvState ev_st_q = EvState::IDLE;
+    uint8_t ev_vqd_slot_q = 0;
+
+    // Start-of-cycle snapshots for decoupled Steps 2-5 (Wave 1c)
+    std::vector<MshrEnt> snap_mshr;
+    std::vector<VqdEnt> snap_vqd;
+    std::vector<PipeEnt> snap_tp;
+    std::vector<PipeEnt> snap_dp;
+    uint32_t snap_rout_cnt = 0;
+    uint32_t snap_wr_cnt = 0;
+    uint32_t snap_rd_cnt = 0;
+    uint32_t snap_pf_cnt = 0;
+    std::vector<uint32_t> snap_pf_lines;
+    std::vector<uint32_t> snap_wr_lines;
+    bool snap_tag_wr_busy = false;
+    bool snap_tag_rd_hold = false;
+    bool snap_s3_stalled = false;
 
     void reset(uint32_t slice_id, const AXI_L3Config &cfg);
+    void capture_snapshot();
     uint32_t free_mshr_count() const;
     uint32_t inflight_pf_count() const;
     uint32_t free_vqd_count() const;
@@ -279,6 +297,16 @@ private:
     bool line_in_tag_pipe(uint32_t line) const;
     bool line_in_vqd(uint32_t line) const;
     bool line_in_wr_q(uint32_t line) const;
+    uint32_t snap_free_mshr_count() const;
+    uint32_t snap_inflight_pf_count() const;
+    uint32_t snap_free_vqd_count() const;
+    int snap_find_free_mshr() const;
+    int snap_find_free_vqd() const;
+    int snap_find_mshr_by_line(uint32_t line, bool include_stale = false) const;
+    bool snap_line_in_tag_pipe(uint32_t line) const;
+    bool snap_evict_set_haz(uint32_t set, uint32_t set_shift, uint32_t set_mask) const;
+    bool snap_line_in_vqd(uint32_t line) const;
+    bool snap_line_in_wr_q(uint32_t line) const;
   };
 
   struct StreamPrefetcher {
@@ -288,7 +316,9 @@ private:
       int8_t dir = 0;
       uint8_t conf = 0;
       uint32_t last_line = 0;
-      uint32_t pf_line = 0;
+      uint32_t next_line = 0;
+      uint8_t ahead = 0;
+      bool next_ok = false;
       uint8_t pend_cnt = 0;
     };
     bool enabled = false;
@@ -297,13 +327,16 @@ private:
     uint64_t ram_max_addr = 0x100000000ull;
     uint32_t plru_bits = 0;
     uint32_t emit_rr = 0;
+    bool trn_v_q = false;
+    uint32_t trn_line_q = 0;
+    bool trn_miss_q = false;
     Ent ent[kMaxEntries]{};
 
     void init(const AXI_L3Config &cfg);
-    void touch_plru(uint32_t idx);
+    static uint32_t touch_plru_bits(uint32_t bits, uint32_t idx);
     uint32_t pick_plru() const;
-    void train(uint32_t addr, bool is_miss);
-    bool pop_candidate(uint32_t &out_addr);
+    bool check_next_ok(bool in_rng, uint32_t nln, uint32_t last_ln, uint8_t conf) const;
+    bool tick(bool train_v, uint32_t train_addr, bool train_miss, uint32_t &out_addr);
   };
 
   struct DnArCur {
@@ -381,12 +414,15 @@ private:
   void rrip_insert(Slice &sl, uint32_t set, uint32_t way);
   static void merge_line_bytes(LineData &dst, const LineData &src, uint64_t strb);
 
-  void resolve_slice_op(Slice &sl, PipeEnt &op);
+  void resolve_slice_op(Slice &sl, PipeEnt &op, bool &next_tag_wr_busy, bool &next_data_rd_hold,
+                        EvState &next_ev_st, uint8_t &next_ev_vqd_slot);
   void step_slice_s0(Slice &sl);
   void step_slice_pipes(Slice &sl);
   void step_upstream_ingress();
   void step_upstream_egress();
   void step_downstream();
+  DnArCur snap_dn_ar_{};
+  DnWrCur snap_dn_wr_{};
 };
 
 } // namespace axi_interconnect
