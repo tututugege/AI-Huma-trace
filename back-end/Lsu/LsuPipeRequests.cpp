@@ -205,9 +205,8 @@ void RealLsu::drain_countdown(uint32_t n, bool *rdy) {
     if (!(s.cmt && !s.done && !s.mmw)) continue;
     if (pcur.stq[j].iss) continue;  // in flight, or answered this cycle: re-send earliest next cycle
     if (s.suppress) { std::fprintf(stderr, "[LSU_PIPE] committed suppress store not done (unreachable)\n"); std::abort(); }
-    const uint32_t rw_seen = (pw.st_fullwake >> j & 1) ? pw.st_rwpre[j] : s.rwait;  // G
     if (s.rwait > 0) s.rwait--;
-    rdy[rank] = rw_seen <= 1;
+    rdy[rank] = pcur.stq[j].rwait <= 1;  // pure registered rwait (decouples DCache store resp/fill from lp_wbuf)
   }
 }
 

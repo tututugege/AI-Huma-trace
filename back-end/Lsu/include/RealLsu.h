@@ -180,7 +180,8 @@ private:
     uint64_t trn = 0;       // flagged violators (LDQ bit mask)
     uint64_t fb_v = 0;      // flagged confidence feedbacks (LDQ bit mask)
     uint64_t fb_hit = 0;    // 1 = true overlap (+3), 0 = false wait (-1)
-    PendWr pend_wr{};       // staged update written at next cycle's cal() (matches lp_mdp.sv always_ff)
+    PendWr pend_wr{};       // stage-1 picked update (selected in cal)
+    PendWr pend_wr2{};      // stage-2 registered update written to ssit_ld/st (matches lp_mdp.sv upd_*_q)
 
     void reset() {
       *this = {};
@@ -189,8 +190,8 @@ private:
       return static_cast<uint16_t>(((pc >> SLOT_SHIFT) ^ (pc >> (SLOT_SHIFT + kBits))) & (kN - 1u));
     }
     void apply_pending() {
-      if (pend_wr.kind == PendKind::TRAIN) {
-        const uint16_t lx = pend_wr.l_ix, sx = pend_wr.s_ix;
+      if (pend_wr2.kind == PendKind::TRAIN) {
+        const uint16_t lx = pend_wr2.l_ix, sx = pend_wr2.s_ix;
         const bool lv = ssit_ld_v[lx], sv = ssit_st_v[sx];
         const uint8_t old_conf = lv ? ssit_ld_conf[lx] : uint8_t(0);
         uint8_t id = 0;
@@ -207,14 +208,15 @@ private:
         ssit_ld_conf[lx] = static_cast<uint8_t>(std::min<unsigned>(kConfMax, unsigned(old_conf) + kConfInc));
         ssit_st_v[sx] = true;
         ssit_st_id[sx] = id;
-      } else if (pend_wr.kind == PendKind::FB) {
-        const uint16_t lx = pend_wr.l_ix;
+      } else if (pend_wr2.kind == PendKind::FB) {
+        const uint16_t lx = pend_wr2.l_ix;
         if (ssit_ld_v[lx]) {
           uint8_t &c = ssit_ld_conf[lx];
-          if (pend_wr.hit) c = static_cast<uint8_t>(std::min<unsigned>(kConfMax, unsigned(c) + kConfHit));
+          if (pend_wr2.hit) c = static_cast<uint8_t>(std::min<unsigned>(kConfMax, unsigned(c) + kConfHit));
           else c = static_cast<uint8_t>(c > kConfDec ? c - kConfDec : 0u);
         }
       }
+      pend_wr2 = pend_wr;
       pend_wr = {};
     }
     void set_fb(int ldq_idx, bool hit) {

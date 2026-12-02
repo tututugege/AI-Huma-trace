@@ -510,7 +510,7 @@ void RealLsu::lsu2exe() {
   int wp_idx[lp::NWBP] = {};
   for (int i = 0; i < LDQ_SIZE && wp_n < lp::NWBP; i++) {
     if (pnxt.ldq[i].st != L_WBP) continue;
-    if (pcur.ldq[i].st != L_WBP && pw.mmio_ld != i) continue;  // F / FM: registered WBP bits (and this cycle's MMIO answer)
+    if (pcur.ldq[i].st != L_WBP) continue;  // F: purely registered WBP bits (MMIO response writes back next cycle)
     const int p = find_free_ld_port();
     if (p < 0) break;
     busy[p] = true;
