@@ -43,11 +43,11 @@ inline void fp_trap(ExuInst &inst);
 inline void resolve_branch(ExuInst &inst);
 
 // Variable latency of the Radix-16 (dual Radix-4, 4 bits/cycle) early-out integer divider:
-//   - divisor == 0 or |dividend| < |divisor|: 2 cycles (accept computes special result, next cycle wakes & blocks port 1 ALU, then wb)
-//   - otherwise: diff = clz(|divisor|) - clz(|dividend|) in 0..63 (0..31 for *W), iters = (diff >> 2) + 1 in 1..16, latency = 1 + iters (2..17).
+//   - divisor == 0 or |dividend| < |divisor| or 1..4 quotient bits: 3 cycles (wb_in2 pure FF -> min latency 3)
+//   - otherwise: diff = clz(|divisor|) - clz(|dividend|) in 0..63 (0..31 for *W), iters = (diff >> 2) + 1 in 1..16, latency = 1 + max(2, iters) (3..17).
 inline int div_radix16_latency(const ExuInst &inst) {
   const tb::Fact *f = tbhook::fact_by_rob(inst->rob_idx);
-  if (!f) return 2;
+  if (!f) return 3;
   const uint64_t r1 = (inst->src1_en && inst->src1_preg < TAG_NUM && msd::live(inst->src1_preg))
                         ? static_cast<uint64_t>(msd::view(inst->src1_preg).v) : static_cast<uint64_t>(f->rs1_value);
   const uint64_t r2 = (inst->src2_en && inst->src2_preg < TAG_NUM && msd::live(inst->src2_preg))
@@ -69,9 +69,10 @@ inline int div_radix16_latency(const ExuInst &inst) {
     a_mag = is_signed ? (as < 0 ? (0ull - au) : au) : au;
     b_mag = is_signed ? (bs < 0 ? (0ull - bu) : bu) : bu;
   }
-  if (b_mag == 0 || a_mag < b_mag) return 2;
+  if (b_mag == 0 || a_mag < b_mag) return 3;
   const int diff = __builtin_clzll(b_mag) - __builtin_clzll(a_mag);
-  return 1 + ((diff >> 2) + 1);
+  const int iters = (diff >> 2) + 1;
+  return 1 + (iters < 2 ? 2 : iters);
 }
 
 // Latency of an iterative unit: Radix-16 early-out divider (2..17 cycles), FP divide / square root unit its S / D latency.

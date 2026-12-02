@@ -219,14 +219,25 @@ void RealLsu::dcache_load_responses() {
 
 // a: the direct completions go through the L3 register (written back in the next cycle)
 void RealLsu::l3_register() {
+  // Apply previous cycle's registered L1D hit confidence predictor training (+1 / -1) in port order
+  for (int i = 0; i < LD; i++) {
+    if (!pcur_.l1_train[i].v) continue;
+    uint8_t &cnt = pnxt.l1_hit_pred[pcur_.l1_train[i].pc8];
+    if (pcur_.l1_train[i].hit) {
+      if (cnt < 3) cnt++;
+    } else {
+      if (cnt > 0) cnt--;
+    }
+  }
   // a: the direct completions go through the L3 register (written back in the next cycle)
   for (int i = 0; i < LD; i++) {
+    pnxt.l1_train[i] = {};
     const bool hit_direct = pw.wbd_v[i] && pw.wbd_ldq[i] == pw.spec_ldq[i] && pcur_.l12[i].tlb == 0;
     if (pw.spec_w[i] && !hit_direct) {
       pnxt.cn[i].v = 1;
       pnxt.cn[i].preg = pw.spec_preg[i];
     }
-    {  // Train 256x2b L1D hit confidence predictor (+1 / -1) on non-replay, non-dcblk L1 passes
+    {  // Capture L1D hit confidence predictor training for next cycle (+1 / -1) on non-replay, non-dcblk L1 passes
       const PL12 &sl = pcur_.l12[i];
       if (sl.v && !sl.replay && !sl.dcblk) {
         const PLdq &e = pnxt.ldq[sl.ldq];
@@ -235,12 +246,9 @@ void RealLsu::l3_register() {
             !(in.dec_bcast->mispred && is_younger_rob(e.uop().rob_idx, e.uop().rob_flag,
                                                       in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
           const bool direct_ok = pw.wbd_v[i] && pw.wbd_ldq[i] == sl.ldq && sl.tlb == 0;
-          uint8_t &cnt = pnxt.l1_hit_pred[(e.pc() >> 1) & 0xFFu];
-          if (direct_ok) {
-            if (cnt < 3) cnt++;
-          } else {
-            if (cnt > 0) cnt--;
-          }
+          pnxt.l1_train[i].v = 1;
+          pnxt.l1_train[i].hit = direct_ok ? 1 : 0;
+          pnxt.l1_train[i].pc8 = (e.pc() >> 1) & 0xFFu;
         }
       }
     }
