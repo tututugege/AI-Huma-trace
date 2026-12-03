@@ -84,10 +84,12 @@ DecodedInst decode_inst(uint32_t inst) {
     set(true, true, false, ADD);
     r.imm = immI(inst);
     break;
-  case number_8_opcode_add:  // register-register ALU ops (Zba/Zbb/Zbc/Zbs too); funct7 == 1 is M: mul/div
-    set(true, true, true, f7 == 1 ? ((f3 & 0b100) ? DIV : MUL) : ADD);
+  case number_8_opcode_add: {  // register-register ALU ops (Zba/Zbb/Zbs); funct7 == 1 is M: mul/div; Zbc clmul* -> MUL
+    const bool is_clmul = (f7 == 0x05) && (f3 >= 1 && f3 <= 3);
+    set(true, true, true, (f7 == 1) ? ((f3 & 0b100) ? DIV : MUL) : (is_clmul ? MUL : ADD));
     r.src2_is_imm = false;
     break;
+  }
   case 0b0011011:  // OP-IMM-32: addiw, slliw, srliw, sraiw, slli.uw, clzw, ctzw, cpopw, roriw (rv64)
     set(true, true, false, ADD);
     r.imm = immI(inst);
