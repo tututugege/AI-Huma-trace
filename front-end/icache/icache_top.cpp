@@ -25,6 +25,27 @@ static_assert(ICACHE_LINE_SIZE <= axi_interconnect::MAX_READ_TRANSACTION_BYTES, 
 
 namespace {
 constexpr int kLineSlots = ICACHE_LINE_SIZE / SLOT_BYTES;
+inline void l0_plru_touch(uint8_t *plru, int cap, int slot) {
+  int node = 0, lo = 0, hi = cap;
+  while (hi - lo > 1) {
+    const int mid = (lo + hi) / 2;
+    const bool right = slot >= mid;
+    plru[node] = right ? 0 : 1;
+    node = 2 * node + (right ? 2 : 1);
+    if (right) lo = mid; else hi = mid;
+  }
+}
+inline int l0_plru_victim(const bool *valid, const uint8_t *plru, int cap) {
+  for (int i = 0; i < cap; ++i) if (!valid[i]) return i;
+  int node = 0, lo = 0, hi = cap;
+  while (hi - lo > 1) {
+    const int mid = (lo + hi) / 2;
+    const bool right = plru[node] != 0;
+    node = 2 * node + (right ? 2 : 1);
+    if (right) lo = mid; else hi = mid;
+  }
+  return lo;
+}
 inline void snapshot_icache_line(uint32_t paddr, uint32_t *dst) {
   const uint32_t base = paddr & ~uint32_t(ICACHE_LINE_SIZE - 1u);
   // Committed memory only: uncommitted speculative ROB stores never reach L1D/L2/L3/DDR (matching RTL icache_arr).
@@ -209,18 +230,75 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
     itlb_walk_resp_buf_.resp = ptw_r_q_;
     itlb_walk_req_buf_ = {};
   }
-  {   // a fence.i / sfence flushes the ITLB, a refetch drops its walk, else the fetch's request (if any) is translated
+  {   // 8-entry PLRU L0 ITLB (0-cycle hit, 1-cycle miss to 64-entry L1 ITLB; bare/M-mode bypassed)
     const bool translate = !ci->refetch && mod_.io.out.mmu_req_valid;
     if (translate && edge_.kill_step) { fatal("[icache_top] ERROR: the invalidate step (K) uses the ITLB\n"); }
-    if (ci->itlb_flush || ci->refetch || translate) {
-      const TlbMmu::Req req{true, static_cast<pc_t>(mod_.io.out.mmu_req_vtag) << 12, 0};
-      TlbMmu::Resp resp;
-      itlb.comb(ci->itlb_flush, ci->refetch, &req, &resp, translate ? 1 : 0);
-      if (translate) {
-        itlb_invoked = true;
-        itlb_ret = resp.result;
-        if (itlb_ret == TlbMmu::Result::OK) { hin.ppn_valid = true; hin.ppn = resp.paddr >> 12; }
-        else if (itlb_ret == TlbMmu::Result::FAULT) { hin.ppn_valid = true; hin.page_fault = true; }
+    if (!edge_.kill_step) {
+      const CsrStatusIO &cs = csr_state().status;
+      const uint64_t cur_satp = static_cast<uint64_t>(cs.satp);
+      const uint8_t cur_priv = static_cast<uint8_t>(cs.privilege & 0x3u);
+      const bool sv_en = ((cur_satp >> 60) == 8u) && (cur_priv != 3u);
+      const bool ctx_match = (cur_satp == l0_satp_q_) && (cur_priv == l0_priv_q_);
+      l0_d_valid_ = true;
+      l0_satp_d_ = cur_satp;
+      l0_priv_d_ = cur_priv;
+      l0_clear_d_ = ci->itlb_flush || !ctx_match;
+      l0_install_d_ = false;
+      l0_hit_slot_d_ = -1;
+      l0_fault_v_d_ = (ci->itlb_flush || ci->refetch || !ctx_match) ? false : l0_fault_v_q_;
+      l0_fault_vtag_d_ = l0_fault_vtag_q_;
+      if (!sv_en) {
+        if (ci->itlb_flush || ci->refetch || translate) {
+          const TlbMmu::Req req{true, static_cast<pc_t>(mod_.io.out.mmu_req_vtag) << 12, 0};
+          TlbMmu::Resp resp;
+          itlb.comb(ci->itlb_flush, ci->refetch, &req, &resp, translate ? 1 : 0);
+          if (translate) {
+            itlb_invoked = true;
+            itlb_ret = resp.result;
+            if (itlb_ret == TlbMmu::Result::OK) { hin.ppn_valid = true; hin.ppn = resp.paddr >> 12; }
+            else if (itlb_ret == TlbMmu::Result::FAULT) { hin.ppn_valid = true; hin.page_fault = true; }
+          }
+        }
+      } else if (translate) {
+        const uint64_t vtag = static_cast<uint64_t>(mod_.io.out.mmu_req_vtag);
+        int hit_slot = -1;
+        if (!l0_clear_d_) {
+          for (int i = 0; i < kL0ItlbEntries; ++i) {
+            if (l0_v_q_[i] && l0_vtag_q_[i] == vtag) { hit_slot = i; break; }
+          }
+        }
+        if (hit_slot >= 0) {
+          l0_hit_slot_d_ = hit_slot;
+          hin.ppn_valid = true;
+          hin.ppn = l0_ppn_q_[hit_slot];
+          itlb_invoked = true;
+          itlb_ret = TlbMmu::Result::OK;
+        } else if (!l0_clear_d_ && l0_fault_v_q_ && l0_fault_vtag_q_ == vtag) {
+          hin.ppn_valid = true;
+          hin.page_fault = true;
+          l0_fault_v_d_ = false;
+          itlb_invoked = true;
+          itlb_ret = TlbMmu::Result::FAULT;
+        } else {
+          // L0 miss: look up 64-entry L1 ITLB this cycle; stall fetch 1 cycle and refill L0 at posedge.
+          const TlbMmu::Req req{true, static_cast<pc_t>(vtag) << 12, 0};
+          TlbMmu::Resp resp;
+          itlb.comb(ci->itlb_flush, ci->refetch, &req, &resp, 1);
+          itlb_invoked = true;
+          itlb_ret = TlbMmu::Result::RETRY;
+          if (resp.result == TlbMmu::Result::OK) {
+            l0_install_d_ = true;
+            l0_install_vtag_d_ = vtag;
+            l0_install_ppn_d_ = resp.paddr >> 12;
+          } else if (resp.result == TlbMmu::Result::FAULT) {
+            l0_fault_v_d_ = true;
+            l0_fault_vtag_d_ = vtag;
+          }
+        }
+      } else if (ci->itlb_flush || ci->refetch) {
+        const TlbMmu::Req req{true, static_cast<pc_t>(mod_.io.out.mmu_req_vtag) << 12, 0};
+        TlbMmu::Resp resp;
+        itlb.comb(ci->itlb_flush, ci->refetch, &req, &resp, 0);
       }
     }
   }
@@ -474,10 +552,38 @@ void ICacheTop::seq() {
     fdip_pair_miss_en_q_ = false; fdip_pair_miss_va_q_ = 0;
     fdip_dc_req_v_ = false; fdip_dc_req_addr_ = 0;
     ptw_r_v_q_ = false; ptw_r_q_ = {};
+    for (int i = 0; i < kL0ItlbEntries; ++i) { l0_v_q_[i] = false; l0_vtag_q_[i] = 0; l0_ppn_q_[i] = 0; l0_plru_q_[i] = 0; }
+    l0_satp_q_ = 0; l0_priv_q_ = 0;
+    l0_fault_v_q_ = false; l0_fault_vtag_q_ = 0;
+    l0_d_valid_ = l0_clear_d_ = l0_install_d_ = false; l0_hit_slot_d_ = -1;
   } else {
     mod_.seq();
     ptw_r_v_q_ = ptw_r_v_d_;
     if (ptw_take_d_) ptw_r_q_ = ptw_r_d_;
+    if (l0_d_valid_) {
+      l0_satp_q_ = l0_satp_d_;
+      l0_priv_q_ = l0_priv_d_;
+      if (l0_clear_d_) {
+        for (int i = 0; i < kL0ItlbEntries; ++i) { l0_v_q_[i] = false; l0_plru_q_[i] = 0; }
+      }
+      if (l0_hit_slot_d_ >= 0) {
+        l0_plru_touch(l0_plru_q_, kL0ItlbEntries, l0_hit_slot_d_);
+      }
+      if (l0_install_d_) {
+        int slot = -1;
+        for (int i = 0; i < kL0ItlbEntries; ++i) {
+          if (l0_v_q_[i] && l0_vtag_q_[i] == l0_install_vtag_d_) { slot = i; break; }
+        }
+        if (slot < 0) slot = l0_plru_victim(l0_v_q_, l0_plru_q_, kL0ItlbEntries);
+        l0_v_q_[slot] = true;
+        l0_vtag_q_[slot] = l0_install_vtag_d_;
+        l0_ppn_q_[slot] = l0_install_ppn_d_;
+        l0_plru_touch(l0_plru_q_, kL0ItlbEntries, slot);
+      }
+      l0_fault_v_q_ = l0_fault_v_d_;
+      l0_fault_vtag_q_ = l0_fault_vtag_d_;
+      l0_d_valid_ = false;
+    }
   }
   itlb.seq();   // (the kill step does not use the ITLB: a second seq would be a no-op)
   bool demand_tw_we = false;

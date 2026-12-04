@@ -43,7 +43,11 @@ void MSHR::init()
 }
 void MSHR::comb_outputs_dcache()
 {   
-    out.mshr2dcache->free = dse_free(g_dse.mshr, d.mshr_count);
+    int pipe_resv = 0;
+    for (int p = 0; p < LSU_LDU_COUNT + LSU_STA_COUNT; p++) {
+        if (d.pipe_req[p].valid) pipe_resv++;
+    }
+    out.mshr2dcache->free = dse_free(g_dse.mshr, (int)d.mshr_count + pipe_resv);
     out.mshr2dcache->release_event = nofill_released;
 
     for(int i=0;i<LSU_LDU_COUNT + LSU_STA_COUNT;i++){
@@ -66,12 +70,36 @@ void MSHR::comb_outputs_dcache()
                     break;
                 }
             }
+            if (!hit) {
+                for (int p = 0; p < LSU_LDU_COUNT + LSU_STA_COUNT; p++) {
+                    if (!d.pipe_req[p].valid) continue;
+                    const AddrFields pf = decode(d.pipe_req[p].addr);
+                    if (get_addr(pf.set_idx, pf.tag, 0) == find_addr) {
+                        hit = true;
+                        if (d.pipe_req[p].is_prefetch && !in.s1_q->find_req[i].is_prefetch) {
+                            d.pipe_req[p].is_prefetch = false;
+                            d.pipe_req[p].no_fill = false;
+                            g_pf_stats.late++;
+                        }
+                        break;
+                    }
+                }
+            }
         }
         out.mshr2dcache->find_resp[i].valid = hit;
         out.mshr2dcache->find_resp[i].hit = hit;
     }
 
-    if(d.axi_resp_hold_valid){
+    bool pipe_match_hold = false;
+    if (d.axi_resp_hold_valid) {
+        const MSHREntry &eh = d.mshr_entries[d.axi_resp_hold_id];
+        for (int p = 0; p < LSU_LDU_COUNT + LSU_STA_COUNT; p++) {
+            if (!d.pipe_req[p].valid) continue;
+            const AddrFields pf = decode(d.pipe_req[p].addr);
+            if (get_addr(pf.set_idx, pf.tag, 0) == eh.addr) { pipe_match_hold = true; break; }
+        }
+    }
+    if(d.axi_resp_hold_valid && !pipe_match_hold){
         out.mshr2dcache->fill_req.valid = true;
         const MSHREntry &e = d.mshr_entries[d.axi_resp_hold_id];
         out.mshr2dcache->fill_req.id = d.axi_resp_hold_id;
@@ -144,9 +172,15 @@ void MSHR::comb_inputs_dcache()
         }
     }
 
+    MSHRReq req_src[LSU_LDU_COUNT + LSU_STA_COUNT];
+    for (int i = 0; i < LSU_LDU_COUNT + LSU_STA_COUNT; i++) {
+        req_src[i] = d.pipe_req[i];
+        d.pipe_req[i] = in.dcache2mshr->mshr_req[i];
+    }
+
     for(int i=0;i<LSU_LDU_COUNT + LSU_STA_COUNT;i++){
-        if(in.dcache2mshr->mshr_req[i].valid){
-            const AddrFields f = decode(in.dcache2mshr->mshr_req[i].addr);
+        if(req_src[i].valid){
+            const AddrFields f = decode(req_src[i].addr);
             const uint32_t line_addr = get_addr(f.set_idx, f.tag, 0);
 
             int entry_idx = find_entry_idx(d, line_addr);
@@ -160,12 +194,12 @@ void MSHR::comb_inputs_dcache()
                         d.mshr_entries[j].addr = line_addr;
                         clear_store_merge(d.mshr_entries[j]);
                         d.mshr_entries[j].lsu_origin =
-                            in.dcache2mshr->mshr_req[i].lsu_origin;
+                            req_src[i].lsu_origin;
                         d.mshr_entries[j].is_prefetch =
-                            in.dcache2mshr->mshr_req[i].is_prefetch;
-                        d.mshr_entries[j].no_fill = in.dcache2mshr->mshr_req[i].no_fill;
-                        d.mshr_entries[j].pc_hash = in.dcache2mshr->mshr_req[i].pc_hash;
-                        if (in.dcache2mshr->mshr_req[i].is_prefetch) g_pf_stats.issued++;
+                            req_src[i].is_prefetch;
+                        d.mshr_entries[j].no_fill = req_src[i].no_fill;
+                        d.mshr_entries[j].pc_hash = req_src[i].pc_hash;
+                        if (req_src[i].is_prefetch) g_pf_stats.issued++;
                         d.mshr_count = d.mshr_count + 1;
                         break;
                     }
@@ -173,13 +207,13 @@ void MSHR::comb_inputs_dcache()
             }
 
             if (entry_idx >= 0) {
-                if (d.mshr_entries[entry_idx].is_prefetch && !in.dcache2mshr->mshr_req[i].is_prefetch) {
+                if (d.mshr_entries[entry_idx].is_prefetch && !req_src[i].is_prefetch) {
                     d.mshr_entries[entry_idx].is_prefetch = false;  // a demand request caught up with the prefetch
                     d.mshr_entries[entry_idx].no_fill = false;      // ... and now it fills the L1D like a demand miss
                     g_pf_stats.late++;
                 }
                 merge_store_into_entry(d.mshr_entries[entry_idx],
-                                       in.dcache2mshr->mshr_req[i]);
+                                       req_src[i]);
             }
         }
     }

@@ -103,6 +103,27 @@ private:
   bool ptw_r_v_q_ = false, ptw_r_v_d_ = false, ptw_take_d_ = false;
   PtwWalkResp ptw_r_q_{}, ptw_r_d_{};
 
+  // 8-entry PLRU L0 ITLB (matches icache_itlb.sv L0_ENTRIES=8: 0-cycle hit, 1-cycle miss to L1 ITLB)
+  static constexpr int kL0ItlbEntries = 8;
+  bool l0_v_q_[kL0ItlbEntries] = {};
+  uint64_t l0_vtag_q_[kL0ItlbEntries] = {};
+  uint32_t l0_ppn_q_[kL0ItlbEntries] = {};
+  uint8_t l0_plru_q_[kL0ItlbEntries] = {};
+  uint64_t l0_satp_q_ = 0;
+  uint8_t l0_priv_q_ = 0;
+  bool l0_fault_v_q_ = false;
+  uint64_t l0_fault_vtag_q_ = 0;
+  bool l0_d_valid_ = false;
+  bool l0_clear_d_ = false;
+  bool l0_install_d_ = false;
+  uint64_t l0_install_vtag_d_ = 0;
+  uint32_t l0_install_ppn_d_ = 0;
+  int l0_hit_slot_d_ = -1;
+  uint64_t l0_satp_d_ = 0;
+  uint8_t l0_priv_d_ = 0;
+  bool l0_fault_v_d_ = false;
+  uint64_t l0_fault_vtag_d_ = 0;
+
   using TagTable = GenericTable<ICACHE_SET_NUM, ICACHE_WAY_NUM, ICACHE_TAG_BITS>;
   using ValidTable = GenericTable<ICACHE_SET_NUM, ICACHE_WAY_NUM, 1>;
   icache_module_n::ICache mod_;   // the I-cache module (rtl/frontend/icache/icache_ctl.sv)
