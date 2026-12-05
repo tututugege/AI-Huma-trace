@@ -398,9 +398,27 @@ class BertiHw {
   uint8_t pfl_ptr = 0;
   TrnEv trnq[TRNQ_N];
   int trnq_n = 0;
+  struct HistStage1 {
+    bool v = false;
+    uint32_t pc = 0;
+    uint16_t ok = 0;
+    int8_t d[HWAYS] = {};
+  };
+  struct TabStage1a {
+    bool v = false;
+    uint32_t pc = 0;
+    int upd_idx = 0;
+    uint8_t old_lru = 0;
+    uint8_t cnt = 0;
+    Dl cur_dl[DDELTAS];
+    uint16_t uniq = 0;
+    int8_t d[HWAYS] = {};
+  };
   SrchEv srchq[SRCHQ_N];
   int srchq_n = 0;
+  HistStage1 hist1_pipe;
   SrchRes srch_pipe;
+  TabStage1a tab1a_pipe;
   TabStage1 tab_pipe;
   Gen gen;
   int alloc_per_srch = 2;
@@ -456,13 +474,11 @@ class BertiHw {
     hptr[s] = (hptr[s] + 1) & (HWAYS - 1);
   }
 
-  SrchRes eval_hist(const SrchEv &ev) const {
-    SrchRes res;
-    res.v = true;
-    res.pc = ev.pc;
+  HistStage1 eval_hist_s1(const SrchEv &ev) const {
+    HistStage1 h1;
+    h1.v = true;
+    h1.pc = ev.pc;
     const int s = hset(ev.pc);
-    bool ok[HWAYS] = {};
-    int8_t dw[HWAYS] = {};
     for (int w = 0; w < HWAYS; w++) {
       const H &h = hist[s][w];
       if (!h.v || h.pc != ev.pc) continue;
@@ -470,26 +486,34 @@ class BertiHw {
       if (age >= (1u << 19) || age < ev.lat) continue;
       int32_t d = int32_t(ev.line - h.line);
       if (d == 0 || d >= 64 || d <= -64) continue;
-      ok[w] = true;
-      dw[w] = int8_t(d);
+      h1.ok |= uint16_t(1u << w);
+      h1.d[w] = int8_t(d);
     }
+    return h1;
+  }
+
+  SrchRes eval_hist_dedup(const HistStage1 &h1) const {
+    SrchRes res;
+    if (!h1.v) return res;
+    res.v = true;
+    res.pc = h1.pc;
     for (int w = 0; w < HWAYS; w++) {
-      res.d[w] = dw[w];
-      if (!ok[w]) continue;
+      res.d[w] = h1.d[w];
+      if (!((h1.ok >> w) & 1u)) continue;
       bool dup = false;
-      for (int j = 0; j < w; j++) if (ok[j] && dw[j] == dw[w]) dup = true;
+      for (int j = 0; j < w; j++) if (((h1.ok >> j) & 1u) && h1.d[j] == h1.d[w]) dup = true;
       if (!dup) res.uniq |= uint16_t(1u << w);
     }
     return res;
   }
 
-  TabStage1 eval_tab_s1(const SrchRes &res) const {
-    TabStage1 s1;
-    if (!res.v) return s1;
+  TabStage1a eval_tab_s1a(const SrchRes &res) const {
+    TabStage1a s1a;
+    if (!res.v) return s1a;
     const bool any_u = (res.uniq != 0);
     int e = -1;
     for (int i = 0; i < DPCS; i++) if (tab[i].v && tab[i].pc == res.pc) { e = i; break; }
-    if (e < 0 && !any_u) return s1;
+    if (e < 0 && !any_u) return s1a;
     bool hit_pc = (e >= 0);
     if (e < 0) {
       for (int i = 0; i < DPCS; i++) if (!tab[i].v) { e = i; break; }
@@ -498,28 +522,40 @@ class BertiHw {
         for (int i = 0; i < DPCS; i++) if (tab[i].lru == DPCS - 1) { e = i; break; }
       }
     }
-    s1.v = true;
-    s1.hit_pc = hit_pc;
-    s1.pc = res.pc;
-    s1.upd_idx = e;
-    s1.old_lru = hit_pc ? tab[e].lru : uint8_t(DPCS - 1);
-    s1.cnt = hit_pc ? tab[e].cnt : uint8_t(0);
+    s1a.v = true;
+    s1a.pc = res.pc;
+    s1a.upd_idx = e;
+    s1a.old_lru = hit_pc ? tab[e].lru : uint8_t(DPCS - 1);
+    s1a.cnt = hit_pc ? tab[e].cnt : uint8_t(0);
+    s1a.uniq = res.uniq;
+    for (int m = 0; m < DDELTAS; m++) s1a.cur_dl[m] = hit_pc ? tab[e].dl[m] : Dl{};
+    for (int w = 0; w < HWAYS; w++) s1a.d[w] = res.d[w];
+    return s1a;
+  }
 
+  TabStage1 eval_tab_s1b(const TabStage1a &s1a) const {
+    TabStage1 s1;
+    if (!s1a.v) return s1;
+    s1.v = true;
+    s1.pc = s1a.pc;
+    s1.upd_idx = s1a.upd_idx;
+    s1.old_lru = s1a.old_lru;
+    s1.cnt = s1a.cnt;
     bool matched_w[HWAYS] = {};
     for (int m = 0; m < DDELTAS; m++) {
-      s1.hit_dl[m] = hit_pc ? tab[e].dl[m] : Dl{};
+      s1.hit_dl[m] = s1a.cur_dl[m];
       if (!s1.hit_dl[m].v) continue;
       bool hit_m = false;
       for (int w = 0; w < HWAYS; w++) {
-        if (((res.uniq >> w) & 1u) && res.d[w] == s1.hit_dl[m].d) { hit_m = true; matched_w[w] = true; }
+        if (((s1a.uniq >> w) & 1u) && s1a.d[w] == s1.hit_dl[m].d) { hit_m = true; matched_w[w] = true; }
       }
       if (hit_m) s1.hit_dl[m].cov++;
     }
     int found = 0;
     for (int w = 0; w < HWAYS && found < alloc_per_srch; w++) {
-      if (!((res.uniq >> w) & 1u) || matched_w[w]) continue;
-      if (found == 0) { s1.unm0_any = true; s1.unm0_d = res.d[w]; }
-      else            { s1.unm1_any = true; s1.unm1_d = res.d[w]; }
+      if (!((s1a.uniq >> w) & 1u) || matched_w[w]) continue;
+      if (found == 0) { s1.unm0_any = true; s1.unm0_d = s1a.d[w]; }
+      else            { s1.unm1_any = true; s1.unm1_d = s1a.d[w]; }
       found++;
     }
     return s1;
@@ -769,26 +805,34 @@ class DataPrefetcher {
   // EXP-048 M3: hardware-faithful Berti (PF_KIND=4), 3-stage pipelined hist -> srch_pipe -> tab_s1 -> tab_pipe -> tab_s2
   // Pop srchq only when !srch_pipe.v (max 1 search in tab_s1/tab_s2, zero hazard/forwarding needed).
   void seq_berti_hw(bool pfi_en, uint32_t pfi_pline) {
-    // 1. Pop 1 pending search from srchq when !srch_pipe.v and run hist lookup -> next_srch
-    BertiHw::SrchRes next_srch;
-    if (!bertihw_.srch_pipe.v && bertihw_.srchq_n > 0) {
+    // 1. Hist stage 2 (16x16 dedup): hist1_pipe -> next_srch; stage 1: pop srchq -> next_hist1
+    BertiHw::SrchRes next_srch = bertihw_.eval_hist_dedup(bertihw_.hist1_pipe);
+    BertiHw::HistStage1 next_hist1;
+    if (!bertihw_.srch_pipe.v && !bertihw_.hist1_pipe.v && !bertihw_.tab1a_pipe.v && bertihw_.srchq_n > 0) {
       BertiHw::SrchEv ev = bertihw_.srchq[0];
       for (int i = 1; i < bertihw_.srchq_n; i++) bertihw_.srchq[i - 1] = bertihw_.srchq[i];
       bertihw_.srchq_n--;
-      next_srch = bertihw_.eval_hist(ev);
+      next_hist1 = bertihw_.eval_hist_s1(ev);
     }
-    // 1b. Tab stage 1 reads pre-update tab (guaranteed hazard-free since srch_pipe.v && tab_pipe.v never both 1)
-    BertiHw::TabStage1 next_tab = bertihw_.eval_tab_s1(bertihw_.srch_pipe);
-    // 2. Push 1 candidate to reqq (xans_q takes priority; gen steps same-page if free, or cross-page into g_pf_xq)
+    // 1b. Tab stage 1a (PC CAM + cur_dl read) & 1b (16x16 match + pick_k)
+    BertiHw::TabStage1a next_tab1a = bertihw_.eval_tab_s1a(bertihw_.srch_pipe);
+    BertiHw::TabStage1  next_tab   = bertihw_.eval_tab_s1b(bertihw_.tab1a_pipe);
+    // 2. Push previous cycle's registered gen output to reqq; generate next_push from xans_q / gen
+    if (push_r_v_) push_candidate(push_r_line_, push_r_llc_);
+    bool next_push_v = false, next_push_llc = false;
+    uint32_t next_push_line = 0;
     bool reqq_used = false;
     if (g_pf_xans_n > 0) {
-      push_candidate(g_pf_xans[0].line, g_pf_xans[0].llc);
+      next_push_v = true; next_push_line = g_pf_xans[0].line; next_push_llc = g_pf_xans[0].llc;
       for (int i = 1; i < g_pf_xans_n; i++) g_pf_xans[i - 1] = g_pf_xans[i];
       g_pf_xans_n--;
       reqq_used = true;
     }
     uint32_t gline = 0; bool gllc = false;
-    if (bertihw_.step_gen(reqq_used, gline, gllc) == 1) push_candidate(gline, gllc);
+    if (bertihw_.step_gen(reqq_used, gline, gllc) == 1) {
+      next_push_v = true; next_push_line = gline; next_push_llc = gllc;
+    }
+    push_r_v_ = next_push_v; push_r_line_ = next_push_line; push_r_llc_ = next_push_llc;
     // 3. Decoupled pfi/pfl/infl CAM lookups (matches dcache_pf_berti_hist.sv: no same-cycle pfi_en->fill->pf_hit bypass)
     const uint32_t fill_pline = (fill_in.paddr >> 6) & pf::wmask(PF_LINE_BITS);
     int pfi_fill_idx = -1;
@@ -858,10 +902,12 @@ class DataPrefetcher {
       }
     }
     if (pfl_rd_idx >= 0) bertihw_.pfl[pfl_rd_idx].v = false;
-    // 4b. Commit tab_pipe (stage 2) to tab, then advance tab_pipe and srch_pipe
+    // 4b. Commit tab_pipe (stage 2) to tab, then advance tab_pipe, tab1a_pipe, srch_pipe, and hist1_pipe
     bertihw_.commit_tab_s2(bertihw_.tab_pipe);
     bertihw_.tab_pipe = next_tab;
+    bertihw_.tab1a_pipe = next_tab1a;
     bertihw_.srch_pipe = next_srch;
+    bertihw_.hist1_pipe = next_hist1;
     // 5. Enqueue up to PF_TRAIN_PORTS new load miss/pf_hit events into trnq
     int taken = 0;
     for (int i = 0; i < LSU_LDU_COUNT && taken < PF_TRAIN_PORTS; i++) {
@@ -1040,6 +1086,9 @@ class DataPrefetcher {
   std::deque<uint32_t> bop_pend_;
   BertiPf berti_;
   BertiHw bertihw_;
+  bool push_r_v_ = false;
+  uint32_t push_r_line_ = 0;
+  bool push_r_llc_ = false;
   uint32_t brf_[256] = {};   // recently pushed lines + 1 (0 = empty)
   int brf_n_ = 0, brf_ptr_ = 0;
   uint64_t st_rfilt_ = 0;

@@ -83,7 +83,8 @@ void RealDcache::stage1() {
         !(same_fill_already_in_s2 && fill_write_.valid) &&
         !(hw_swb && fill_write_.valid);
     const bool fill_blocks_banks =
-        fillout_needs_snapshot || (hw_swb && fill_write_.valid);
+        hw_swb ? (in.mshr2dcache->fill_req.valid || q.s1s2.fill_write.valid)
+               : fillout_needs_snapshot;
 
     bool bank_valid[DCACHE_BANK_NUM] = {};
     uint32_t bank_line_id[DCACHE_BANK_NUM] = {};

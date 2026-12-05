@@ -91,18 +91,18 @@ void MSHR::comb_outputs_dcache()
     }
 
     bool pipe_match_hold = false;
-    if (d.axi_resp_hold_valid) {
-        const MSHREntry &eh = d.mshr_entries[d.axi_resp_hold_id];
+    if (q().axi_resp_hold_valid) {
+        const MSHREntry &eh = d.mshr_entries[q().axi_resp_hold_id];
         for (int p = 0; p < LSU_LDU_COUNT + LSU_STA_COUNT; p++) {
             if (!d.pipe_req[p].valid) continue;
             const AddrFields pf = decode(d.pipe_req[p].addr);
             if (get_addr(pf.set_idx, pf.tag, 0) == eh.addr) { pipe_match_hold = true; break; }
         }
     }
-    if(d.axi_resp_hold_valid && !pipe_match_hold){
+    if(q().axi_resp_hold_valid && !pipe_match_hold){
         out.mshr2dcache->fill_req.valid = true;
-        const MSHREntry &e = d.mshr_entries[d.axi_resp_hold_id];
-        out.mshr2dcache->fill_req.id = d.axi_resp_hold_id;
+        const MSHREntry &e = d.mshr_entries[q().axi_resp_hold_id];
+        out.mshr2dcache->fill_req.id = q().axi_resp_hold_id;
         out.mshr2dcache->fill_req.addr = e.addr;
         out.mshr2dcache->fill_req.dirty = e.merged_store_dirty;
         out.mshr2dcache->fill_req.lsu_origin = e.lsu_origin;
@@ -144,40 +144,13 @@ void MSHR::comb_outputs_axi()
 
 void MSHR::comb_inputs_dcache()
 {
-    if(in.dcache2mshr->fill_resp.done){
-        const uint8_t hold_id =
-            static_cast<uint8_t>(in.dcache2mshr->fill_resp.id);
-        const bool valid_id = hold_id < DCACHE_MSHR_ENTRIES;
-        const bool matches_hold =
-            valid_id && d.axi_resp_hold_valid &&
-            d.axi_resp_hold_id == hold_id;
-        const bool matches_entry =
-            valid_id && d.mshr_entries[hold_id].valid &&
-            d.mshr_entries[hold_id].issued;
-        if (matches_hold && matches_entry) {
-            const bool entry_was_valid = d.mshr_entries[hold_id].valid;
-            d.mshr_entries[hold_id].valid = false;
-            d.mshr_entries[hold_id].issued = false;
-            clear_store_merge(d.mshr_entries[hold_id]);
-            d.mshr_entries[hold_id].lsu_origin = false;
-            d.mshr_entries[hold_id].is_prefetch = false;
-            d.mshr_entries[hold_id].no_fill = false;
-            if (entry_was_valid && d.mshr_count > 0) {
-                d.mshr_count = d.mshr_count - 1;
-            }
-            if (d.axi_resp_hold_valid && d.axi_resp_hold_id == hold_id) {
-                d.axi_resp_hold_valid = false;
-                d.axi_resp_hold_id = 0;
-            }
-        }
-    }
-
     MSHRReq req_src[LSU_LDU_COUNT + LSU_STA_COUNT];
     for (int i = 0; i < LSU_LDU_COUNT + LSU_STA_COUNT; i++) {
         req_src[i] = d.pipe_req[i];
         d.pipe_req[i] = in.dcache2mshr->mshr_req[i];
     }
 
+    // Allocate/merge S3 pipe_req against pre-release valid_a (matches dcache_mshr.sv u_alloc(.ent_valid(valid_a)))
     for(int i=0;i<LSU_LDU_COUNT + LSU_STA_COUNT;i++){
         if(req_src[i].valid){
             const AddrFields f = decode(req_src[i].addr);
@@ -214,6 +187,34 @@ void MSHR::comb_inputs_dcache()
                 }
                 merge_store_into_entry(d.mshr_entries[entry_idx],
                                        req_src[i]);
+            }
+        }
+    }
+
+    if(in.dcache2mshr->fill_resp.done){
+        const uint8_t hold_id =
+            static_cast<uint8_t>(in.dcache2mshr->fill_resp.id);
+        const bool valid_id = hold_id < DCACHE_MSHR_ENTRIES;
+        const bool matches_hold =
+            valid_id && q().axi_resp_hold_valid &&
+            q().axi_resp_hold_id == hold_id;
+        const bool matches_entry =
+            valid_id && d.mshr_entries[hold_id].valid &&
+            d.mshr_entries[hold_id].issued;
+        if (matches_hold && matches_entry) {
+            const bool entry_was_valid = d.mshr_entries[hold_id].valid;
+            d.mshr_entries[hold_id].valid = false;
+            d.mshr_entries[hold_id].issued = false;
+            clear_store_merge(d.mshr_entries[hold_id]);
+            d.mshr_entries[hold_id].lsu_origin = false;
+            d.mshr_entries[hold_id].is_prefetch = false;
+            d.mshr_entries[hold_id].no_fill = false;
+            if (entry_was_valid && d.mshr_count > 0) {
+                d.mshr_count = d.mshr_count - 1;
+            }
+            if (d.axi_resp_hold_valid && d.axi_resp_hold_id == hold_id) {
+                d.axi_resp_hold_valid = false;
+                d.axi_resp_hold_id = 0;
             }
         }
     }
