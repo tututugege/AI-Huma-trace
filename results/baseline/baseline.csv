@@ -4,7 +4,7 @@ add-longlong.bin,0,0,1515
 atomic-boundary.bin,0,0,2055
 bit.bin,0,0,1744
 bitmanip-boundary.bin,0,0,2139
-bubble-sort.bin,0,0,4556
+bubble-sort.bin,0,0,4546
 crc32.bin,0,0,4351
 csr-alias-boundary.bin,0,0,2014
 dcache-conflict-writeback.bin,0,0,4660
@@ -24,7 +24,7 @@ goldbach.bin,0,0,2495
 if-else.bin,0,0,1443
 illegal-instruction-trap.bin,0,0,1493
 interrupt-vectored.bin,0,0,3643
-itt-dispatch.bin,0,0,153004
+itt-dispatch.bin,0,0,150340
 leap-year.bin,0,0,1849
 load-store-aligned.bin,0,0,1810
 matrix-mul.bin,0,0,2901
@@ -37,7 +37,7 @@ mov-c.bin,0,0,1330
 movsx.bin,0,0,1434
 mul-longlong.bin,0,0,1731
 pascal.bin,0,0,2310
-pf-stress.bin,0,0,407409
+pf-stress.bin,0,0,407367
 prime.bin,0,0,7139
 quick-sort.bin,0,0,4347
 recursion.bin,0,0,3223

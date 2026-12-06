@@ -1062,7 +1062,6 @@ struct BpuFtb {
   }
   void apply_commit_ftb_meta(const CommitPlan &p) {
     if (!p.valid) return;
-    mirror_ent_to_ftb0(p.ev.start, p.ftb1_ent, p.ev_has_taken);
     if (p.ftb1_wr) {
       ftb1_.wrb.insert(p.ftb1_s, p.ftb1_tag, p.ftb1_way, p.ftb1_ent);
       ftb1_.plru.touch(p.ftb1_s, p.ftb1_way);
