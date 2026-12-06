@@ -190,9 +190,15 @@ class BpuPipe {
     FtbEnt clr_t1_set[FTB_S1_W]{};
     // T0 -> T1 commit training register (bpu_ftb_brq.sv)
     TrainPipeEnt train_pipe{};
-    // T1 -> T2 ExTAGE / ITT update pipeline registers (bpu_ftb_arrays.sv)
+    // T1 -> T2 ExTAGE / ITT / uFTB write pipeline registers (bpu_ftb_arrays.sv)
     BpuFtb::TageUpdPipe tage_upd_q{};
     BpuFtb::IttUpdPipe itt_upd_q{};
+    struct UftbWrPipe {
+      bool valid = false;
+      pc_t base = 0;
+      FtbEnt ent{};
+      bool has_taken = false;
+    } uftb_wr_q{};
   };
 
   struct Txn {
@@ -795,13 +801,26 @@ class BpuPipe {
       st_.clr_t1_base = t.clr_rd_base;
       st_.clr_t1_pc = t.clr_rd_pc;
     }
+    if (st_.uftb_wr_q.valid) {
+      ftb_.mirror_ent_to_ftb0(st_.uftb_wr_q.base, st_.uftb_wr_q.ent, st_.uftb_wr_q.has_taken);
+    }
     if (t.cp.valid) ftb_.apply_commit_ftb_meta(t.cp);
-    else if (t.do_fast_ftb0) ftb_.mirror_ent_to_ftb0(t.fast_ftb0_base, t.fast_ftb0_ent, true);
     ftb_.apply_tage_itt_plans(t.t2_tage_wp, t.t2_itt_wp);
     if (t.do_ftb1_wr) ftb_.apply_ftb1_write(t.ftb1_wr.set, t.ftb1_wr.way, t.ftb1_wr.ent);
     if (t.do_clr_ftb0) ftb_.clear_false_branch_ftb0(t.clr_ftb0_base, t.clr_ftb0_pc);
     if (t.do_clr_wr) ftb_.apply_ftb1_clr_write(t.clr_wr_set, t.clr_wr_tg, t.clr_wr_way, t.clr_wr_ent);
     ftb_.ah_ex_tage_.try_rst(t.ah1_ex_tbl_busy);
+
+    st_.uftb_wr_q.valid = t.cp.valid || t.do_fast_ftb0;
+    if (t.cp.valid) {
+      st_.uftb_wr_q.base = t.cp.ev.start;
+      st_.uftb_wr_q.ent = t.cp.ftb1_ent;
+      st_.uftb_wr_q.has_taken = t.cp.ev_has_taken;
+    } else if (t.do_fast_ftb0) {
+      st_.uftb_wr_q.base = t.fast_ftb0_base;
+      st_.uftb_wr_q.ent = t.fast_ftb0_ent;
+      st_.uftb_wr_q.has_taken = true;
+    }
 
     st_.ftb1_wb = t.next_ftb1_wb;
     st_.clr_t1_v = t.next_clr_t1_v;

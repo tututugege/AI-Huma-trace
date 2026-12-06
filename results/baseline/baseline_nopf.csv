@@ -7,7 +7,7 @@ bitmanip-boundary.bin,0,0,2331
 bubble-sort.bin,0,0,4784
 crc32.bin,0,0,4372
 csr-alias-boundary.bin,0,0,2233
-dcache-conflict-writeback.bin,0,0,6227
+dcache-conflict-writeback.bin,0,0,5990
 dcache-mshr-pressure.bin,0,0,1803
 div.bin,0,0,2127
 dummy.bin,0,0,1165
@@ -24,13 +24,13 @@ goldbach.bin,0,0,2599
 if-else.bin,0,0,1543
 illegal-instruction-trap.bin,0,0,1585
 interrupt-vectored.bin,0,0,3724
-itt-dispatch.bin,0,0,152076
+itt-dispatch.bin,0,0,150783
 leap-year.bin,0,0,2237
 load-store-aligned.bin,0,0,1997
 matrix-mul.bin,0,0,3666
 max.bin,0,0,2308
 memory-boundary.bin,0,0,1725
-memory-stress-small.bin,0,0,234078
+memory-stress-small.bin,0,0,234290
 mersenne.bin,0,0,1923
 min3.bin,0,0,2488
 mov-c.bin,0,0,1419
