@@ -716,8 +716,23 @@ void ICacheTop::enqueue_fdip(const pc_t *cand, int n, bool clear_all) {
   }
 }
 
-// ITLB lookup without side effects (read-only CAM peek).
+// ITLB lookup without side effects (read-only 8-entry L0 ITLB peek under Sv39; bare/M-mode identity).
 bool ICacheTop::peek_translate(pc_t v_addr, uint32_t &p_addr) {
+  const CsrStatusIO &cs = csr_state().status;
+  const uint64_t cur_satp = static_cast<uint64_t>(cs.satp);
+  const uint8_t cur_priv = static_cast<uint8_t>(cs.privilege & 0x3u);
+  const bool sv_en = ((cur_satp >> 60) == 8u) && (cur_priv != 3u);
+  if (sv_en) {
+    if (l0_clear_d_) return false;
+    const uint64_t vtag = static_cast<uint64_t>(v_addr) >> 12;
+    for (int i = 0; i < kL0ItlbEntries; ++i) {
+      if (l0_v_q_[i] && l0_vtag_q_[i] == vtag) {
+        p_addr = (l0_ppn_q_[i] << 12) | static_cast<uint32_t>(v_addr & 0xfffu);
+        return true;
+      }
+    }
+    return false;
+  }
   return itlb.peek_translate(p_addr, v_addr, 0);
 }
 
