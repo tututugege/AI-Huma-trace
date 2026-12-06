@@ -161,7 +161,7 @@ static_assert(COMMIT_WIDTH > 0, "COMMIT_WIDTH must be positive");
 
 // FIFO sizes (Unified FTQ-64 replaces fetch_addr_fifo, PTAB, and front2back_fifo)
 #ifndef INSTRUCTION_FIFO_SIZE
-#define INSTRUCTION_FIFO_SIZE 16
+#define INSTRUCTION_FIFO_SIZE 4
 #endif
 
 #endif
