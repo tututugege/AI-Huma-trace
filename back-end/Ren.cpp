@@ -49,15 +49,19 @@ void Ren::comb_rename() {
   int next[2] = {q.x.head, q.f.head};
   int log_left = ROB_NUM - q.ren_log_used;
   bool stall = q.walk_active;
+  bool stall_rob = false, stall_preg = false;
   for (int i = 0; i < DECODE_WIDTH; i++) {
     alloc_reg_[i] = 0;
     elim_[i] = false;
     out.ren2dis.valid[i] = false;
     if (!q.inst_valid[i]) continue;
-    if (!stall && log_left > 0) {
-      log_left--;
-    } else {
-      stall = true;
+    if (!stall) {
+      if (log_left > 0) {
+        log_left--;
+      } else {
+        stall = true;
+        stall_rob = true;
+      }
     }
     const Uop &u = q.inst_r[i];
     if (is_move_shape(u) && elim_refs_ok(i)) {
@@ -67,17 +71,21 @@ void Ren::comb_rename() {
       out.ren2dis.valid[i] = !stall;
     } else {
       const int fp = u->dest_fp ? 1 : 0;
-      if (!stall && left[fp] > 0) {
-        alloc_reg_[i] = fp ? q.f.free_list[next[1]] : q.x.free_list[next[0]];
-        next[fp] = (next[fp] + 1) % (fp ? FPRF_NUM : PRF_NUM);
-        left[fp]--;
-        out.ren2dis.valid[i] = true;
-      } else {
-        stall = true;
+      if (!stall) {
+        if (left[fp] > 0) {
+          alloc_reg_[i] = fp ? q.f.free_list[next[1]] : q.x.free_list[next[0]];
+          next[fp] = (next[fp] + 1) % (fp ? FPRF_NUM : PRF_NUM);
+          left[fp]--;
+          out.ren2dis.valid[i] = true;
+        } else {
+          stall = true;
+          stall_preg = true;
+        }
       }
     }
   }
-  g_pmu_back.ren_no_preg = stall && !q.walk_active;
+  g_pmu_back.ren_rob_full = stall_rob;
+  g_pmu_back.ren_no_preg = stall_preg;
 
   wire<PRF_IDX_WIDTH> dest_of[DECODE_WIDTH];  // final destination tag of each slot (an eliminated move: its source)
   for (int i = 0; i < DECODE_WIDTH; i++) {
