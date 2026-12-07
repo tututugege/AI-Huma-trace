@@ -42,9 +42,9 @@ def load_events(path):
 
 
 def ren_stall(e):
-    """Empty dispatch slots while rename/IDU wait for a physical register / branch tag (Backend Bound)."""
+    """Empty dispatch slots while rename/IDU wait for a physical register / RenLog(ROB) / branch tag (Backend Bound)."""
     if "SLOT_REN_NOPREG" in e:
-        return e["SLOT_REN_NOPREG"] + e.get("SLOT_IDU_NOBRTAG", 0), False
+        return e["SLOT_REN_NOPREG"] + e.get("SLOT_REN_ROBFULL", 0) + e.get("SLOT_IDU_NOBRTAG", 0), False
     return e.get("SLOT_FE_OTHER_NOPREG", 0) + e.get("SLOT_FE_OTHER_NOBRTAG", 0), True
 
 
@@ -56,6 +56,7 @@ def check_identities(e):
             e["SLOT_FE_RECOV_MISPRED"]
             + e["SLOT_FE_RECOV_FLUSH"]
             + e["SLOT_REN_NOPREG"]
+            + e.get("SLOT_REN_ROBFULL", 0)
             + e.get("SLOT_IDU_NOBRTAG", 0)
             + e["SLOT_FE_ICACHE"]
             + e["SLOT_FE_ITLB"]
@@ -120,7 +121,7 @@ def compute_metrics(e):
         "Core": p(e["SLOT_BE_HEAD_CORE"] + e["SLOT_BE_HEAD_DONE"]),
         "noPR": p(e["SLOT_REN_NOPREG"] if not old else e.get("SLOT_FE_OTHER_NOPREG", 0.0)),
         "noBrTag": p(e.get("SLOT_IDU_NOBRTAG", 0.0) if not old else e.get("SLOT_FE_OTHER_NOBRTAG", 0.0)),
-        "ROB": p(e["SLOT_BE_ROB_FULL"]),
+        "ROB": p(e["SLOT_BE_ROB_FULL"] + e.get("SLOT_REN_ROBFULL", 0)),
         "IQ": p(e["SLOT_BE_IQ_FULL"]),
         "LDQ": p(e["SLOT_BE_LDQ_FULL"]),
         "STQ": p(e["SLOT_BE_STQ_FULL"]),

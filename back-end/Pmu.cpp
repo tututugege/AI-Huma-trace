@@ -73,7 +73,8 @@ void Pmu::accumulate() {
   if (iq_sub != cur.v[PMU_SLOT_BE_IQ_FULL]) identity_violations++;
   // the empty slots: recovery, rename / IDU stall, ICache, ITLB, other, each in exactly one
   if (cur.v[PMU_SLOT_FE_EMPTY] != cur.v[PMU_SLOT_FE_RECOV_MISPRED] + cur.v[PMU_SLOT_FE_RECOV_FLUSH] + cur.v[PMU_SLOT_REN_NOPREG] +
-                                  cur.v[PMU_SLOT_IDU_NOBRTAG] + cur.v[PMU_SLOT_FE_ICACHE] + cur.v[PMU_SLOT_FE_ITLB] + cur.v[PMU_SLOT_FE_OTHER])
+                                  cur.v[PMU_SLOT_REN_ROBFULL] + cur.v[PMU_SLOT_IDU_NOBRTAG] + cur.v[PMU_SLOT_FE_ICACHE] +
+                                  cur.v[PMU_SLOT_FE_ITLB] + cur.v[PMU_SLOT_FE_OTHER])
     identity_violations++;
   if (interval && ncycles >= series_next) {
     if (!series) {
@@ -125,8 +126,8 @@ void Pmu::report(uint64_t instructions) {
   const double recov = T(PMU_SLOT_FE_RECOV_MISPRED) + T(PMU_SLOT_FE_RECOV_FLUSH);
   const double killed = T(PMU_SLOT_KILLED);
   const double bad_spec = wrong_path + recov + killed;
-  // empty slots while rename / the IDU wait for a backend resource (physical register, branch tag) are Backend Bound
-  const double ren_stall = T(PMU_SLOT_REN_NOPREG) + T(PMU_SLOT_IDU_NOBRTAG);
+  // empty slots while rename / the IDU wait for a backend resource (physical register, RenLog/ROB, branch tag) are Backend Bound
+  const double ren_stall = T(PMU_SLOT_REN_NOPREG) + T(PMU_SLOT_REN_ROBFULL) + T(PMU_SLOT_IDU_NOBRTAG);
   const double fe = T(PMU_SLOT_FE_EMPTY) - recov - ren_stall;
   const double be = T(PMU_SLOT_BE_ROB_FULL) + T(PMU_SLOT_BE_FLUSH_WAIT) + T(PMU_SLOT_BE_SERIAL) + T(PMU_SLOT_BE_LDQ_FULL) +
                     T(PMU_SLOT_BE_STQ_FULL) + T(PMU_SLOT_BE_IQ_FULL) + ren_stall;
@@ -142,8 +143,8 @@ void Pmu::report(uint64_t instructions) {
   std::printf("  - Fetch latency  (ICache %.2f%% + ITLB %.2f%%)\n", pct(T(PMU_SLOT_FE_ICACHE)), pct(T(PMU_SLOT_FE_ITLB)));
   std::printf("  - Fetch bandwidth: %6.2f%%\n", pct(T(PMU_SLOT_FE_OTHER)));
   std::printf("Backend Bound    : %6.2f%%\n", pct(be));
-  std::printf("  - Rename / IDU stall (empty dispatch slots): no free physical register %.2f%%, no branch tag %.2f%%\n",
-              pct(T(PMU_SLOT_REN_NOPREG)), pct(T(PMU_SLOT_IDU_NOBRTAG)));
+  std::printf("  - Rename / IDU stall (empty dispatch slots): no free physical register %.2f%%, ROB/RenLog full %.2f%%, no branch tag %.2f%%\n",
+              pct(T(PMU_SLOT_REN_NOPREG)), pct(T(PMU_SLOT_REN_ROBFULL)), pct(T(PMU_SLOT_IDU_NOBRTAG)));
   std::printf("  - Dispatch blocked (SLOT_BE): %6.2f%%\n", pct(be - ren_stall));
   const double mem = T(PMU_SLOT_BE_HEAD_MISS) + T(PMU_SLOT_BE_HEAD_MEM);
   std::printf("  by ROB head  : Memory %.2f%% (L1D miss %.2f%%, L1D hit/other %.2f%%)  Core %.2f%% (exec %.2f%%, head done %.2f%%)\n",
