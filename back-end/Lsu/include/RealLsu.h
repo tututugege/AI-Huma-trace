@@ -97,7 +97,7 @@ public:
   lp::LsuPipeState pnxt;
 
   lp::PCycle pw;
-  lp::MsLdq ms_ldq_[LDQ_SIZE];   // LSU_MS_DATA beside the queues (RealLsuPipe.h)
+  lp::MsLdq ms_ldq_[LSU_RQ_SIZE];   // LSU_MS_DATA beside the queues (RealLsuPipe.h)
   lp::MsStq ms_stq_[STQ_SIZE];
 
   StqEntry get_stq_entry(int idx, bool flag);
@@ -178,6 +178,7 @@ private:
     uint8_t ssit_st_id[kN] = {};
     uint8_t next_ssid = 0;
     uint64_t trn = 0;       // flagged violators (LDQ bit mask)
+    uint64_t rawq_trn = 0;  // LSU_RAWQ: flagged violators (RawQueue bit mask)
     uint64_t fb_v = 0;      // flagged confidence feedbacks (LDQ bit mask)
     uint64_t fb_hit = 0;    // 1 = true overlap (+3), 0 = false wait (-1)
     PendWr pend_wr{};       // stage-1 picked update (selected in cal)

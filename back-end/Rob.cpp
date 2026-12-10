@@ -39,7 +39,7 @@ inline bool rob_is_fence(const Uop &u) {
 inline bool rob_is_flush_inst(const Uop &u) {
   const InstType t = rob_type(u);
   return t == CSR || t == ECALL || t == MRET || t == SRET || t == SFENCE_VMA || t == FENCE_I || t == EBREAK ||
-         rob_is_exception(u) || u.flush_pipe;
+         rob_is_exception(u) || u.flush_pipe || u.flush_self;
 }
 // ROBTR=<lo>:<hi> prints the ROB's dispatches and flushes of the cycles in the range (debug)
 static long robtr_lo() { static long v = [] { long lo = -1, hi = -1; if (const char *e = std::getenv("ROBTR")) std::sscanf(e, "%ld:%ld", &lo, &hi); return lo; }(); return v; }
@@ -125,6 +125,7 @@ void Rob::commit() {
   auto &bc = out.rob_bcast;
   bc.flush = bc.exception = bc.mret = bc.sret = bc.ecall = bc.breakpoint = bc.fence = bc.fence_i = false;
   bc.interrupt = false;
+  bc.flush_self = false;
   bc.page_fault_inst = bc.page_fault_load = bc.page_fault_store = bc.illegal_inst = false;
   out.rob2csr.commit = false;
   out.rob2csr.interrupt_resp = false;
@@ -152,7 +153,7 @@ void Rob::commit() {
     if (intr) {
       single = true;  // the interrupt is taken on the head instruction (it retires with it)
     } else if (h_alone) {
-      single = rob_is_complete(h) && !(rob_is_fence(h) && in.lsu2rob->committed_store_pending) &&
+      single = (h.flush_self || rob_is_complete(h)) && !(rob_is_fence(h) && in.lsu2rob->committed_store_pending) &&
                !(h.illegal_inst && !q.head_inst_valid);
     } else {
       const int lim = front_stall ? 1 : COMMIT_WIDTH;  // BPU update back-pressure: one per cycle
@@ -185,7 +186,7 @@ void Rob::commit() {
   for (int k = 0; k < n; k++) {
     const int idx = (q.c_head + k) % ROB_NUM;
     const Uop &u = q.cent(idx).uop;
-    check_load_alignment(u, "DUT: Load address misaligned at commit!");
+    if (!intr && !u.flush_self) check_load_alignment(u, "DUT: Load address misaligned at commit!");
     out.rob_commit.commit_entry[k].valid = true;
     out.rob_commit.commit_entry[k].uop = u;
     out.rob_commit.commit_extra[k].src1_areg = u->src1_areg;
@@ -252,6 +253,10 @@ void Rob::single_actions(const Uop &u) {
     }
     else if (t == SFENCE_VMA) bc.fence = true;
     else if (t == FENCE_I) bc.fence_i = true;
+    else if (u.flush_self) {  // LSU_RAWQ: memory-order violator refetches from its own pc without committing
+      bc.flush_self = true;
+      bc.pc = pc;
+    }
     else if (u.flush_pipe) {  // memory-order violator (EXP-018): no CSR/MMU action, refetch from pc+4
       bc.pc = pc;
     }
@@ -295,6 +300,13 @@ void Rob::complete() {
       u.mispred = wb.mispred;
       u.br_taken = wb.br_taken;
     }
+  }
+  for (int i = 0; i < LSU_STA_COUNT; i++) {
+    const auto &v = in.exu2rob->vio_req[i];
+    if (!v.valid) continue;
+    const int bank = get_rob_bank(v.rob_idx), line = get_rob_line(v.rob_idx);
+    auto &e = q_.entry[bank][line];
+    if (e.valid && e.uop->rob_flag == v.rob_flag) e.uop.flush_self = true;
   }
 }
 
@@ -389,6 +401,7 @@ void Rob::comb_commit() {
     d.head_rob_idx = bc.head_rob_idx; d.head_valid = bc.head_valid;
     d.head_incomplete_rob_idx = bc.head_incomplete_rob_idx; d.head_incomplete_valid = bc.head_incomplete_valid;
     d.interrupt = bc.interrupt;   // (qualifies this cycle's commit: an instruction retiring with an interrupt does not commit)
+    d.flush_self = bc.flush_self;
     d.flush_now = bc.flush;
     out.rob_bcast_d = d;
   }
@@ -411,11 +424,12 @@ void Rob::redirect() {
     int64_t committing = -1;
     for (int i = 0; i < COMMIT_WIDTH && committing < 0; i++)
       if (out.rob_commit.commit_entry[i].valid) committing = (int64_t)out.rob_commit.commit_entry[i].uop->dbg.inst_idx;
-    tbhook::on_flush(committing, bc.interrupt);   // (the trace bridge rewinds in the cycle of the decision)
+    if (bc.flush_self) tbhook::on_flush_self();
+    else tbhook::on_flush(committing, bc.interrupt);   // (the trace bridge rewinds in the cycle of the decision)
     const Csr::TrapOut trap = csr_state().trap_out();
     pend_nxt_.v = true; pend_nxt_.fence_i = bc.fence_i; pend_nxt_.itlb = bc.fence;
     pend_nxt_.committing = committing; pend_nxt_.interrupt = bc.interrupt;
-    pend_nxt_.pc = (bc.mret || bc.sret) ? trap.epc : bc.exception ? trap.trap_pc : bc.pc + ilen_of(bc.is_rvc);
+    pend_nxt_.pc = (bc.mret || bc.sret) ? trap.epc : bc.exception ? trap.trap_pc : bc.flush_self ? bc.pc : (bc.pc + ilen_of(bc.is_rvc));
     o.mispred = false; o.rf_valid = false; o.stall = !in.pre2front->ready; o.redirect_pc = 0;
     return;
   }
@@ -454,22 +468,23 @@ void Rob::redirect() {
 void Rob::report_commit() {
   BackOut &o = *out.top_out;
   const bool interrupt = out.rob_bcast.interrupt;
+  const bool no_commit = interrupt || out.rob_bcast.flush_self;
   for (int i = 0; i < BACKEND_FETCH_WIDTH; i++) o.fire[i] = in.pre2front->fire[i];
   out.rob2csr.fs_dirty = false;
   for (int i = 0; i < COMMIT_WIDTH; i++) {
     const auto &c = out.rob_commit.commit_entry[i];
-    // An instruction retiring with an interrupt never executed/committed; do not feed it to BPU training.
-    o.commit_entry[i].valid = c.valid && !interrupt;
-    if (!c.valid || interrupt) continue;
+    // An instruction retiring with an interrupt or flush_self never committed; do not feed it to BPU training.
+    o.commit_entry[i].valid = c.valid && !no_commit;
+    if (!c.valid || no_commit) continue;
     o.commit_entry[i].uop = c.uop;
     o.commit_extra[i] = out.rob_commit.commit_extra[i];
     o.commit_ftq[i] = in.ftq_commit_info->resp[i];
     if (o.flush) o.commit_entry[i].uop.diag_val = o.redirect_pc;
-    if (interrupt) continue;
+    if (no_commit) continue;
     if (tbhook::fs_dirty_at_commit((uint64_t)c.uop->dbg.inst_idx)) { out.rob2csr.fs_dirty = true; if (getenv("REWIND_TRACE")) fprintf(stderr, "[FSC] pc=%llx uid=%llu\n", (unsigned long long)c.uop->dbg.pc, (unsigned long long)c.uop->dbg.inst_idx); }
     tbhook::on_commit((uint64_t)c.uop->dbg.inst_idx);
   }
-  if (!interrupt)
+  if (!no_commit)
     for (int i = 0; i < COMMIT_WIDTH; i++)
       if (out.rob_commit.commit_entry[i].valid) count_commit(ctx, out.rob_commit.commit_entry[i].uop);
   if (interrupt) ctx->run_interrupt_hook();   // (the trap of this cycle, to the trace bridge)

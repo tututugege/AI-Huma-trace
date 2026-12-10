@@ -65,9 +65,11 @@ void Exu::init() {
 // Default (idle) outputs.
 void Exu::begin_cycle() {
   for (int i = 0; i < ROB_WB_WIDTH; i++) out.exu2rob.entry[i].valid = false;
+  for (int i = 0; i < LSU_STA_COUNT; i++) out.exu2rob.vio_req[i] = {};
   out.exe2iss.div_wb_in2 = false;
   out.exe2iss.div_wake_valid = false;
   out.exe2iss.div_wake_preg = 0;
+  out.exe2iss.inflight_loads = 0;
   for (int i = 0; i < LSU_AGU_COUNT; i++) out.exe2lsu.agu_req[i].valid = out.exe2lsu.agu_req[i].raw = false;
   for (int i = 0; i < LSU_SDU_COUNT; i++) out.exe2lsu.sdu_req[i].valid = false;
   out.exu2id.mispred = false;
@@ -94,6 +96,12 @@ void Exu::ready() {
       out.exe2iss.div_wb_in2 = true;
     }
   }
+  int inflight = 0;
+  for (int p = IQ_AGU_PORT_BASE; p < IQ_AGU_PORT_BASE + LSU_AGU_COUNT; p++)
+    if (q_.rr_q.iss_entry[p].valid && q_.rr_q.iss_entry[p].uop.op == UOP_LOAD) inflight++;
+  for (int a = 0; a < LSU_AGU_COUNT; a++)
+    if (out.exe2lsu.agu_req[a].valid && out.exe2lsu.agu_req[a].uop.op == UOP_LOAD) inflight++;
+  out.exe2iss.inflight_loads = inflight;
 }
 
 // The CSR uop sitting in port 0's issue slot drives the CSR file's read/write request.
@@ -121,6 +129,11 @@ void Exu::seq() {
     const auto &s = in.lsu2exe->sta_wb_req[i];
     q_.lsu_sta_rob_q[i].valid = !in.rob_bcast->flush && s.valid && !is_br_killed(s.uop, (*in.dec_bcast));
     if (q_.lsu_sta_rob_q[i].valid) q_.lsu_sta_rob_q[i].uop = s.uop;
+    const auto &v = in.lsu2exe->vio_req[i];
+    q_.lsu_vio_rob_q[i].valid = !in.rob_bcast->flush && v.valid &&
+        !(in.dec_bcast->mispred && is_younger_rob(v.rob_idx, v.rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag));
+    q_.lsu_vio_rob_q[i].rob_idx = v.rob_idx;
+    q_.lsu_vio_rob_q[i].rob_flag = v.rob_flag;
   }
   if (in.rob_bcast->flush) {
     for (int p = 0; p < ISSUE_WIDTH; p++) port_slot_valid[p] = false;
@@ -318,8 +331,14 @@ void Exu::exec() {
     if (!q_.lsu_ld_rob_q[i].valid) continue;
     rob_complete(ROB_WB_LD_BASE + i, q_.lsu_ld_rob_q[i].uop);
   }
-  for (int i = 0; i < LSU_STA_COUNT; i++)
+  for (int i = 0; i < LSU_STA_COUNT; i++) {
     if (q_.lsu_sta_rob_q[i].valid) rob_complete(ROB_WB_STA_BASE + i, q_.lsu_sta_rob_q[i].uop);
+    const auto &v = q_.lsu_vio_rob_q[i];
+    if (v.valid && !flush &&
+        !(in.dec_bcast->mispred && is_younger_rob(v.rob_idx, v.rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
+      out.exu2rob.vio_req[i] = v;
+    }
+  }
 
   // branch resolution: every resolved branch frees its mask bit, the oldest mispredict redirects
   bool mispred = false;

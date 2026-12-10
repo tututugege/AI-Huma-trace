@@ -96,7 +96,7 @@ void BackTop::pmu_sample() {
   int committed = 0;
   for (int i = 0; i < COMMIT_WIDTH; i++) {
     const auto &ce = rob->out.rob_commit.commit_entry[i];
-    if (!ce.valid || rob->out.rob_bcast.interrupt) continue;
+    if (!ce.valid || rob->out.rob_bcast.interrupt || rob->out.rob_bcast.flush_self) continue;
     committed++;
     const Uop &u = ce.uop;
     const InstType t = decode_inst_type(u->type);

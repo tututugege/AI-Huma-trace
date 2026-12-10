@@ -7,24 +7,24 @@ void RealLsu::cal() {
   pw = {};
   mdp_.apply_pending();
   {  // single-port registered Store Set update (priority: violation train > confidence feedback); dead entries dropped
-    for (int i = 0; i < LDQ_SIZE; i++) {
-      if (pcur.ldq[i].st == L_EMPTY) {
-        mdp_.trn &= ~(1ULL << i);
-        mdp_.fb_v &= ~(1ULL << i);
-      }
+    for (int i = 0; i < LSU_RQ_SIZE; i++) {
+      if (pcur.ldq[i].st == L_EMPTY) mdp_.fb_v &= ~(1ULL << i);
     }
     bool trained = false;
-    for (int i = 0; i < LDQ_SIZE && mdp_.trn; i++) {
-      if (mdp_.trn >> i & 1) {
-        mdp_.trn &= ~(1ULL << i);
-        mdp_.pend_wr = {MemDepPred::PendKind::TRAIN, static_cast<uint16_t>(pcur.ldq[i].mdp),
-                        static_cast<uint16_t>(pcur.ldq[i].vio_smdp), false};
+    for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
+      if (!pcur.rawq[r].v) mdp_.rawq_trn &= ~(1ULL << r);
+    }
+    for (int r = 0; r < LSU_RAWQ_SIZE && mdp_.rawq_trn; r++) {
+      if (mdp_.rawq_trn >> r & 1) {
+        mdp_.rawq_trn &= ~(1ULL << r);
+        mdp_.pend_wr = {MemDepPred::PendKind::TRAIN, static_cast<uint16_t>(pcur.rawq[r].mdp),
+                        static_cast<uint16_t>(pcur.rawq[r].vio_smdp), false};
         trained = true;
         break;
       }
     }
     if (!trained) {
-      for (int i = 0; i < LDQ_SIZE && mdp_.fb_v; i++) {
+      for (int i = 0; i < LSU_RQ_SIZE && mdp_.fb_v; i++) {
         if (mdp_.fb_v >> i & 1) {
           mdp_.fb_v &= ~(1ULL << i);
           mdp_.pend_wr = {MemDepPred::PendKind::FB, static_cast<uint16_t>(pcur.ldq[i].mdp), 0,
@@ -45,6 +45,10 @@ void RealLsu::cal() {
     out.lsu_awake.cancel[k].valid = pcur.cn[k].v;
     out.lsu_awake.cancel[k].preg = pcur.cn[k].preg;
   }
+  int rq_act = 0;
+  for (const PLdq &l : pcur.ldq)
+    if (l.st != L_EMPTY) rq_act++;
+  out.lsu_awake.rq_active = rq_act;
   ms_capture_stores();
 }
 
@@ -65,12 +69,12 @@ void RealLsu::lsu2dis() {
   out.lsu2dis.stq_tail = (head + count) % STQ_SIZE;
   out.lsu2dis.stq_tail_flag = stq_tail_flag(head, count, pcur.stq_head_flag);
   uint32_t empty = 0;
-  for (const PLdq &l : pcur.ldq) empty += l.st == L_EMPTY;
+  for (const PLdMeta &m : pcur.ldmeta) empty += !m.v;
   out.lsu2dis.ldq_free = dse_free(g_dse.ldq, LDQ_SIZE - int(empty));
   out.lsu2dis.stq_free = dse_free(g_dse.stq, count);
   uint32_t n = 0;
   for (int i = 0; i < g_dse.ldq && n < (uint32_t)MAX_LDQ_DISPATCH_WIDTH; i++)
-    if (pcur.ldq[i].st == L_EMPTY) {
+    if (!pcur.ldmeta[i].v) {
       out.lsu2dis.ldq_alloc_idx[n] = i;
       out.lsu2dis.ldq_alloc_valid[n++] = true;
     }

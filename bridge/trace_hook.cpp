@@ -109,6 +109,12 @@ void on_flush(int64_t uid, bool interrupt) {
   g_bridge->commit_flush((uint64_t)uid);
 }
 
+void on_flush_self() {
+  ensure();
+  g_flush_fs = {};
+  g_bridge->rewind_after(-1);
+}
+
 void on_interrupt(xlen_t cause, uint8_t target_priv, uint32_t pending) {
   ensure();
   g_bridge->take_interrupt(cause, target_priv, pending);
