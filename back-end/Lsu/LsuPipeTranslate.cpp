@@ -68,19 +68,35 @@ void RealLsu::exe2lsu() {
     ns++;
     pw.ev_sta |= (stq_mask_t)1 << inst->stq_idx;  // the partial address is known from now on
   }
+  // Allocate ReplayQueue[LSU_RQ_SIZE] slots from registered pcur.ldq empty mask (guaranteed by IQ_MEM credit flow)
+  int rq_free_idx[LD] = {};
+  int rq_free_n = 0;
+  for (int r = 0; r < LSU_RQ_SIZE && rq_free_n < LD; r++)
+    if (pcur_.ldq[r].st == L_EMPTY) rq_free_idx[rq_free_n++] = r;
   int nl = 0;
   for (int p = 0; p < LSU_AGU_COUNT; p++) {
     if (!(x.agu_req[p].valid && x.agu_req[p].uop.op == UOP_LOAD)) continue;
     const MicroOp &inst = x.agu_req[p].uop;
     if (inst->ldq_idx >= LDQ_SIZE) continue;
-    PLdq &e = pnxt.ldq[inst->ldq_idx];
-    if (e.uop().rob_flag != inst->rob_flag || e.uop().rob_idx != inst->rob_idx) continue;
+    PLdMeta &lm = pnxt.ldmeta[inst->ldq_idx];
+    if (!lm.v || lm.rob_flag != inst->rob_flag || lm.rob_idx != inst->rob_idx) continue;
+    Assert(nl < rq_free_n && "ReplayQueue overflow: IQ_MEM credit invariant violated");
+    const int ridx = rq_free_idx[nl];
+    PLdq &e = pnxt.ldq[ridx];
+    const uint8_t ep = e.epoch;
+    e = {};
+    e.epoch = ep;
+    e.id = inst.id;
+    e.mdp = lm.mdp;
+    e.ss_v = lm.ss_v;
+    e.ssid = lm.ssid;
+    ms_ldq_[ridx] = {};
+    lm.v = 0;  // free Dispatch-to-AGU metadata slot on AGU acceptance
     e.vaddr = inst.result;
     {  // a load whose base register was stale reads the stale address
       const tb::Fact *f = tbhook::fact_by_rob(inst->rob_idx);
-      ms_ldq_[inst->ldq_idx].atnt = f && f->is_load && f->vaddr != static_cast<xlen_t>(inst.result);
+      ms_ldq_[ridx].atnt = f && f->is_load && f->vaddr != static_cast<xlen_t>(inst.result);
     }
-    e.id = inst.id;
     e.pa_v = 0;
     e.paddr = 0;
     e.illegal = inst.illegal_inst;
@@ -93,7 +109,7 @@ void RealLsu::exe2lsu() {
     const int ls = p;
     pw.l1[ls].v = true;
     pw.l1[ls].need_tlb = true;
-    pw.l1[ls].ldq = inst->ldq_idx;
+    pw.l1[ls].ldq = ridx;
     pw.l1[ls].phys = p;
     nl++;
   }
@@ -309,7 +325,7 @@ void RealLsu::tlb_in_stq() {
 void RealLsu::stlf() {
   const lp::LsuPipeState &pcur = pcur_;
   // MMIO loads: only the oldest instruction, with no older store left in the STQ, one on the bus at a time
-  for (int i = 0; i < LDQ_SIZE; i++) {
+  for (int i = 0; i < LSU_RQ_SIZE; i++) {
     PLdq &e = pnxt.ldq[i];
     if (e.st != L_MMW || nxt.uncached_unit.valid) continue;
     if (pcur.ldq[i].st != L_MMW) continue;  // M: only entries that were already MMW at the start of the cycle

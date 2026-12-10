@@ -581,7 +581,15 @@ constexpr int STQ_SIZE = CONFIG_STQ_SIZE;
 #ifndef CFG_LDQ_SIZE
 #define CFG_LDQ_SIZE 64
 #endif
-constexpr int LDQ_SIZE = CFG_LDQ_SIZE;  // backend DSE (EXP-016) knob
+constexpr int LDQ_SIZE = CFG_LDQ_SIZE;  // dispatch load metadata table slots
+#ifndef CFG_LSU_RQ_SIZE
+#define CFG_LSU_RQ_SIZE 24
+#endif
+constexpr int LSU_RQ_SIZE = CFG_LSU_RQ_SIZE;  // physical active/replay load queue depth
+#ifndef CFG_LSU_RAWQ_SIZE
+#define CFG_LSU_RAWQ_SIZE 64
+#endif
+constexpr int LSU_RAWQ_SIZE = CFG_LSU_RAWQ_SIZE;  // physical sidecar RAW violation check queue depth
 // Multiplier: pipelined, fixed latency; divider: iterative, fixed latency.  The divider does 2 restoring steps per cycle
 // (RTL div_core: STEPS = XLEN / LAT), so the latency grows with the operand width: 16 cycles for 32 bits, 32 for 64 bits.  The
 // 64x64 multiplier gets one more pipeline stage than the 32x32 one.  The *W instructions use the same units and latencies.
@@ -801,6 +809,8 @@ constexpr int PRF_IDX_WIDTH = clog2(TAG_NUM);
 constexpr int ROB_IDX_WIDTH = clog2(ROB_NUM);
 constexpr int STQ_IDX_WIDTH = clog2(STQ_SIZE);
 constexpr int LDQ_IDX_WIDTH = clog2(LDQ_SIZE);
+constexpr int LSU_RQ_IDX_WIDTH = clog2(LSU_RQ_SIZE);
+constexpr int LSU_RAWQ_IDX_WIDTH = clog2(LSU_RAWQ_SIZE);
 constexpr int CSR_IDX_WIDTH = 12; // Standard RISC-V CSR address width
 constexpr int FTQ_IDX_WIDTH = clog2(FTQ_SIZE);
 constexpr int FTQ_OFFSET_WIDTH = clog2(BACKEND_FETCH_WIDTH);

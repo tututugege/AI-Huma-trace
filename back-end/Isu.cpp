@@ -212,6 +212,12 @@ void Isu::issue() {
   for (int qi : ORDER) {
     auto &q = iqs[qi];
     q.set_cancel(cn_pregs, n_cn, cn_port_mask);
+    if (qi == IQ_MEM) {
+      const int demand = in.lsu_awake->rq_active + in.exe2iss->inflight_loads;
+      q.in.ld_budget = std::max(0, std::min(LSU_LDU_COUNT, (LSU_RQ_SIZE - 1) - demand));
+      q.in.ld_head_bypass = (demand < LSU_RQ_SIZE) && static_cast<bool>(in.rob_bcast->head_incomplete_valid);
+      q.in.ld_head_rob_idx = in.rob_bcast->head_incomplete_rob_idx;
+    }
     q.in.issue_block = in.rob_bcast->flush || in.dec_bcast->mispred;
     q.comb_issue();
     for (int p = q.port_lo; p < q.port_hi; p++) {

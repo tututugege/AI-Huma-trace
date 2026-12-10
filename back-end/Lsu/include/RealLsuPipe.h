@@ -38,12 +38,11 @@ constexpr int RETIRE_PORTS = 4;        // STQ head entries freed per cycle
 constexpr int EPOCH_W = 4;             // per-LDQ-entry request epoch (stale-response filter), never reset
 constexpr int RWAIT_W = 3;             // replay countdown (0..LSU_REPLAY_WAIT_CYCLES)
 static_assert(LSU_REPLAY_WAIT_CYCLES < (1 << RWAIT_W), "replay countdown width");
-static_assert(LDQ_SIZE <= 64 && STQ_SIZE <= 128, "LDQ 64-bit masks, STQ 128-bit masks");
+static_assert(LDQ_SIZE <= 64 && LSU_RQ_SIZE <= 64 && LSU_RAWQ_SIZE <= 64 && STQ_SIZE <= 128, "queue mask widths");
 
-// LDQ entry state (4 bits)
+// Physical ReplayQueue entry state (4 bits)
 enum PLd : uint8_t {
   L_EMPTY = 0,
-  L_ALLOC = 1,    // allocated at dispatch, waiting for the AGU request
   L_PIPE = 2,     // inside L1 / L2 (or in a replay register)
   L_DCW = 3,      // DCache request sent, waiting for the response (bank-conflict retry is hidden in the DCache)
   L_RPW = 4,      // replay wait: cause in rcause, wake condition in rwait/blk_idx
@@ -52,7 +51,6 @@ enum PLd : uint8_t {
   L_MMW = 7,      // MMIO load waiting to be the oldest instruction
   L_MMR = 8,      // MMIO load on the bus
   L_WB3 = 9,      // cut a: decided at L2, in the L3 register, writes back next cycle
-  L_SPD = 10,     // memory speculation: written back (consumers woken) but passed an unknown-address older store; ROB completion pending
 };
 // replay cause (3 bits)
 enum PRc : uint8_t {
@@ -96,6 +94,8 @@ struct PLdq {
   wire<LSU_MDP_BITS> vio_smdp = 0;  // violating store PC hash index into ssit_st
   wire<1> second = 0;         // second pass (completion write-back or re-execution): no further speculation, no wake-up
   wire<1> no_l1_spec = 0;     // parked on doomed polling replay (RC_TLB / MSHR miss): skip L1 spec wake until filled
+  wire<1> rawq_v = 0;         // LSU_RAWQ: currently owns a RawQueue entry
+  uint8_t rawq_idx = 0;       // LSU_RAWQ: index into rawq[]
 };
 
 struct PStq {
@@ -203,6 +203,31 @@ struct PRp {
 
 constexpr int WB_MAX = 32;      // write-buffer entries at most (runtime value LSU_PIPE_WBUF)
 constexpr int WB_MEM = 32;      // stores per entry at most
+// Dispatch-to-AGU load metadata entry (freed on AGU acceptance or squash)
+struct PLdMeta {
+  wire<1> v = 0;
+  uint16_t id = 0;
+  wire<ROB_IDX_WIDTH> rob_idx = 0;
+  wire<1> rob_flag = 0;
+  wire<32> pc = 0;
+  wire<LSU_MDP_BITS> mdp = 0;
+  wire<1> ss_v = 0;
+  wire<LSU_MDP_SSID_BITS> ssid = 0;
+};
+
+struct PRawEnt {
+  wire<1> v = 0;
+  wire<ROB_IDX_WIDTH> rob_idx = 0;
+  wire<1> rob_flag = 0;
+  wire<32> paddr = 0;
+  wire<3> func3 = 0;
+  wire<STQ_IDX_WIDTH> snap_idx = 0;
+  wire<1> snap_flag = 0;
+  wire<STQ_IDX_WIDTH + 1> spec_lo_tag = 0;
+  wire<LSU_MDP_BITS> mdp = 0;
+  wire<1> vio = 0;
+  wire<LSU_MDP_BITS> vio_smdp = 0;
+};
 // EXP-024 write buffer: committed stores of one cache line merged in commit order into one entry; the entry drains as one DCache request.
 struct PWbE {
   bool v = false;
@@ -215,7 +240,7 @@ struct PWbE {
 };
 
 struct LsuPipeState {
-  PLdq ldq[LDQ_SIZE];
+  PLdq ldq[LSU_RQ_SIZE];                    // physical ReplayQueue[24] (allocated at L1 AGU, freed at WB)
   PStq stq[STQ_SIZE];
   PWbE wb[WB_MAX];
   uint64_t wb_seq = 0;
@@ -231,13 +256,15 @@ struct LsuPipeState {
   PRp rp[RP_MAX];
   PRp srp;                                  // STA replay register (stq index)
   wire<STQ_IDX_WIDTH> srp_ptr = 0;          // round-robin start of the STA replay register pick (fairness: no starvation of walk owners)
-  wire<LDQ_IDX_WIDTH> rp_ptr = 0;           // round-robin start of the RDY find-first (fairness: no starvation of walk owners)
+  wire<LSU_RQ_IDX_WIDTH> rp_ptr = 0;        // round-robin start of the RDY find-first over ReplayQueue[24]
   uint64_t stq_bloom[4] = {};               // 256-bit registered bloom filter of STQ vaddr[10:3] (suppresses useless STLF DCache launches)
   uint8_t l1_hit_pred[256] = {};            // 256x2b PC-indexed L1D hit confidence predictor (init 2, spec wake iff >= 2)
   PL1Train l1_train[LD];                    // 1-cycle delayed training payload into l1_hit_pred
   wire<1> sc_req_v = 0;                     // V2: 1-cycle pre-registered pending SC request
   wire<STQ_IDX_WIDTH> sc_req_idx = 0;       // V2: STQ index of pre-registered SC request
   PStaChk sta_chk[STA];                     // EXP-077: 1-cycle registered post-DTLB 32-bit PA violation check
+  PLdMeta ldmeta[LDQ_SIZE];                 // Dispatch-to-AGU load metadata[64]
+  PRawEnt rawq[LSU_RAWQ_SIZE];              // Decoupled RAW violation check queue[64]
 };
 
 // per-cycle combinational values that travel between the LSU comb phases (not registers)
@@ -276,8 +303,8 @@ struct PCycle {
   stq_mask_t ev_sta = 0, ev_data = 0, ev_ret = 0, ev_sc = 0;  // STQ events of this cycle (bit = STQ index)
   bool fill = false;
   uint32_t fill_addr = 0;
-  int mmio_ld = -1;              // LDQ entry whose MMIO response arrived this cycle (FM: exempt from the F cut)
-  uint64_t l2a_cam_mask = 0;     // LDQ entries whose L2a STQ CAM ran this cycle (already saw registered PA of sta_chk)
+  int mmio_ld = -1;              // ReplayQueue entry whose MMIO response arrived this cycle
+  uint64_t rawq_l2a_reuse = 0;   // RawQueue entries owned & re-checked in L2a this cycle (pure FF-derived)
 };
 
 }  // namespace lp

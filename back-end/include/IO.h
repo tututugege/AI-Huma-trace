@@ -173,6 +173,7 @@ struct LsuAwakeIO {
   WakeInfo wake[LSU_EARLY_WAKE_PORTS] = {};
   WakeInfo cancel[LSU_LOAD_WB_WIDTH] = {};
   uint8_t spec_l1_mask = 0;  // bit k in 0..LD-1: wake[k] is an L1 speculative wake requiring RR-stage cancel tracking
+  int rq_active = 0;         // registered occupancy of physical ReplayQueue[LSU_RQ_SIZE]
 };
 
 struct DisIssIO {
@@ -222,6 +223,7 @@ struct RobBroadcastIO {
   wire<1> page_fault_store = {};
   wire<1> illegal_inst = {};
   wire<1> interrupt = {};
+  wire<1> flush_self = {};  // LSU_RAWQ: head load violated RAW, flushes without committing and refetches from its own pc
   wire<XLEN> trap_val = {};
   wire<XLEN> pc = {};
   wire<1> is_rvc = {};   // the instruction at pc is 16 bits: the refetch after it starts at pc + 2
@@ -248,6 +250,13 @@ struct ExeIssIO {
   wire<1> div_wb_in2 = 0;
   wire<1> div_wake_valid = 0;
   wire<PRF_IDX_WIDTH> div_wake_preg = 0;
+  int inflight_loads = 0;  // LSU_RQ: registered loads currently in EXU RR + EX AGU slots
+};
+
+struct LsuVioReq {
+  wire<1> valid = {};
+  wire<ROB_IDX_WIDTH> rob_idx = {};
+  wire<1> rob_flag = {};
 };
 
 struct ExuRobIO {
@@ -258,6 +267,7 @@ struct ExuRobIO {
   };
 
   ExuRobEntry entry[ROB_WB_WIDTH] = {};
+  LsuVioReq vio_req[LSU_STA_COUNT] = {};  // LSU_RAWQ: oldest RAW-violating load per STA check port
 };
 
 struct ExuIdIO {
@@ -544,6 +554,7 @@ struct LsuExeIO {
 
   LsuExeRespEntry wb_req[LSU_LOAD_WB_WIDTH] = {};
   LsuExeRespEntry sta_wb_req[LSU_STA_COUNT] = {};
+  LsuVioReq vio_req[LSU_STA_COUNT] = {};  // LSU_RAWQ: oldest RAW-violating load per STA check port
 };
 
 // Dispatch -> LSU: the LSQ allocations of the fired loads and stores; the LSU reads the instruction's fields (ROB entry,

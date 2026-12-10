@@ -96,6 +96,7 @@ private:
     LoadWake lwake_r[LSU_LOAD_WB_WIDTH] = {};
     LsuRobReg lsu_ld_rob_q[LSU_LOAD_WB_WIDTH] = {};
     LsuRobReg lsu_sta_rob_q[LSU_STA_COUNT] = {};
+    LsuVioReq lsu_vio_rob_q[LSU_STA_COUNT] = {};
     IssPrfIO rr_q{};  // ISS -> RR pipeline stage register
   };
   Regs q_;

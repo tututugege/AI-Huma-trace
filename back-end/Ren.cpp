@@ -161,7 +161,7 @@ void Ren::seq() {
   }
 
   // 1. Commit: read from local RenLog (assert lockstep with ROB), advance ren_rob_head, retire old checkpoints
-  const bool interrupt = in.rob_bcast->interrupt;
+  const bool interrupt = in.rob_bcast->interrupt || in.rob_bcast->flush_self;
   int commit_cnt = 0;
   for (int i = 0; i < COMMIT_WIDTH; i++) {
     const auto &c = in.rob_commit->commit_entry[i];

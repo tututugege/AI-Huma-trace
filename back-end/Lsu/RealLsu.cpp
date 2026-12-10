@@ -31,7 +31,7 @@ void RealLsu::init() {
 // The stores of this cycle's commit that reach a device: a committed store (not page-faulting) whose STQ entry has its
 // address and data and is not suppressed. The STQ is the registered one (pcur_), so the slot shows what the commit sees.
 void RealLsu::comb_commit_store() {
-  const bool interrupt = in.rob_bcast->interrupt;
+  const bool interrupt = in.rob_bcast->interrupt || in.rob_bcast->flush_self;
   for (int i = 0; i < COMMIT_WIDTH; i++) {
     CommitStore &cs = out.commit_store->slot[i];
     cs = {};

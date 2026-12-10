@@ -111,6 +111,18 @@ void RealLsu::l2_decide() {
     }
   }
   // 2. L2a: page fault, DTLB miss, MMIO, STQ CAM -> fast-path DCache or latch into L2b
+  // Precompute 64->4 lowest free RawQueue indices from registered state (matches RTL lp_pickn)
+  bool rawq_free_v[LD] = {};
+  int rawq_free_idx[LD] = {};
+  {
+    int fn = 0;
+    for (int r = 0; r < LSU_RAWQ_SIZE && fn < LD; r++) {
+      if (!pcur.rawq[r].v) {
+        rawq_free_v[fn] = true;
+        rawq_free_idx[fn++] = r;
+      }
+    }
+  }
   for (int i = 0; i < LD; i++) {
     const PL12 &sl = pcur.l12[i];
     if (!sl.v) continue;
@@ -124,7 +136,7 @@ void RealLsu::l2_decide() {
     if (!(e.st == L_PIPE && e.epoch == sl.epoch)) continue;  // killed after L1
     if (!sl.spec_w && !pw.l2b_w[i]) {  // L2a fallback speculative wake-up when L1 spec was filtered out
       const bool spec_w = sl.tlb == 0 && !sl.mmio && !sl.dcblk && !sl.bloom &&
-          !e.second && e.uop().dest_preg != 0 &&
+          e.uop().dest_preg != 0 &&
           !in.rob_bcast->flush && !(in.dec_bcast->mispred && is_younger_rob(e.uop().rob_idx, e.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag));
       if (spec_w) {
         out.lsu_awake.wake[2 * LD + i].valid = true;
@@ -153,11 +165,38 @@ void RealLsu::l2_decide() {
       continue;
     }
     // L2a STQ CAM (registered STQ + registered paddr, parallel with DCache response)
-    const CamRes c = stq_cam(pcur, pcur, /*ov=*/0, e, /*full=*/true, /*spec_ok=*/!e.second && !e.lrsc);
+    const bool owns_rawq = e.rawq_v && pcur.rawq[e.rawq_idx].v &&
+                           pcur.rawq[e.rawq_idx].rob_idx == e.uop().rob_idx &&
+                           pcur.rawq[e.rawq_idx].rob_flag == e.uop().rob_flag;
+    if (!owns_rawq) e.rawq_v = 0;
+    if (owns_rawq) pw.rawq_l2a_reuse |= 1ULL << e.rawq_idx;
+    const int rawq_slot = owns_rawq ? int(e.rawq_idx) : (rawq_free_v[i] ? rawq_free_idx[i] : -1);
+    const bool can_spec = !e.lrsc && (rawq_slot >= 0);
+    const CamRes c = stq_cam(pcur, pcur, /*ov=*/0, e, /*full=*/true, /*spec_ok=*/can_spec);
     e.spec = c.unk;
     e.spec_lo_tag = c.lo_tag;
     e.mdp_blk = c.mdp_blk;
-    pw.l2a_cam_mask |= 1ULL << sl.ldq;
+    if (c.unk) {
+      Assert(rawq_slot >= 0);
+      if (!(owns_rawq && pcur.rawq[rawq_slot].vio)) {
+        PRawEnt &re = pnxt.rawq[rawq_slot];
+        re = {};
+        re.v = 1;
+        re.rob_idx = e.uop().rob_idx;
+        re.rob_flag = e.uop().rob_flag;
+        re.paddr = e.paddr;
+        re.func3 = e.uop().func3;
+        re.snap_idx = e.snap_idx;
+        re.snap_flag = e.snap_flag;
+        re.spec_lo_tag = c.lo_tag;
+        re.mdp = e.mdp;
+        e.rawq_v = 1;
+        e.rawq_idx = static_cast<uint8_t>(rawq_slot);
+      }
+    } else if (owns_rawq) {
+      if (!pcur.rawq[e.rawq_idx].vio) pnxt.rawq[e.rawq_idx].v = 0;
+      e.rawq_v = 0;
+    }
     ms_ldq_[sl.ldq].forwarded = false;
     ms_ldq_[sl.ldq].skip = c.skip;
     {
@@ -192,7 +231,7 @@ void RealLsu::dcache_load_responses() {
     const auto &r = dc.resp_ports.load_resps[i];
     if (!r.valid || (r.req_id & (1u << 31))) continue;
     const uint32_t idx = r.req_id & kLsuReqIdIdxMask;
-    if (idx >= LDQ_SIZE) continue;
+    if (idx >= LSU_RQ_SIZE) continue;
     const uint32_t ep = (r.req_id >> LDQ_IDX_WIDTH) & ((1u << EPOCH_W) - 1);
     PLdq &e = pnxt.ldq[idx];
     if (!(e.st == L_DCW && e.epoch == ep)) continue;   // request of a load that forwarded / replayed / was killed
@@ -330,11 +369,8 @@ void RealLsu::lp_emit_load_wb(int port, int idx, bool from_l3, bool spec_woken, 
   wb.illegal_inst = l.illegal;
   wb.dest_en = !l.pf && l.uop().dest_preg != 0;  // loads to x0 still complete without a destination
   wb.is_mmio = l.mmio;
-  const bool second = l.second;
-  const bool defer = !second && l.spec && !l.pf && !l.mmio && !l.lrsc;
-  bool early = second || spec_woken;
-  if (defer) wb.rob_defer = true;
-  if (second) wb.flush_pipe = l.vio;
+  const bool ms_spec = l.spec && !l.pf && !l.mmio && !l.lrsc;
+  bool early = spec_woken;
   if (!early && !l.pf && l.uop().dest_preg != 0 && !in.rob_bcast->flush &&
       !(in.dec_bcast->mispred && is_younger_rob(l.uop().rob_idx, l.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {  // a2 + WBP V2: wake at write-back request
     const int wk_ch = from_l3 ? (LD + port) : (3 * LD + wbp_slot);
@@ -353,25 +389,15 @@ void RealLsu::lp_emit_load_wb(int port, int idx, bool from_l3, bool spec_woken, 
     r.reserve_rob_flag = l.uop().rob_flag;
     r.reserve_spec = true;
   }
-  ms_load_written_back(idx, defer);
-  if (defer) {  // keep the entry until the older store addresses are known (then the completion write-back, or a re-execution)
-    if (l.vio) {
-      l.second = 1;
-      l.st = L_RDY;
-    } else {
-      l.st = L_SPD;
-    }
-  } else {
-    l.st = L_EMPTY;
-  }
+  ms_load_written_back(idx, ms_spec);
+  l.st = L_EMPTY;
 }
 
 void RealLsu::lsu2exe() {
   const lp::LsuPipeState &pcur = pcur_;
   const LsuState &cur = cur_;
   out.lsu2exe = {};
-  {  // EXP-077: 1-cycle registered post-DTLB 32-bit PA violation check (pure FF->FF, Sv39 synonym-safe)
-    uint64_t vio_set = 0;
+  {  // Decoupled RawQueue[64] 1-cycle registered post-DTLB 32-bit PA violation check (pure FF->FF, Sv39 synonym-safe)
     const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
     bool sc_v[STA] = {};
     uint32_t sc_rank[STA] = {};
@@ -386,32 +412,43 @@ void RealLsu::lsu2exe() {
       sc_v[k] = true;
       sc_rank[k] = r;
     }
-    for (int i = 0; i < LDQ_SIZE; i++) {
-      const PLdq &lc = pcur.ldq[i];
-      PLdq &l = pnxt.ldq[i];
-      if (!lc.spec || lc.vio || lc.second || (pw.l2a_cam_mask >> i & 1)) continue;
-      if (l.st != L_PIPE && l.st != L_DCW && l.st != L_WBP && l.st != L_WB3 && l.st != L_SPD && l.st != L_RPW) continue;
-      Assert(lc.pa_v);
-      const uint32_t b = (lc.snap_flag ? STQ_SIZE : 0) + lc.snap_idx;
+    bool has_oldest[STA] = {};
+    uint32_t old_age[STA] = {};
+    uint32_t old_rob_idx[STA] = {};
+    uint32_t old_rob_flag[STA] = {};
+    const uint32_t rob_head = in.rob_bcast->head_rob_idx;
+    for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
+      const PRawEnt &rc = pcur.rawq[r];
+      PRawEnt &rn = pnxt.rawq[r];
+      if (!rc.v || rc.vio || (pw.rawq_l2a_reuse >> r & 1)) continue;
+      const uint32_t b = (rc.snap_flag ? STQ_SIZE : 0) + rc.snap_idx;
       const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pcur.stq_count);
-      const uint32_t lo_diff = (uint32_t(lc.spec_lo_tag) + 2 * STQ_SIZE - h) % (2 * STQ_SIZE);
+      const uint32_t lo_diff = (uint32_t(rc.spec_lo_tag) + 2 * STQ_SIZE - h) % (2 * STQ_SIZE);
       const uint32_t spec_lo = (lo_diff >= STQ_SIZE) ? 0u : lo_diff;
-      const uint32_t lw = ld_width(lc.uop().func3);
+      const uint32_t lw = ld_width(rc.func3);
       for (int k = 0; k < STA; k++) {
         if (!sc_v[k] || sc_rank[k] < spec_lo || sc_rank[k] >= older) continue;
         const PStaChk &sc = pcur.sta_chk[k];
-        if (range_rel(lc.paddr, lw, sc.paddr, ld_width(sc.func3), 32) == DISJOINT) continue;
-        vio_set |= 1ULL << i;
-        l.vio = 1;
-        l.vio_smdp = sc.mdp;
-        if (l.st == L_SPD) {
-          l.second = 1;
-          l.st = L_RDY;
+        if (range_rel(rc.paddr, lw, sc.paddr, ld_width(sc.func3), 32) == DISJOINT) continue;
+        rn.vio = 1;
+        rn.vio_smdp = sc.mdp;
+        mdp_.rawq_trn |= 1ULL << r;
+        const uint32_t age = (uint32_t(rc.rob_idx) - rob_head) & (ROB_NUM - 1);
+        if (!has_oldest[k] || age < old_age[k]) {
+          has_oldest[k] = true;
+          old_age[k] = age;
+          old_rob_idx[k] = rc.rob_idx;
+          old_rob_flag[k] = rc.rob_flag;
         }
-        break;  // lowest matching STA port wins (matches RTL ttg_first_set)
+        break;
       }
     }
-    if (vio_set) mdp_.trn |= vio_set;
+    for (int k = 0; k < STA; k++) {
+      if (!has_oldest[k]) continue;
+      out.lsu2exe.vio_req[k].valid = 1;
+      out.lsu2exe.vio_req[k].rob_idx = old_rob_idx[k];
+      out.lsu2exe.vio_req[k].rob_flag = old_rob_flag[k];
+    }
   }
   bool busy[LD] = {};
   for (int p = 0; p < LD; p++) {  // 1. the completions registered in L3 own their load port
@@ -484,31 +521,32 @@ void RealLsu::lsu2exe() {
   }
   LP_PORT_CHECK(sta_n, LSU_STA_COUNT, "sta_wb");
 
-  // 2b. memory speculation: a written-back load whose older store addresses are all known now sends its completion
+  // 2b. RawQueue[64]: release entries whose older stores are all translated (registered pcur.stq)
   {
-    for (int i = 0; i < LDQ_SIZE; i++) {
-      PLdq &l = pnxt.ldq[i];
-      if (l.st != L_SPD) continue;
-      const uint32_t h = (pnxt.stq_head_flag ? STQ_SIZE : 0) + pnxt.stq_head;
-      const uint32_t b = (l.snap_flag ? STQ_SIZE : 0) + l.snap_idx;
-      const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pnxt.stq_count);
+    const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
+    for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
+      PRawEnt &rn = pnxt.rawq[r];
+      if (!rn.v) continue;
+      if (rn.vio) {
+        if (!(mdp_.rawq_trn >> r & 1)) rn.v = 0;
+        continue;
+      }
+      const uint32_t b = (rn.snap_flag ? STQ_SIZE : 0) + rn.snap_idx;
+      const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pcur.stq_count);
       bool unknown = false;
       for (uint32_t k = 0; k < older && !unknown; k++) {
-        const PStq &s = pnxt.stq[(pnxt.stq_head + k) % STQ_SIZE];
+        const PStq &s = pcur.stq[(pcur.stq_head + k) % STQ_SIZE];
         unknown = !s.pa_v && !s.pf && !s.suppress;
       }
-      if (!unknown) {
-        l.second = 1;
-        l.st = L_WBP;
-      }
+      if (!unknown) rn.v = 0;
     }
   }
 
-  // 3. V2 WBP loads waiting for a port (priority over SC, up to NWBP picks): lowest LDQ index first
+  // 3. V2 WBP loads waiting for a port (priority over SC, up to NWBP picks): lowest ReplayQueue index first
   int wp_n = 0;
   int wp_port[lp::NWBP] = {};
   int wp_idx[lp::NWBP] = {};
-  for (int i = 0; i < LDQ_SIZE && wp_n < lp::NWBP; i++) {
+  for (int i = 0; i < LSU_RQ_SIZE && wp_n < lp::NWBP; i++) {
     if (pnxt.ldq[i].st != L_WBP) continue;
     if (pcur.ldq[i].st != L_WBP) continue;  // F: purely registered WBP bits (MMIO response writes back next cycle)
     const int p = find_free_ld_port();

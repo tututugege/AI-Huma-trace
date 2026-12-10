@@ -59,6 +59,9 @@ struct IssueQueueIn {
   // gets the port instead of the port idling (the check reads only registered per-port state; grant_gate keeps its own check)
   std::function<bool(const Uop &, int)> presel_ok;
   std::function<void(int why, bool lost)> on_refuse;   // statistics: a selected grant was refused (why: GateRefuse)
+  int ld_budget = LSU_LDU_COUNT;       // max normal loads IQ_MEM may issue this cycle (ReplayQueue credit)
+  bool ld_head_bypass = false;         // allow 1 emergency load matching head_incomplete_rob_idx
+  uint32_t ld_head_rob_idx = 0;
 };
 
 struct IssueQueueOut {
@@ -506,7 +509,17 @@ private:
         }
         return picks;
       };
-      const std::vector<int> ld_picks = pick_kind(UOP_LOAD, LSU_LDU_COUNT);
+      std::vector<int> ld_picks;
+      if (in.ld_budget > 0) {
+        ld_picks = pick_kind(UOP_LOAD, std::min(LSU_LDU_COUNT, in.ld_budget));
+      } else if (in.ld_head_bypass) {
+        for (int idx : ready_indices) {
+          if (q_.entry[idx].uop.op == UOP_LOAD && q_.entry[idx].uop->rob_idx == in.ld_head_rob_idx) {
+            ld_picks.push_back(idx);
+            break;
+          }
+        }
+      }
       const std::vector<int> sta_picks = pick_kind(UOP_STA, LSU_STA_COUNT);
       uint32_t agu_used = 0;
       for (size_t k = 0; k < ld_picks.size(); k++) {

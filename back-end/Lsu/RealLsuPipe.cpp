@@ -21,7 +21,7 @@ void RealLsu::seq_pipe() {
   using namespace lp;
   const LsuPipeState &n = pnxt;
   LsuPipeState &c = pcur_;
-  for (int i = 0; i < LDQ_SIZE; i++) {
+  for (int i = 0; i < LSU_RQ_SIZE; i++) {
     if (c.ldq[i].st != L_EMPTY || n.ldq[i].st != L_EMPTY) {
       c.ldq[i] = n.ldq[i];
     } else {

@@ -26,6 +26,7 @@ void on_commit(uint64_t uid);
 // Global pipeline flush caused by committing instruction `uid` (-1: none valid), or by an interrupt
 // (not committed; on_interrupt follows with the cause).
 void on_flush(int64_t uid, bool interrupt);
+void on_flush_self();  // LSU_RAWQ: rewind all in-flight entries without committing the head violator
 void on_interrupt(xlen_t cause, uint8_t target_priv, uint32_t pending);
 // Execution results of loads and CSR reads as seen on the exu->rob interface.
 struct ExecObs {
