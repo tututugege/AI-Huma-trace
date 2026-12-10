@@ -145,7 +145,11 @@ class BingoHw {
     CmtReq cmt_cur_d = cmt_cur_;
     bool cmt_pop = false;
 
-    if (fsm_ == Fsm::PRED) {
+    if (fsm_ == Fsm::PRED_RD) {
+      fsm_d = Fsm::PRED;
+    } else if (fsm_ == Fsm::CMT_RD) {
+      fsm_d = Fsm::CMT;
+    } else if (fsm_ == Fsm::PRED) {
       const uint16_t tag_l = uint16_t((pred_cur_.key >> 8) & 0x3FFu);
       const uint8_t  tag_s = uint8_t((pred_cur_.pch >> 7) & 0x1Fu);
       const uint8_t  idx_l = phtl_idx(pred_cur_.key);
@@ -274,7 +278,7 @@ class BingoHw {
         }
         pred_cur_d = pred_pend_;
         pred_pend_d.v = false;
-        fsm_d = Fsm::PRED;
+        fsm_d = Fsm::PRED_RD;
       } else if (cmt_cnt_ > 0) {
         const CmtReq &cr = cmt_q_[0];
         const uint8_t idx_l = phtl_idx(cr.key);
@@ -285,7 +289,7 @@ class BingoHw {
         }
         cmt_cur_d = cr;
         cmt_pop = true;
-        fsm_d = Fsm::CMT;
+        fsm_d = Fsm::CMT_RD;
       }
     }
 
@@ -380,7 +384,7 @@ class BingoHw {
   }
 
  private:
-  enum class Fsm : uint8_t { IDLE = 0, PRED = 1, CMT = 2 };
+  enum class Fsm : uint8_t { IDLE = 0, PRED_RD = 1, PRED = 2, CMT_RD = 3, CMT = 4 };
   struct FtE     { bool v = false; uint32_t reg = 0; uint32_t key = 0; uint8_t trig_off = 0; };
   struct AgtE    { bool v = false; uint32_t reg = 0; uint32_t key = 0; uint8_t trig_off = 0; uint64_t mask = 0; };
   struct PhtE    { bool v = false; uint16_t tag = 0; std::array<uint8_t, 64> cnt{}; };
