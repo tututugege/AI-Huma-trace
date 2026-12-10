@@ -1,7 +1,7 @@
 # trace-model
 
 AI-Huma 项目(function-model + trace-model + rtl)的时序模型与架构探索平台。
-它是 cycle-accurate、RTL 风格的乱序 RISC-V core 模型（`rv64gc` + `Sv39`，8 宽译码/提交、256 项 ROB / 256 项 INT PRF、块级取指(同页跨行 2-Fetch)、单套 3-block ahead FTB + ExBlockTage + ITT 的 BPU、分级 LSU + L2 推测唤醒、L1I/L1D + 统一 L2 TLB/PWC、Berti L1D 预取、共享 SRRIP LLC + BOP/Bingo、DRAMsim3 DDR4-3200）。想法先在这里测量（周期、IPC、SPEC06 386 点、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。
+它是 cycle-accurate、RTL 风格的乱序 RISC-V core 模型（`rv64gc` + `Sv39`，8 宽译码/提交、256 项 ROB / 256 项 INT PRF、块级取指(同页跨行 2-Fetch)、单套 3-block ahead FTB + ExBlockTage + ITT 的 BPU、分级 LSU + 512 项 Store Sets + L1 推测唤醒、统一 L2 TLB/PWC、三级全真 1RW Cache 层次：64 KiB 8-bank L1D + Berti / 1 MiB 4-bank L2 + BOP+Bingo / 16 MiB 4-slice SRRIP L3 + Stream PF、DRAMsim3 DDR4-3200）。想法先在这里测量（周期、IPC、SPEC06 386 点、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。
 
 模型不计算值。分支方向/目标、地址、store 数据和 CSR 写数据来自 trace bridge(`bridge/TraceBridge.*`)提供的 fact;
 bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(同级的 `function-model` 仓库,编成 `librefcpu`;
@@ -24,7 +24,7 @@ ISA：`rv64gc`（`XLEN=64`、`FP=1`、`RVC=1` 默认开启，与 RTL 一致）�
 * **一拍 = comb 阶段 + 时钟沿。** comb 阶段的顺序由各模块声明的读写关系自动生成（`SimCpu::cycle()` 的生成块），
   寄存器只在时钟沿更新。详见 [docs/SCHEDULING.md](docs/SCHEDULING.md)。
 * **uop 只带 id。** 一条指令的静态和只写一次的字段（译码结果、物理寄存器、ROB / LSQ 位置）在 uop 池 `uop_pool[id]`，
-  流水线里传的是 id 加上每份拷贝自己的动态位（busy、`br_mask`、`dest_en`、结果）。
+  流水线里传的是 id 加上每份拷贝自己的动态位（busy、`rob_ptr`、`dest_en`、结果）。
 * **CPU 级共享状态。** CSR 文件是 `SimCpu::csr`，全 CPU 通过 `csr_state()` 只读访问、只在时钟沿改；功能内存就是功能模型的 RAM
   （`driver/RefCore.cpp`），模型自己只保存设备寄存器（`IoBacking`）。
 
