@@ -141,11 +141,22 @@ void Ren::seq() {
   const int old_last_ckpt_idx = old_ckpt_count > 0 ? d.ckpt[(d.ckpt_tail + K - 1) % K].rob_idx : old_rob_head;
   auto age_of = [&](int idx) { return (idx - old_rob_head + ROB_NUM) % ROB_NUM; };
 
-  // 0. Drain 1-cycle pipelined INT free-list reclaims from previous cycle's commit
+  // 0. Drain 1-cycle pipelined INT free-list reclaims from previous cycle's ren_arch_cnt
   for (int i = 0; i < COMMIT_WIDTH; i++) {
     if (d.reclaim_q_valid[i]) {
       d.x.reclaim(d.reclaim_q_preg[i]);
       d.reclaim_q_valid[i] = 0;
+    }
+  }
+  // 0b. Step 1-cycle pipelined commit -> ren_arch_cnt -> reclaim_q
+  for (int i = 0; i < COMMIT_WIDTH; i++) {
+    if (d.cnt_pipe_valid[i]) {
+      d.arch_cnt[d.cnt_pipe_dest[i]]++;
+      if (--d.arch_cnt[d.cnt_pipe_old[i]] == 0) {
+        d.reclaim_q_valid[i] = 1;
+        d.reclaim_q_preg[i] = d.cnt_pipe_old[i];
+      }
+      d.cnt_pipe_valid[i] = 0;
     }
   }
 
@@ -173,11 +184,9 @@ void Ren::seq() {
     } else {
       Assert(!mispred && "Ren(ME): commit together with mispredict");
       if (!e.me_elim) d.x.commit_alloc();
-      d.arch_cnt[e.dest_preg]++;
-      if (--d.arch_cnt[e.old_dest_preg] == 0) {
-        d.reclaim_q_valid[i] = 1;
-        d.reclaim_q_preg[i] = e.old_dest_preg;
-      }
+      d.cnt_pipe_valid[i] = 1;
+      d.cnt_pipe_dest[i] = e.dest_preg;
+      d.cnt_pipe_old[i] = e.old_dest_preg;
       d.x.arch[e.dest_areg] = e.dest_preg;
     }
   }
