@@ -354,6 +354,7 @@ inline void exec(Inst &inst) {
     return;
   }
   case UOP_JUMP: {
+    if (d_en) taint[inst->dest_preg] = TV{};  // link value pc + ilen is exact (untainted)
     if (opc != 0x67) return;  // jal has no source
     const X tgt = (a + mimmI(w)) & ~(X)1;
     if (tgt == f->next_pc) return;

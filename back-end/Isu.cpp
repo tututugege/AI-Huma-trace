@@ -34,6 +34,7 @@ void Isu::clear_wake_state() {
   q_.div_rob_idx = 0;
   q_.div_rob_flag = 0;
   q_.div_spec_mask = 0;
+  q_.div_rf_park = false;
   q_.fdiv_cnt = 0;
   q_.fdiv_rob_idx = 0;
   q_.fdiv_rob_flag = 0;
@@ -129,17 +130,35 @@ void Isu::enq() {
       slot.uop = in.dis2iss->req[i][w].uop;
       apply_wakeup_to_uop(slot.uop);
       slot.spec_t1 = 0;
+      slot.src_byp = 0;
+      const auto &u = slot.uop;
       if (const uint8_t m = in.lsu_awake->spec_l1_mask) {
-        const auto &u = slot.uop;
         for (int k = 0; k < LSU_LOAD_WB_WIDTH; k++) {
           if (!(m & (1u << k))) continue;
           const uint32_t wp = in.lsu_awake->wake[k].preg;
-          if ((u->src1_en && u->src1_preg == wp) ||
-              (u->src2_en && u->src2_preg == wp) ||
-              (u->src3_en && u->src3_preg == wp)) {
-            slot.spec_t1 |= static_cast<uint8_t>(1u << k);
-          }
+          const bool h1 = u->src1_en && u->src1_preg == wp;
+          const bool h2 = (i != IQ_MEM) && u->src2_en && u->src2_preg == wp;
+          const bool h3 = (i == IQ_FP) && u->src3_en && u->src3_preg == wp;
+          if (h1 || h2 || h3) slot.spec_t1 |= static_cast<uint8_t>(1u << k);
+          if (h1) slot.src_byp |= 4u;
+          if (h2) slot.src_byp |= 8u;
         }
+      }
+      if (i != IQ_FP) {
+        static constexpr int mul_base = LSU_LOAD_WB_WIDTH;
+        static constexpr int mul_end = mul_base + count_ports_with_mask(OP_MASK_MUL);
+        static constexpr int fast_base = mul_end + count_ports_with_mask(OP_MASK_DIV);
+        static constexpr int fast_end = fast_base + ALU_NUM;
+        auto is_exu_byp = [&](uint32_t preg) -> bool {
+          if (preg == 0 || preg >= PRF_NUM) return false;
+          for (int c = mul_base; c < mul_end; c++)
+            if (out.iss_awake.wake[c].valid && out.iss_awake.wake[c].preg == preg) return true;
+          for (int c = fast_base; c < fast_end; c++)
+            if (out.iss_awake.wake[c].valid && out.iss_awake.wake[c].preg == preg) return true;
+          return false;
+        };
+        if (u->src1_en && is_exu_byp(u->src1_preg)) slot.src_byp |= 1u;
+        if (i != IQ_MEM && u->src2_en && is_exu_byp(u->src2_preg)) slot.src_byp |= 2u;
       }
       if (isutr_on() && slot.uop->rob_idx == 14) std::fprintf(stderr, "ISUTR %llu ENQ q=%d op=%d rob=%d src1=%d(en%d busy%d) src2=%d(en%d busy%d) dest=%d\n", (unsigned long long)g_dbg_cycle, i, (int)slot.uop.op, (int)slot.uop->rob_idx, (int)slot.uop->src1_preg, (int)slot.uop->src1_en, (int)slot.uop.src1_busy, (int)slot.uop->src2_preg, (int)slot.uop->src2_en, (int)slot.uop.src2_busy, (int)slot.uop->dest_preg);
       slot.valid = true;
@@ -166,6 +185,8 @@ void Isu::issue() {
   for (int i = 0; i < ISSUE_WIDTH; i++) {
     out.iss2prf.iss_entry[i].valid = false;
     out.iss2prf.iss_entry[i].spec_mask = 0;
+    out.iss2prf.iss_entry[i].src_byp = 0;
+    out.iss2prf.iss_entry[i].rf_park = false;
   }
   for (int a = 0; a < ALU_NUM; a++) {
     out.iss_awake.cancel[a].valid = false;
@@ -175,7 +196,7 @@ void Isu::issue() {
   fp_wb_busy_.new_cycle(in.rob_bcast->flush);
   for (int k = 0; k < 4; k++) g_pmu_back.iss_ref[k] = g_pmu_back.iss_lost[k] = 0;
   // The queues schedule in this order: the two INT queues first (the FP write-port reservation sees the I2F grants before the FP queue's)
-  static constexpr int ORDER[IQ_NUM] = {IQ_INT, IQ_INT1, IQ_MEM, IQ_STD, IQ_BR, IQ_FP};
+  static constexpr int ORDER[IQ_NUM] = {IQ_INT, IQ_INT1, IQ_MEM, IQ_STD, IQ_FP};
   uint32_t cn_pregs[LSU_LOAD_WB_WIDTH + ALU_NUM];
   int n_cn = 0;
   uint8_t cn_port_mask = 0;
@@ -184,12 +205,16 @@ void Isu::issue() {
       cn_pregs[n_cn++] = in.lsu_awake->cancel[p].preg;
       cn_port_mask |= static_cast<uint8_t>(1u << p);
     }
-  div_busy_eff_ = q_.div_busy && !((q_.div_spec_mask & cn_port_mask) != 0);
+  const uint32_t rf_cn = in.exe2iss->rf_cancel_mask;
+  div_busy_eff_ = q_.div_busy && !(((q_.div_spec_mask & cn_port_mask) != 0) ||
+                                   (q_.div_rf_park && ((rf_cn & (1u << 1)) != 0)));
   fdiv_cnt_eff_ = (q_.fdiv_cnt > 0 && (q_.fdiv_spec_mask & cn_port_mask) != 0) ? 0 : q_.fdiv_cnt;
-  if (cn_port_mask != 0) {
+  if (cn_port_mask != 0 || rf_cn != 0) {
     for (int a = 0; a < ALU_NUM; a++) {
       const auto &fs = q_.fast_spec_q[a];
-      if (!fs.valid || !(fs.spec_mask & cn_port_mask)) continue;
+      const bool hit = ((fs.spec_mask & cn_port_mask) != 0) ||
+                       (fs.rf_park && ((rf_cn & (1u << (IQ_ALU_PORT_BASE + a))) != 0));
+      if (!fs.valid || !hit) continue;
       if (in.rob_bcast->flush ||
           (in.dec_bcast->mispred && is_younger_rob(fs.rob_idx, fs.rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag)))
         continue;
@@ -200,7 +225,8 @@ void Isu::issue() {
     if (!in.rob_bcast->flush) {
       for (int p = 0; p < ISSUE_WIDTH; p++) {
         const auto &w = q_.wb_spec_q[p];
-        if (!w.valid || !(w.spec_mask & cn_port_mask)) continue;
+        const bool hit = ((w.spec_mask & cn_port_mask) != 0) || (w.rf_park && ((rf_cn & (1u << p)) != 0));
+        if (!w.valid || !hit) continue;
         if (w.has_wb) wb_busy_.busy[p][w.wb_slot] = 0;
         if (w.has_fpwb) {
           Assert(fp_wb_busy_.busy[w.wb_slot] > 0);
@@ -211,7 +237,7 @@ void Isu::issue() {
   }
   for (int qi : ORDER) {
     auto &q = iqs[qi];
-    q.set_cancel(cn_pregs, n_cn, cn_port_mask);
+    q.set_cancel(cn_pregs, n_cn, cn_port_mask, rf_cn);
     if (qi == IQ_MEM) {
       const int demand = in.lsu_awake->rq_active + in.exe2iss->inflight_loads;
       q.in.ld_budget = std::max(0, std::min(LSU_LDU_COUNT, (LSU_RQ_SIZE - 1) - demand));
@@ -231,6 +257,8 @@ void Isu::issue() {
       out.iss2prf.iss_entry[p].valid = true;
       out.iss2prf.iss_entry[p].uop = grant.uop;
       out.iss2prf.iss_entry[p].spec_mask = grant.spec_t1;
+      out.iss2prf.iss_entry[p].src_byp = grant.src_byp;
+      out.iss2prf.iss_entry[p].rf_park = grant.rf_park;
     }
   }
 }
@@ -242,6 +270,7 @@ void Isu::calc_latency_next(const Regs &q) {
   uint8_t cn_port_mask = 0;
   for (int p = 0; p < LSU_LOAD_WB_WIDTH; p++)
     if (in.lsu_awake->cancel[p].valid) cn_port_mask |= static_cast<uint8_t>(1u << p);
+  const uint32_t rf_cn = in.exe2iss->rf_cancel_mask;
 
   const auto &g1 = out.iss2prf.iss_entry[1];
   const bool div_iss = g1.valid && decode_uop_type(g1.uop.op) == UOP_DIV;
@@ -251,16 +280,19 @@ void Isu::calc_latency_next(const Regs &q) {
     d.div_rob_idx = g1.uop->rob_idx;
     d.div_rob_flag = g1.uop->rob_flag;
     d.div_spec_mask = g1.spec_mask;
+    d.div_rf_park = g1.rf_park;
   } else if (div_busy_eff_ && !in.exe2iss->div_wb_in2) {
     d.div_busy = 1;
     d.div_rob_idx = q.div_rob_idx;
     d.div_rob_flag = q.div_rob_flag;
     d.div_spec_mask = 0;
+    d.div_rf_park = false;
   } else {
     d.div_busy = 0;
     d.div_rob_idx = 0;
     d.div_rob_flag = 0;
     d.div_spec_mask = 0;
+    d.div_rf_park = false;
   }
   const int fp_last = ISSUE_WIDTH - 1;
   const auto &gf = out.iss2prf.iss_entry[fp_last];
@@ -283,13 +315,18 @@ void Isu::calc_latency_next(const Regs &q) {
     d.fdiv_spec_mask = 0;
   }
 
+  auto entry_cancelled = [&](uint8_t sm, uint8_t rp) -> bool {
+    return ((sm & cn_port_mask) != 0) || (rp != 0 && ((rf_cn & (1u << (rp - 1))) != 0));
+  };
+
   for (size_t i = 0; i < std::size(q.fp_wake_slots); i++) {
     d.fp_wake_slots[i] = {};
     if (q.fp_wake_slots[i].valid && q.fp_wake_slots[i].countdown > 0 &&
-        !(q.fp_wake_slots[i].spec_mask & cn_port_mask)) {
+        !entry_cancelled(q.fp_wake_slots[i].spec_mask, q.fp_wake_slots[i].rf_port)) {
       d.fp_wake_slots[i] = q.fp_wake_slots[i];
       d.fp_wake_slots[i].countdown--;
       d.fp_wake_slots[i].spec_mask = 0;
+      d.fp_wake_slots[i].rf_port = 0;
     }
   }
 
@@ -301,9 +338,10 @@ void Isu::calc_latency_next(const Regs &q) {
     for (int stage = ISU_MUL_WAKE_DEPTH - 1; stage >= 1; stage--)
       for (int s = 0; s < ISU_MUL_WAKE_SLOT_NUM; s++) {
         const auto &src = q.mul_wake_pipe[stage - 1][s];
-        if (src.valid && !(src.spec_mask & cn_port_mask)) {
+        if (src.valid && !entry_cancelled(src.spec_mask, src.rf_port)) {
           d.mul_wake_pipe[stage][s] = src;
           d.mul_wake_pipe[stage][s].spec_mask = 0;
+          d.mul_wake_pipe[stage][s].rf_port = 0;
         }
       }
 
@@ -315,11 +353,12 @@ void Isu::calc_latency_next(const Regs &q) {
     if (!inst.valid) continue;
     const UopType op = decode_uop_type(inst.uop.op);
     const int lat = get_latency(op, inst.uop->func7, inst.uop->is_word);
-    if (inst.spec_mask != 0) {
+    if (inst.spec_mask != 0 || inst.rf_park) {
       const int off = (op == UOP_FDIV) ? lat + 1 : lat;
       auto &w = d.wb_spec_q[i];
       w.valid = true;
       w.spec_mask = inst.spec_mask;
+      w.rf_park = inst.rf_park;
       w.wb_slot = static_cast<uint8_t>((sim_time + off) & (WbBusy::kRing - 1));
       w.has_wb = (op != UOP_DIV);
       w.has_fpwb = inst.uop.dest_en && inst.uop->dest_fp &&
@@ -333,9 +372,11 @@ void Isu::calc_latency_next(const Regs &q) {
       e.rob_idx = inst.uop->rob_idx;
       e.rob_flag = inst.uop->rob_flag;
       if constexpr (requires { e.countdown; }) e.countdown = countdown;
+      if constexpr (requires { e.rf_port; }) e.rf_port = inst.rf_park ? static_cast<uint8_t>(i + 1) : 0;
+      if constexpr (requires { e.rf_park; }) e.rf_park = inst.rf_park;
     };
     if (lat <= 1) {
-      if (inst.spec_mask != 0 && op != UOP_LOAD && op != UOP_STA && my_alu_k >= 0)
+      if ((inst.spec_mask != 0 || inst.rf_park) && op != UOP_LOAD && op != UOP_STA && my_alu_k >= 0)
         put(d.fast_spec_q[my_alu_k], 0);
       continue;
     }
@@ -387,11 +428,15 @@ void Isu::awake() {
   uint8_t cn_port_mask = 0;
   for (int p = 0; p < LSU_LOAD_WB_WIDTH; p++)
     if (in.lsu_awake->cancel[p].valid) cn_port_mask |= static_cast<uint8_t>(1u << p);
+  const uint32_t rf_cn = in.exe2iss->rf_cancel_mask;
+  auto entry_cancelled = [&](uint8_t sm, uint8_t rp) -> bool {
+    return ((sm & cn_port_mask) != 0) || (rp != 0 && ((rf_cn & (1u << (rp - 1))) != 0));
+  };
   {  // the FP slots fire on the FPW_CH channels after the fast ones, in slot order
     int ch = fast_base + ALU_NUM;
     for (int i = 0; i < ISU_FP_WAKE_SLOT_NUM; i++)
       if (q.fp_wake_slots[i].valid && q.fp_wake_slots[i].countdown == 0 &&
-          !(q.fp_wake_slots[i].spec_mask & cn_port_mask)) {
+          !entry_cancelled(q.fp_wake_slots[i].spec_mask, q.fp_wake_slots[i].rf_port)) {
         Assert(ch < fast_base + ALU_NUM + FPW_CH && "more FP wake-ups in one cycle than channels");
         drive(ch++, q.fp_wake_slots[i].dest_preg, "Delayed writeback collision");
       }
@@ -399,7 +444,7 @@ void Isu::awake() {
   if (MUL_MAX_LATENCY > 1)
     for (int i = 0; i < ISU_MUL_WAKE_SLOT_NUM; i++) {
       const auto &me = q.mul_wake_pipe[ISU_MUL_WAKE_DEPTH - 1][i];
-      if (me.valid && !(me.spec_mask & cn_port_mask))
+      if (me.valid && !entry_cancelled(me.spec_mask, me.rf_port))
         drive(mul_base + i, me.dest_preg, "Delayed writeback collision");
     }
   for (int i = 0; i < ISSUE_WIDTH; i++) {
@@ -420,8 +465,11 @@ void Isu::awake() {
   }
   uint32_t woken[WAKE_CH_ALL];
   uint8_t woken_spec[WAKE_CH_ALL];
+  uint8_t woken_exu_byp[WAKE_CH_ALL];
   int n_woken = 0;
   const uint64_t ep = ++out.iss_awake.epoch;
+  const int mul_end = mul_base + count_ports_with_mask(OP_MASK_MUL);
+  const int fast_end = fast_base + ALU_NUM;
   for (int i = 0; i < WAKE_CH_ALL; i++)
     if (bus[i].valid) {
       uint8_t sm = 0;
@@ -429,13 +477,15 @@ void Isu::awake() {
         const int lp = i - MAX_WAKEUP_PORTS;
         if (in.lsu_awake->spec_l1_mask & (1u << lp)) sm = static_cast<uint8_t>(1u << lp);
       }
+      const uint8_t eb = ((i >= mul_base && i < mul_end) || (i >= fast_base && i < fast_end)) ? 1u : 0u;
       woken[n_woken] = bus[i].preg;
-      woken_spec[n_woken++] = sm;
+      woken_spec[n_woken] = sm;
+      woken_exu_byp[n_woken++] = eb;
       if (bus[i].preg < TAG_NUM) out.iss_awake.woke_at[bus[i].preg] = ep;
     }
   { static const bool tr = std::getenv("ISSUE_TRACE") != nullptr;
     if (tr && trace_win::ok() && n_woken) { std::fprintf(stderr, "[WK] cyc=%lld p:", (long long)sim_time); for (int i = 0; i < n_woken; i++) std::fprintf(stderr, " %u", woken[i]); std::fprintf(stderr, "\n"); } }
-  for (auto &q : iqs) q.set_wakeup(woken, n_woken, woken_spec);   // (applied at the edge)
+  for (auto &q : iqs) q.set_wakeup(woken, n_woken, woken_spec, woken_exu_byp);   // (applied at the edge)
 }
 
 // Flush / mispredict / branch-resolve handling for the queues (their inputs; applied by their seq) and the delayed wakeups. A flush empties everything,
@@ -463,6 +513,7 @@ void Isu::flush() {
       q_.div_rob_idx = 0;
       q_.div_rob_flag = 0;
       q_.div_spec_mask = 0;
+      q_.div_rf_park = false;
     }
     if (q_.fdiv_cnt > 0 && is_younger_rob(q_.fdiv_rob_idx, q_.fdiv_rob_flag, r_idx, r_flag)) {
       q_.fdiv_cnt = 0;

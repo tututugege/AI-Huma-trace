@@ -40,6 +40,7 @@ public:
     Uop inst_r[DECODE_WIDTH];
     reg<1> inst_valid[DECODE_WIDTH];
     reg<1> busy_table[TAG_NUM];
+    reg<1> br_tog = 0;   // alternating cluster toggle for balanced BR / steerable-INT dispatch
   };
   const Regs &q() const { return q_; }
   Regs &q_mut() { return q_; }   // checkpoint restore only

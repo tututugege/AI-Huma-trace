@@ -16,7 +16,6 @@ struct DseCaps {
   int iq_int = IQ_INT_SIZE;       // each INT queue (IQ_INT and IQ_INT1)
   int iq_mem = CFG_MEM_IQ_SIZE;
   int iq_std = CFG_STD_IQ_SIZE;
-  int iq_br = CFG_BR_IQ_SIZE;
   int iq_fp = CFG_FP_IQ_SIZE;
 };
 inline DseCaps g_dse;
@@ -24,11 +23,10 @@ inline DseCaps g_dse;
 // cap of issue queue `id` (IQType), or `size` for a queue without a cap
 inline int dse_iq_cap(int id, int size) {
   switch (id) {
-  case 0: case 5: return g_dse.iq_int < size ? g_dse.iq_int : size;   // IQ_INT, IQ_INT1
-  case 1: return g_dse.iq_mem < size ? g_dse.iq_mem : size;
-  case 2: return g_dse.iq_std < size ? g_dse.iq_std : size;
-  case 3: return g_dse.iq_br < size ? g_dse.iq_br : size;
-  case 4: return g_dse.iq_fp < size ? g_dse.iq_fp : size;
+  case IQ_INT: case IQ_INT1: return g_dse.iq_int < size ? g_dse.iq_int : size;
+  case IQ_MEM: return g_dse.iq_mem < size ? g_dse.iq_mem : size;
+  case IQ_STD: return g_dse.iq_std < size ? g_dse.iq_std : size;
+  case IQ_FP:  return g_dse.iq_fp < size ? g_dse.iq_fp : size;
   default: return size;
   }
 }

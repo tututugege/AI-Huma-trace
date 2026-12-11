@@ -90,6 +90,12 @@ private:
     bool valid = false;
     Uop uop{};
   };
+  // Registered INT write-back pipeline stage (matches RTL prf_wb_pipe INT_WL = ALU_NUM + LSU_LOAD_WB_WIDTH + 1 lanes)
+  static constexpr int INT_WB_LANES = ALU_NUM + LSU_LOAD_WB_WIDTH + 1;
+  struct WbPipeEntry {
+    bool wen = false;
+    uint16_t preg = 0;
+  };
   // registers: q_ (read in comb through const Regs &q) and d (written by comb); seq: q_ = d. (The FU state in `units`
   // is still updated in place in comb: not yet under the contract.)
   struct Regs {
@@ -97,9 +103,11 @@ private:
     LsuRobReg lsu_ld_rob_q[LSU_LOAD_WB_WIDTH] = {};
     LsuRobReg lsu_sta_rob_q[LSU_STA_COUNT] = {};
     LsuVioReq lsu_vio_rob_q[LSU_STA_COUNT] = {};
+    WbPipeEntry wb_pipe_q[INT_WB_LANES] = {};  // [0..ALU-1]: ALU/BRU ports, [ALU..ALU+LD-1]: LSU LD, [ALU+LD]: FP_LAST
     IssPrfIO rr_q{};  // ISS -> RR pipeline stage register
   };
   Regs q_;
+  WbPipeEntry wb_exu_cur_[ALU_NUM + 1] = {};   // scratch populated in exec() for ALU ports 0..5 + FP_LAST, latched in seq()
   std::vector<FuUnit> units;
   bool port_slot_valid[ISSUE_WIDTH] = {};
   ExuInst port_slot[ISSUE_WIDTH] = {};

@@ -10,6 +10,7 @@
 struct MulWakeEntry {
   wire<1> valid = 0;
   uint8_t spec_mask = 0;
+  uint8_t rf_port = 0;  // 0 = none, (phys_port + 1) = parked awaiting RR-stage PRF bank arb verdict
   wire<PRF_IDX_WIDTH> dest_preg = 0;
   wire<ROB_IDX_WIDTH> rob_idx = 0;
   wire<1> rob_flag = 0;
@@ -19,25 +20,28 @@ struct MulWakeEntry {
 struct IterWakeEntry {
   wire<1> valid = 0;
   uint8_t spec_mask = 0;
+  uint8_t rf_port = 0;  // 0 = none, (phys_port + 1) = parked awaiting RR-stage PRF bank arb verdict
   int countdown = 0;
   wire<PRF_IDX_WIDTH> dest_preg = 0;
   wire<ROB_IDX_WIDTH> rob_idx = 0;
   wire<1> rob_flag = 0;
 };
 
-// Tracked 1-cycle ALU fast-wakeup destination from an unverified L1-spec load (1-level grandchild cancel)
+// Tracked 1-cycle ALU fast-wakeup destination from an unverified L1-spec load or RF-bank-parked grant (1-level grandchild cancel)
 struct FastSpecEntry {
   wire<1> valid = 0;
   uint8_t spec_mask = 0;
+  bool rf_park = false;
   wire<PRF_IDX_WIDTH> dest_preg = 0;
   wire<ROB_IDX_WIDTH> rob_idx = 0;
   wire<1> rob_flag = 0;
 };
 
-// Tracked WB / FP-WB reservation made by an unverified L1-spec grant (released on cancel)
+// Tracked WB / FP-WB reservation made by an unverified L1-spec or RF-bank-parked grant (released on cancel)
 struct SpecWbRes {
   wire<1> valid = 0;
   uint8_t spec_mask = 0;
+  bool rf_park = false;
   uint8_t wb_slot = 0;
   bool has_wb = false;
   bool has_fpwb = false;
@@ -69,6 +73,7 @@ public:
     wire<ROB_IDX_WIDTH> div_rob_idx = 0;
     wire<1> div_rob_flag = 0;
     uint8_t div_spec_mask = 0;
+    bool div_rf_park = false;
     int fdiv_cnt = 0;
     wire<ROB_IDX_WIDTH> fdiv_rob_idx = 0;
     wire<1> fdiv_rob_flag = 0;

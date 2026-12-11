@@ -13,11 +13,11 @@ inline bool is_br_killed(const ExuInst &uop, const DecBroadcastIO &db) {
   return db.mispred && is_younger_rob(uop->rob_idx, uop->rob_flag, db.redirect_rob_idx, db.redirect_rob_flag);
 }
 
-// The issue ports whose uop needs the instruction PC from the FTQ: an ALU port with a pc operand (auipc, jal), a BRU port.
+// The issue ports whose uop needs the instruction PC from the FTQ: Ports 4 and 5 (BRU and src1_is_pc ALU uops).
 inline bool needs_ftq_pc(int p, const Uop &uop) {
+  if (p < IQ_BR_PORT_BASE || p >= IQ_BR_PORT_BASE + BRU_NUM) return false;
   const uint64_t bit = 1ULL << uop.op;
-  if (p >= IQ_ALU_PORT_BASE && p < IQ_ALU_PORT_BASE + ALU_NUM && (bit & OP_MASK_ALU) && uop->src1_is_pc) return true;
-  return p >= IQ_BR_PORT_BASE && p < IQ_BR_PORT_BASE + BRU_NUM && (bit & OP_MASK_BR);
+  return ((bit & OP_MASK_ALU) && uop->src1_is_pc) || (bit & OP_MASK_BR);
 }
 }  // namespace
 
@@ -70,6 +70,8 @@ void Exu::begin_cycle() {
   out.exe2iss.div_wake_valid = false;
   out.exe2iss.div_wake_preg = 0;
   out.exe2iss.inflight_loads = 0;
+  out.exe2iss.rf_cancel_mask = 0;
+  for (auto &w : wb_exu_cur_) w = {};
   for (int i = 0; i < LSU_AGU_COUNT; i++) out.exe2lsu.agu_req[i].valid = out.exe2lsu.agu_req[i].raw = false;
   for (int i = 0; i < LSU_SDU_COUNT; i++) out.exe2lsu.sdu_req[i].valid = false;
   out.exu2id.mispred = false;
@@ -102,6 +104,70 @@ void Exu::ready() {
   for (int a = 0; a < LSU_AGU_COUNT; a++)
     if (out.exe2lsu.agu_req[a].valid && out.exe2lsu.agu_req[a].uop.op == UOP_LOAD) inflight++;
   out.exe2iss.inflight_loads = inflight;
+
+  // RR-stage 4-Bank x 3R/bank INT PRF bank arbitration (pure FF inputs: rr_q + wb_pipe_q; matches rtl prf_bank_arb).
+  // Fixed static priority order: Port 4/5 (BRU+ALU) first, then Port 0..3 (ALU), Port 6..10 (AGU), Port 11 (STD0), Port 12 (STD1 / STD0 AMO src1).
+  uint32_t rf_cn = 0;
+  if (!in.rob_bcast->flush) {
+    struct RfReq {
+      bool valid;
+      int owner_port;
+      uint16_t preg;
+    };
+    static constexpr int N_INT_RD = 19;
+    static_assert(ALU_NUM == 6 && LSU_AGU_COUNT == 5 && LSU_SDU_COUNT == 2 && IQ_ALU_PORT_BASE == 0 &&
+                  IQ_AGU_PORT_BASE == 6 && IQ_STD_PORT_BASE == 11,
+                  "PRF bank arb requestor map expects 6 ALU + 5 AGU + 2 STD ports");
+    auto wb_hits = [&](uint16_t preg) -> bool {
+      for (int l = 0; l < INT_WB_LANES; l++)
+        if (q_.wb_pipe_q[l].wen && q_.wb_pipe_q[l].preg == preg) return true;
+      return false;
+    };
+    auto mk_req = [&](int p, int s) -> RfReq {
+      const auto &re = q_.rr_q.iss_entry[p];
+      const bool src_en = (s == 0) ? static_cast<bool>(re.uop->src1_en) : static_cast<bool>(re.uop->src2_en);
+      const uint16_t preg = static_cast<uint16_t>((s == 0) ? re.uop->src1_preg : re.uop->src2_preg);
+      const bool exu_byp = (s == 0) ? ((re.src_byp & 1u) != 0) : ((re.src_byp & 2u) != 0);
+      const bool lsu_byp = (s == 0) ? ((re.src_byp & 4u) != 0) : ((re.src_byp & 8u) != 0);
+      const bool req = re.valid && src_en && preg != 0 && preg < PRF_NUM && !exu_byp && !lsu_byp && !wb_hits(preg);
+      return {req, p, preg};
+    };
+    const bool std0_borrow_s1 =
+        q_.rr_q.iss_entry[IQ_STD_PORT_BASE].valid && q_.rr_q.iss_entry[IQ_STD_PORT_BASE].uop->src1_en;
+    static constexpr int ALU_PRIO[ALU_NUM] = {4, 5, 0, 1, 2, 3};
+    RfReq reqs[N_INT_RD];
+    int n = 0;
+    for (int k = 0; k < ALU_NUM; k++) {
+      reqs[n++] = mk_req(ALU_PRIO[k], 0);
+      reqs[n++] = mk_req(ALU_PRIO[k], 1);
+    }
+    for (int a = 0; a < LSU_AGU_COUNT; a++) reqs[n++] = mk_req(IQ_AGU_PORT_BASE + a, 0);
+    reqs[n++] = mk_req(IQ_STD_PORT_BASE, 1);
+    reqs[n++] = std0_borrow_s1 ? mk_req(IQ_STD_PORT_BASE, 0) : mk_req(IQ_STD_PORT_BASE + 1, 1);
+    Assert(n == N_INT_RD);
+
+    int granted_row[PRF_BANK_NUM][PRF_BANK_RD_PORTS];
+    int n_granted[PRF_BANK_NUM] = {};
+    for (int r = 0; r < N_INT_RD; r++) {
+      if (!reqs[r].valid) continue;
+      const int b = reqs[r].preg & (PRF_BANK_NUM - 1);
+      const int row = reqs[r].preg / PRF_BANK_NUM;
+      bool hit = false;
+      for (int k = 0; k < n_granted[b]; k++)
+        if (granted_row[b][k] == row) { hit = true; break; }
+      if (!hit) {
+        if (n_granted[b] < PRF_BANK_RD_PORTS) {
+          granted_row[b][n_granted[b]++] = row;
+          hit = true;
+        }
+      }
+      if (!hit) {
+        Assert(q_.rr_q.iss_entry[reqs[r].owner_port].rf_park && "PRF bank cancel on non-parked uop");
+        rf_cn |= (1u << reqs[r].owner_port);
+      }
+    }
+  }
+  out.exe2iss.rf_cancel_mask = rf_cn;
 }
 
 // The CSR uop sitting in port 0's issue slot drives the CSR file's read/write request.
@@ -135,6 +201,16 @@ void Exu::seq() {
     q_.lsu_vio_rob_q[i].rob_idx = v.rob_idx;
     q_.lsu_vio_rob_q[i].rob_flag = v.rob_flag;
   }
+  // INT WB pipeline register (matches rtl prf_wb_pipe INT_WL = ALU_NUM + LSU_LOAD_WB_WIDTH + 1 lanes)
+  for (int k = 0; k < ALU_NUM; k++) {
+    q_.wb_pipe_q[k] = in.rob_bcast->flush ? WbPipeEntry{} : wb_exu_cur_[k];
+  }
+  for (int k = 0; k < LSU_LOAD_WB_WIDTH; k++) {
+    const auto &e = in.lsu2exe->wb_req[k];
+    const bool wen = !in.rob_bcast->flush && e.valid && e.uop.dest_en && !is_br_killed(e.uop, (*in.dec_bcast));
+    q_.wb_pipe_q[ALU_NUM + k] = {wen, static_cast<uint16_t>(wen ? e.uop->dest_preg : 0)};
+  }
+  q_.wb_pipe_q[ALU_NUM + LSU_LOAD_WB_WIDTH] = in.rob_bcast->flush ? WbPipeEntry{} : wb_exu_cur_[ALU_NUM];
   if (in.rob_bcast->flush) {
     for (int p = 0; p < ISSUE_WIDTH; p++) port_slot_valid[p] = false;
     q_.rr_q = {};
@@ -143,11 +219,11 @@ void Exu::seq() {
   uint8_t cn_mask = 0;
   for (int k = 0; k < LSU_LOAD_WB_WIDTH; k++)
     if (in.lsu_awake->cancel[k].valid) cn_mask |= static_cast<uint8_t>(1u << k);
-  // Stage 1: RR -> EX per-port input register (dropping L1-spec cancelled or branch-killed ops)
+  // Stage 1: RR -> EX per-port input register (dropping L1-spec cancelled, PRF bank-cancelled, or branch-killed ops)
   for (int p = 0; p < ISSUE_WIDTH; p++) {
     port_slot_valid[p] = false;
     const auto &re = q_.rr_q.iss_entry[p];
-    if (!re.valid || (re.spec_mask & cn_mask)) continue;
+    if (!re.valid || (re.spec_mask & cn_mask) || (out.exe2iss.rf_cancel_mask & (1u << p))) continue;
     Uop iu = re.uop;   // (there is no register file: the operand values are facts of the trace)
     if (needs_ftq_pc(p, iu)) {
       const FtqPc r = ftq->ftq_pc(iu->ftq_idx, iu->ftq_offset);
@@ -171,8 +247,12 @@ void Exu::seq() {
     if (q_.rr_q.iss_entry[p].valid) {
       q_.rr_q.iss_entry[p].uop = e.uop;
       q_.rr_q.iss_entry[p].spec_mask = e.spec_mask;
+      q_.rr_q.iss_entry[p].src_byp = e.src_byp;
+      q_.rr_q.iss_entry[p].rf_park = e.rf_park;
     } else {
       q_.rr_q.iss_entry[p].spec_mask = 0;
+      q_.rr_q.iss_entry[p].src_byp = 0;
+      q_.rr_q.iss_entry[p].rf_park = false;
     }
   }
 }
@@ -268,7 +348,6 @@ void Exu::exec() {
   auto rob_wb_ch_from_port = [](int p) -> int {
     if (p >= IQ_ALU_PORT_BASE && p < IQ_ALU_PORT_BASE + ALU_NUM) return ROB_WB_ALU_BASE + (p - IQ_ALU_PORT_BASE);
     if (p >= IQ_STD_PORT_BASE && p < IQ_STD_PORT_BASE + LSU_SDU_COUNT) return ROB_WB_STD_BASE + (p - IQ_STD_PORT_BASE);
-    if (p >= IQ_BR_PORT_BASE && p < IQ_BR_PORT_BASE + BRU_NUM) return ROB_WB_BR_BASE + (p - IQ_BR_PORT_BASE);
     if (p >= IQ_FP_PORT_BASE && p < IQ_FP_PORT_BASE + GLOBAL_IQ_CONFIG[IQ_FP].port_num)
       return ROB_WB_FP_BASE + (p - IQ_FP_PORT_BASE);
     Assert(0 && "EXU: unexpected port for direct ROB completion");
@@ -291,6 +370,13 @@ void Exu::exec() {
       if (!rw_family || u->dest_preg != 0) u.result = csr_state().read(u->csr_idx);
     }
     if (!dead) {
+      if (u.dest_en) {
+        if (p >= IQ_ALU_PORT_BASE && p < IQ_ALU_PORT_BASE + ALU_NUM) {
+          wb_exu_cur_[p - IQ_ALU_PORT_BASE] = {true, static_cast<uint16_t>(u->dest_preg)};
+        } else if (p == ISSUE_WIDTH - 1) {
+          wb_exu_cur_[ALU_NUM] = {true, static_cast<uint16_t>(u->dest_preg)};
+        }
+      }
       if (u.op != UOP_LOAD && u.op != UOP_STA) {  // loads/stores complete when the LSU writes back
         const int ch = rob_wb_ch_from_port(p);
         out.exu2rob.entry[ch].valid = true;
@@ -306,7 +392,7 @@ void Exu::exec() {
         out.exe2lsu.sdu_req[winner.lsu_sdu_port].uop = u;
       }
     }
-    if (!dead && p >= IQ_BR_PORT_BASE && p < IQ_BR_PORT_BASE + BRU_NUM) {  // a squashed branch must not drive recovery
+    if (!dead && winner.kind == FuKind::BRU) {  // a squashed branch must not drive recovery
       br_res[p - IQ_BR_PORT_BASE].uop = u;
       br_res[p - IQ_BR_PORT_BASE].valid = true;
     }

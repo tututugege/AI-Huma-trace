@@ -247,6 +247,8 @@ constexpr int ARF_NUM = 32;
 #define CFG_PRF_NUM 256
 #endif
 constexpr int PRF_NUM = CFG_PRF_NUM;
+constexpr int PRF_BANK_NUM = 4;       // 4-bank INT PRF (bank = preg[1:0], 64 regs/bank)
+constexpr int PRF_BANK_RD_PORTS = 3;  // 3 read ports per bank (4 x 3 = 12 64:1 muxes, RR-stage cancel/replay on >3 unique hits)
 // F/D (FP=1): a separate FP physical register file.  In the model the physical-register tags are one number space: integer tags
 // 0..PRF_NUM-1, FP tags FP_TAG_BASE.. (the issue queues, the busy table and the wake-up buses stay unchanged); the RTL has two
 // register files and a domain bit.
@@ -363,10 +365,7 @@ constexpr uint64_t OP_MASK_FPQ = OP_MASK_FMA | OP_MASK_FMISC | OP_MASK_FDIV;   /
 // ============================================================
 
 #ifndef CFG_PLAIN_ALU_PORTS
-#define CFG_PLAIN_ALU_PORTS 2  // ALU-only ports after the four ALU+MUL/DIV/FP/CSR ports
-#endif
-#ifndef CFG_BR_PORTS
-#define CFG_BR_PORTS 2
+#define CFG_PLAIN_ALU_PORTS 2  // ALU+BR+PC ports after the four ALU+MUL/DIV/FP/CSR ports
 #endif
 #ifndef CFG_LD_PORTS
 #define CFG_LD_PORTS 4
@@ -390,19 +389,13 @@ constexpr int LSU_AGU_SHARED = CFG_LSU_AGU_SHARED;
 #ifndef CFG_STD_IQ_SIZE
 #define CFG_STD_IQ_SIZE 24
 #endif
-// Two INT issue queues (IQ_INT: ports 0, 1, 4; IQ_INT1: ports 2, 3, 5), 32 slots and 4 enqueue lanes each.
-// Dispatch steers a uop by position: CSR to IQ_INT, I2F to IQ_INT1, the others by the parity of the ROB index.
+// Two INT+BR issue queues (IQ_INT: ports 0, 1, 4; IQ_INT1: ports 2, 3, 5), 32 slots and 4 enqueue lanes each.
+// Dispatch steers CSR/DIV to IQ_INT, I2F to IQ_INT1, and balances BR and remaining INT uops via a 1-FF alternating toggle.
 constexpr int IQ_INT_SIZE = 32;
-#ifndef CFG_BR_IQ_SIZE
-#define CFG_BR_IQ_SIZE 64
-#endif
 // Per-IQ enqueue (dispatch write-port) width per cycle; default = about the IQ issue-port count (EXP-014).
 constexpr int IQ_INT_ENQ_WIDTH = 4;
 #ifndef CFG_STD_IQ_ENQ_WIDTH
 #define CFG_STD_IQ_ENQ_WIDTH 4
-#endif
-#ifndef CFG_BR_IQ_ENQ_WIDTH
-#define CFG_BR_IQ_ENQ_WIDTH 5
 #endif
 // F/D (FP=1) issue queue and unit latencies (EXP-030; all of them are starting values to be calibrated).  CFG_FP_*_LAT is the
 // issue-to-issue interval of a dependent uop (what a dependent chain measures: 4 = a dependent fadd.d issues 4 cycles after the
@@ -452,10 +445,10 @@ constexpr IssuePortConfigInfo GLOBAL_ISSUE_PORT_CONFIG[] = {
     PORT_CFG(OP_MASK_ALU | OP_MASK_MUL | OP_MASK_I2F), // Port 2: ALU + MUL + integer -> FP
     PORT_CFG(OP_MASK_ALU | OP_MASK_I2F), // Port 3: ALU + integer -> FP
 #if CFG_PLAIN_ALU_PORTS >= 1
-    PORT_CFG(OP_MASK_ALU ), // plain ALU
+    PORT_CFG(OP_MASK_ALU | OP_MASK_BR), // Port 4: ALU + BRU + PC-ALU (IQ_INT)
 #endif
 #if CFG_PLAIN_ALU_PORTS >= 2
-    PORT_CFG(OP_MASK_ALU ), // plain ALU
+    PORT_CFG(OP_MASK_ALU | OP_MASK_BR), // Port 5: ALU + BRU + PC-ALU (IQ_INT1)
 #endif
 // shared memory issue ports: CFG_LD_PORTS + CFG_STA_PORTS - CFG_LSU_AGU_SHARED physical AGUs
 // order: load-only, shared (load | STA, load priority on conflict), STA-only
@@ -507,18 +500,6 @@ constexpr IssuePortConfigInfo GLOBAL_ISSUE_PORT_CONFIG[] = {
 #if CFG_STD_PORTS >= 4
     PORT_CFG(OP_MASK_STD),
 #endif
-#if CFG_BR_PORTS >= 1
-    PORT_CFG(OP_MASK_BR),
-#endif
-#if CFG_BR_PORTS >= 2
-    PORT_CFG(OP_MASK_BR),
-#endif
-#if CFG_BR_PORTS >= 3
-    PORT_CFG(OP_MASK_BR),
-#endif
-#if CFG_BR_PORTS >= 4
-    PORT_CFG(OP_MASK_BR),
-#endif
     // F/D issue ports (last: the FP queue binds by base + offset): two FMA pipes, a divide / square-root unit; all three
     // also take the miscellaneous FP operations (each as its own unit, so a long divide does not block them)
     PORT_CFG(OP_MASK_FMA | OP_MASK_FMISC),
@@ -569,9 +550,9 @@ constexpr int MAX_UOPS_PER_INST = 3;
 // ============================================================
 
 constexpr int ALU_NUM = count_ports_with_mask(OP_MASK_ALU);
-constexpr int PC_ALU_NUM = 2;  // Port 0 (IQ_INT) and Port 2 (IQ_INT1) handle src1_is_pc ALU uops
+constexpr int PC_ALU_NUM = 0;  // Ports 4 and 5 share their FTQ PC ports between BRU and src1_is_pc ALU uops
 constexpr int BRU_NUM = count_ports_with_mask(OP_MASK_BR);
-constexpr int FTQ_PRF_PC_PORT_NUM = PC_ALU_NUM + BRU_NUM;
+constexpr int FTQ_PRF_PC_PORT_NUM = BRU_NUM;
 constexpr int FTQ_ROB_PC_PORT_NUM = 1;
 #ifndef CONFIG_STQ_SIZE
 #define CONFIG_STQ_SIZE 64
@@ -649,13 +630,12 @@ constexpr int WB_LD_BASE = WB_ALU_BASE + ALU_NUM;
 constexpr int WB_FP_BASE = WB_LD_BASE + LSU_LOAD_WB_WIDTH;
 constexpr int WB_LANES = WB_FP_BASE + count_ports_with_mask(OP_MASK_FPQ);
 
-// ROB completion channels: one per ALU, LDU, STA, SDU, BRU, and FP port (loads and STAs share physical AGUs but complete independently).
+// ROB completion channels: one per ALU/BRU, LDU, STA, SDU, and FP port (BRU shares Ports 4 & 5 with ALU; loads and STAs share physical AGUs but complete independently).
 constexpr int ROB_WB_ALU_BASE = 0;
 constexpr int ROB_WB_LD_BASE = ROB_WB_ALU_BASE + ALU_NUM;
 constexpr int ROB_WB_STA_BASE = ROB_WB_LD_BASE + LSU_LDU_COUNT;
 constexpr int ROB_WB_STD_BASE = ROB_WB_STA_BASE + LSU_STA_COUNT;
-constexpr int ROB_WB_BR_BASE = ROB_WB_STD_BASE + LSU_SDU_COUNT;
-constexpr int ROB_WB_FP_BASE = ROB_WB_BR_BASE + BRU_NUM;
+constexpr int ROB_WB_FP_BASE = ROB_WB_STD_BASE + LSU_SDU_COUNT;
 constexpr int ROB_WB_WIDTH = ROB_WB_FP_BASE + count_ports_with_mask(OP_MASK_FPQ);
 
 // ============================================================
@@ -684,23 +664,20 @@ constexpr int TOTAL_FU_COUNT = calculate_total_fu_count();
 
 constexpr IQStaticConfig GLOBAL_IQ_CONFIG[] = {
     {IQ_INT, IQ_INT_SIZE, IQ_INT_ENQ_WIDTH,
-     OP_MASK_ALU | OP_MASK_MUL | OP_MASK_DIV | OP_MASK_CSR, IQ_ALU_PORT_BASE, 3, 0x13},   // ports 0, 1, 4
+     OP_MASK_ALU | OP_MASK_MUL | OP_MASK_DIV | OP_MASK_CSR | OP_MASK_BR, IQ_ALU_PORT_BASE, 3, 0x13},   // ports 0, 1, 4
     {IQ_MEM, CFG_MEM_IQ_SIZE, IQ_MEM_ENQ_WIDTH, OP_MASK_LD | OP_MASK_STA, IQ_AGU_PORT_BASE,
      LSU_AGU_COUNT},
     {IQ_STD, CFG_STD_IQ_SIZE, CFG_STD_IQ_ENQ_WIDTH, OP_MASK_STD, IQ_STD_PORT_BASE,
      count_ports_with_mask(OP_MASK_STD)},
-    {IQ_BR, CFG_BR_IQ_SIZE, CFG_BR_IQ_ENQ_WIDTH, OP_MASK_BR, IQ_BR_PORT_BASE,
-     count_ports_with_mask(OP_MASK_BR)},
     {IQ_FP, CFG_FP_IQ_SIZE, CFG_FP_IQ_ENQ_WIDTH, OP_MASK_FPQ, IQ_FP_PORT_BASE, count_ports_with_mask(OP_MASK_FPQ)},
     {IQ_INT1, IQ_INT_SIZE, IQ_INT_ENQ_WIDTH,
-     OP_MASK_ALU | OP_MASK_MUL | OP_MASK_I2F, IQ_ALU_PORT_BASE, 3, 0x2c}    // ports 2, 3, 5
+     OP_MASK_ALU | OP_MASK_MUL | OP_MASK_I2F | OP_MASK_BR, IQ_ALU_PORT_BASE, 3, 0x2c}    // ports 2, 3, 5
 };
 
 // per-queue enqueue widths (dispatch write ports per cycle), exported for the RTL config package
 constexpr int IQ_STD_ENQ_WIDTH = CFG_STD_IQ_ENQ_WIDTH;
-constexpr int IQ_BR_ENQ_WIDTH = CFG_BR_IQ_ENQ_WIDTH;
 static_assert(IQ_INT_ENQ_WIDTH <= DECODE_WIDTH && IQ_MEM_ENQ_WIDTH <= DECODE_WIDTH &&
-                  IQ_STD_ENQ_WIDTH <= DECODE_WIDTH && IQ_BR_ENQ_WIDTH <= DECODE_WIDTH,
+                  IQ_STD_ENQ_WIDTH <= DECODE_WIDTH,
               "IQ enqueue width must be <= DECODE_WIDTH");
 
 
@@ -850,7 +827,6 @@ constexpr uint32_t SIM_CACHE_ADDR_2_MIN = 0x80000000;  // up to the end of the 3
 constexpr int XLEN_BITS = XLEN;
 constexpr int IQ_MEM_SIZE = CFG_MEM_IQ_SIZE;
 constexpr int IQ_STD_SIZE = CFG_STD_IQ_SIZE;
-constexpr int IQ_BR_SIZE = CFG_BR_IQ_SIZE;
 constexpr int LSU_LOAD_WINDOW_WIDTH = LSU_LDU_COUNT * 5;
 constexpr int LSU_STORE_WINDOW_WIDTH = LSU_STA_COUNT * 5;
 constexpr int LSU_REPLAY_WAIT_CYCLES_WIDTH = clog2(LSU_REPLAY_WAIT_CYCLES + 1);

@@ -40,6 +40,8 @@ struct IqStoredEntry {
   wire<1> valid;
   Uop uop;
   uint8_t spec_t1 = 0;  // 4-bit L1-spec load port mask for uops woken this cycle / eligible to enter RR next cycle
+  uint8_t src_byp = 0;  // bit0: s1_exu, bit1: s2_exu, bit2: s1_lsu, bit3: s2_lsu (1-cycle auto-clear, matches RTL)
+  bool rf_park = false; // set on grant: true if uop may perform an INT PRF bank read in RR
 };
 
 struct IssueQueueIn {
@@ -94,6 +96,8 @@ private:
     std::vector<IqStoredEntry> entry;
     std::vector<uint8_t> spec_t1;  // valid for 1 cycle after L1-spec wakeup until grant or end-of-cycle clear
     std::vector<uint8_t> spec_rr;  // non-zero while an issued L1-spec uop awaits cancel verdict in RR
+    std::vector<uint8_t> src_byp;  // bit0: s1_exu, bit1: s2_exu, bit2: s1_lsu, bit3: s2_lsu
+    std::vector<uint8_t> rf_rr;    // 0 = none, (phys_port + 1) = parked awaiting RR-stage PRF bank arb verdict
     int count = 0;
     // Wakeup Matrix: [Physical Register] -> Bitmask of IQ slots
     std::vector<uint64_t> wake_matrix_src1;
@@ -107,22 +111,34 @@ private:
   bool entry_all_dirty = false;
   bool has_spec_t1_ = false;
   bool has_spec_rr_ = false;
+  bool has_src_byp_ = false;
+  bool has_rf_rr_ = false;
   std::vector<uint64_t> slot_dirty;
   std::vector<uint64_t> d_vmask;     // bit i = entry[i].valid, so scans visit only the live slots
   std::vector<uint64_t> alloc_mask_; // CFG_IQ_SAME_CYCLE_REUSE = 0: the valid bits at the start of the edge (the slots an enqueue may take)
-  std::vector<uint64_t> ready_bits;  // valid && is_ready(q_.entry[i]) && spec_rr[i] == 0, refreshed in seq()
+  std::vector<uint64_t> ready_bits;  // valid && is_ready(q_.entry[i]) && spec_rr[i] == 0 && rf_rr[i] == 0, refreshed in seq()
   void refresh_ready(int i) {
     const Regs &q = q_;
     const uint64_t bit = 1ull << (i & 63);
-    if (q.entry[i].valid && is_ready(q.entry[i]) && q.spec_rr[i] == 0) ready_bits[i >> 6] |= bit;
+    if (q.entry[i].valid && is_ready(q.entry[i]) && q.spec_rr[i] == 0 && q.rf_rr[i] == 0) ready_bits[i >> 6] |= bit;
     else ready_bits[i >> 6] &= ~bit;
   }
   void mark_slot(int i) {
     slot_dirty[i >> 6] |= 1ull << (i & 63);
     entry_dirty = true;
   }
+  bool slot_need_rf_park(int idx) const {
+    if (id_ == IQ_FP) return false;
+    const auto &u = q_.entry[idx].uop;
+    const uint8_t byp = q_.src_byp[idx];
+    const bool s1_rf = u->src1_en && (u->src1_preg != 0) && (u->src1_preg < PRF_NUM) && ((byp & 0x5u) == 0);
+    const bool s2_rf = (id_ != IQ_MEM) && u->src2_en && (u->src2_preg != 0) && (u->src2_preg < PRF_NUM) &&
+                       ((byp & 0xAu) == 0);
+    return s1_rf || s2_rf;
+  }
   std::vector<uint32_t> wake_pregs_;   // this cycle's wake-ups (the valid channels of the bus), applied at seq
   std::vector<uint8_t> wake_spec_masks_;
+  std::vector<uint8_t> wake_exu_byp_;
 
 public:
   IssueQueue(const IssueQueueConfig &cfg)
@@ -135,6 +151,8 @@ public:
     q_.entry.resize(size);
     q_.spec_t1.assign(size, 0);
     q_.spec_rr.assign(size, 0);
+    q_.src_byp.assign(size, 0);
+    q_.rf_rr.assign(size, 0);
     slot_dirty.assign((size + 63) / 64, 0);
     ready_bits.assign((size + 63) / 64, 0);
     d_vmask.assign((size + 63) / 64, 0);
@@ -165,19 +183,23 @@ public:
   }
 
   // The registers woken this cycle (the valid channels of the wake-up bus, in channel order); applied at seq.
-  void set_wakeup(const uint32_t *pregs, int n, const uint8_t *spec_masks = nullptr) {
+  void set_wakeup(const uint32_t *pregs, int n, const uint8_t *spec_masks = nullptr, const uint8_t *exu_byp = nullptr) {
     wake_pregs_.assign(pregs, pregs + n);
     if (spec_masks) wake_spec_masks_.assign(spec_masks, spec_masks + n);
     else wake_spec_masks_.assign(n, 0);
+    if (exu_byp) wake_exu_byp_.assign(exu_byp, exu_byp + n);
+    else wake_exu_byp_.assign(n, 0);
   }
-  void set_cancel(const uint32_t *pregs, int n, uint8_t port_mask = 0) {
+  void set_cancel(const uint32_t *pregs, int n, uint8_t port_mask = 0, uint32_t rf_cancel_mask = 0) {
     cancel_pregs_.assign(pregs, pregs + n);
     cancel_port_mask_ = port_mask;
+    rf_cancel_mask_ = rf_cancel_mask;
   }
 
 private:
   std::vector<uint32_t> cancel_pregs_;
   uint8_t cancel_port_mask_ = 0;
+  uint32_t rf_cancel_mask_ = 0;
   bool in_cancel(uint32_t preg) const {
     for (uint32_t p : cancel_pregs_) if (p == preg) return true;
     return false;
@@ -192,7 +214,7 @@ private:
     for (size_t w = 0; w < d_vmask.size(); w++)
       for (uint64_t m = d_vmask[w]; m; m &= m - 1) {
         const int idx = int(w * 64) + __builtin_ctzll(m);
-        if (q_.spec_rr[idx] != 0) continue;
+        if (q_.spec_rr[idx] != 0 || q_.rf_rr[idx] != 0) continue;
         auto &ent = q_.entry[idx];
         bool chg = false;
         if (ent.uop->src1_en && !ent.uop.src1_busy && in_cancel(ent.uop->src1_preg)) { ent.uop.src1_busy = true; chg = true; }
@@ -214,6 +236,7 @@ private:
         continue;
       }
       const uint8_t spec_m = (i < int(wake_spec_masks_.size())) ? wake_spec_masks_[i] : 0;
+      const bool exu_b = (i < int(wake_exu_byp_.size())) && (wake_exu_byp_[i] != 0) && (preg != 0) && (preg < PRF_NUM);
       size_t row_base = matrix_row_base(preg);
 
       for (int w = 0; w < wake_words_per_row; w++) {
@@ -221,10 +244,11 @@ private:
         while (mask1) {
           int bit = __builtin_ctzll(mask1);
           int idx = (w << 6) + bit;
-          if (idx < size && q_.entry[idx].valid && q_.spec_rr[idx] == 0 && q_.entry[idx].uop->src1_en &&
-              q_.entry[idx].uop.src1_busy && q_.entry[idx].uop->src1_preg == preg) {
+          if (idx < size && q_.entry[idx].valid && q_.spec_rr[idx] == 0 && q_.rf_rr[idx] == 0 &&
+              q_.entry[idx].uop->src1_en && q_.entry[idx].uop.src1_busy && q_.entry[idx].uop->src1_preg == preg) {
             q_.entry[idx].uop.src1_busy = false;
-            if (spec_m) { q_.spec_t1[idx] |= spec_m; has_spec_t1_ = true; }
+            if (spec_m) { q_.spec_t1[idx] |= spec_m; has_spec_t1_ = true; q_.src_byp[idx] |= 4u; has_src_byp_ = true; }
+            if (exu_b) { q_.src_byp[idx] |= 1u; has_src_byp_ = true; }
             mark_slot(idx);
           }
           mask1 &= (mask1 - 1);
@@ -235,10 +259,11 @@ private:
         while (mask2) {
           int bit = __builtin_ctzll(mask2);
           int idx = (w << 6) + bit;
-          if (idx < size && q_.entry[idx].valid && q_.spec_rr[idx] == 0 && q_.entry[idx].uop->src2_en &&
-              q_.entry[idx].uop.src2_busy && q_.entry[idx].uop->src2_preg == preg) {
+          if (idx < size && q_.entry[idx].valid && q_.spec_rr[idx] == 0 && q_.rf_rr[idx] == 0 &&
+              q_.entry[idx].uop->src2_en && q_.entry[idx].uop.src2_busy && q_.entry[idx].uop->src2_preg == preg) {
             q_.entry[idx].uop.src2_busy = false;
-            if (spec_m) { q_.spec_t1[idx] |= spec_m; has_spec_t1_ = true; }
+            if (spec_m) { q_.spec_t1[idx] |= spec_m; has_spec_t1_ = true; q_.src_byp[idx] |= 8u; has_src_byp_ = true; }
+            if (exu_b) { q_.src_byp[idx] |= 2u; has_src_byp_ = true; }
             mark_slot(idx);
           }
           mask2 &= (mask2 - 1);
@@ -250,8 +275,8 @@ private:
           while (mask3) {
             int bit = __builtin_ctzll(mask3);
             int idx = (w << 6) + bit;
-            if (idx < size && q_.entry[idx].valid && q_.spec_rr[idx] == 0 && q_.entry[idx].uop->src3_en &&
-                q_.entry[idx].uop.src3_busy && q_.entry[idx].uop->src3_preg == preg) {
+            if (idx < size && q_.entry[idx].valid && q_.spec_rr[idx] == 0 && q_.rf_rr[idx] == 0 &&
+                q_.entry[idx].uop->src3_en && q_.entry[idx].uop.src3_busy && q_.entry[idx].uop->src3_preg == preg) {
               q_.entry[idx].uop.src3_busy = false;
               if (spec_m) { q_.spec_t1[idx] |= spec_m; has_spec_t1_ = true; }
               mark_slot(idx);
@@ -283,11 +308,14 @@ public:
       if (in.issue_block || is_cancelled(q.entry[entry_idx].uop)) continue;
       const int why = in.grant_gate ? in.grant_gate(q.entry[entry_idx].uop, phys_port) : 0;
       if (!why) {
+        const bool rf_park = slot_need_rf_park(entry_idx);
         out.issue_grants[phys_port].valid = true;
         out.issue_grants[phys_port].uop = q.entry[entry_idx].uop;
         out.issue_grants[phys_port].spec_t1 = q.spec_t1[entry_idx];
+        out.issue_grants[phys_port].src_byp = q.src_byp[entry_idx];
+        out.issue_grants[phys_port].rf_park = rf_park;
         grants_live = true;
-        committed_indices.push_back(entry_idx);
+        committed_picks_.push_back({entry_idx, phys_port, rf_park});
       } else if (in.on_refuse) {
         in.on_refuse(why, alt_exists(phys_port));
       }
@@ -313,7 +341,10 @@ private:
       q_.entry[i].valid = true;
       q_.spec_t1[i] = inst.spec_t1;
       q_.spec_rr[i] = 0;
+      q_.src_byp[i] = inst.src_byp;
+      q_.rf_rr[i] = 0;
       if (inst.spec_t1) has_spec_t1_ = true;
+      if (inst.src_byp) has_src_byp_ = true;
       d_vmask[w] |= 1ull << (i & 63);
       set_dep_bits_for_slot(q_.entry[i], i);
 
@@ -333,6 +364,8 @@ private:
         q_.entry[i].valid = false;
         q_.spec_t1[i] = 0;
         q_.spec_rr[i] = 0;
+        q_.src_byp[i] = 0;
+        q_.rf_rr[i] = 0;
         d_vmask[w] &= ~(1ull << (i & 63));
         mark_slot(i);
         q_.count--;
@@ -344,8 +377,12 @@ private:
       e.valid = false;
     std::fill(q_.spec_t1.begin(), q_.spec_t1.end(), 0);
     std::fill(q_.spec_rr.begin(), q_.spec_rr.end(), 0);
+    std::fill(q_.src_byp.begin(), q_.src_byp.end(), 0);
+    std::fill(q_.rf_rr.begin(), q_.rf_rr.end(), 0);
     has_spec_t1_ = false;
     has_spec_rr_ = false;
+    has_src_byp_ = false;
+    has_rf_rr_ = false;
     std::fill(d_vmask.begin(), d_vmask.end(), 0);
     entry_dirty = true;
     entry_all_dirty = true;
@@ -357,18 +394,31 @@ private:
     std::fill(q_.wake_matrix_src3.begin(), q_.wake_matrix_src3.end(), 0);
   }
 
+  struct CommittedPick {
+    int idx;
+    int phys_port;
+    bool rf_park;
+  };
   int grant_free_prev_ = 0;
 
-  // apply the issue selection (remove non-speculative picks; park L1-spec picks in spec_rr for 1-cycle cancel confirmation)
-  void commit_issue(const std::vector<int> &indices) {
+  // apply the issue selection (remove non-parked picks; park L1-spec and/or RF-bank-read picks in RR for 1-cycle cancel confirmation)
+  void commit_issue(const std::vector<CommittedPick> &picks) {
     grant_free_prev_ = 0;
-    for (int idx : indices) {
+    for (const auto &pk : picks) {
+      const int idx = pk.idx;
       if (!q_.entry[idx].valid) continue;
       clear_dep_bits_for_slot(q_.entry[idx], idx);
-      if (q_.spec_t1[idx] != 0) {
-        q_.spec_rr[idx] = q_.spec_t1[idx];
-        q_.spec_t1[idx] = 0;
-        has_spec_rr_ = true;
+      const bool park_spec = (q_.spec_t1[idx] != 0);
+      if (park_spec || pk.rf_park) {
+        if (park_spec) {
+          q_.spec_rr[idx] = q_.spec_t1[idx];
+          q_.spec_t1[idx] = 0;
+          has_spec_rr_ = true;
+        }
+        if (pk.rf_park) {
+          q_.rf_rr[idx] = static_cast<uint8_t>(pk.phys_port + 1);
+          has_rf_rr_ = true;
+        }
         mark_slot(idx);
       } else {
         q_.entry[idx].valid = false;
@@ -381,39 +431,51 @@ private:
   }
 
 public:
-  // The clock edge: resolve RR-parked spec picks, park/remove this cycle's picks, restore cancelled busy bits,
+  // The clock edge: resolve RR-parked spec/RF picks, park/remove this cycle's picks, restore cancelled busy bits,
   // apply wake-ups, enqueue, flush/branch-clear, then refresh ready bits.
   void seq() {
     alloc_mask_ = d_vmask;
     std::vector<uint64_t> restored_rr_mask;
     bool has_restored_rr = false;
-    if (has_spec_rr_) {
+    if (has_spec_rr_ || has_rf_rr_) {
       restored_rr_mask.assign(d_vmask.size(), 0);
       for (size_t w = 0; w < d_vmask.size(); w++)
         for (uint64_t m = d_vmask[w]; m; m &= m - 1) {
           const int idx = int(w * 64) + __builtin_ctzll(m);
           const uint8_t sm = q_.spec_rr[idx];
-          if (sm == 0) continue;
-          if ((sm & cancel_port_mask_) == 0) {
+          const uint8_t rp = q_.rf_rr[idx];
+          if (sm == 0 && rp == 0) continue;
+          const bool lsu_cn = (sm & cancel_port_mask_) != 0;
+          const bool rf_cn = (rp != 0) && ((rf_cancel_mask_ & (1u << (rp - 1))) != 0);
+          if (!lsu_cn && !rf_cn) {
             q_.entry[idx].valid = false;
             q_.spec_rr[idx] = 0;
+            q_.rf_rr[idx] = 0;
             d_vmask[w] &= ~(1ull << (idx & 63));
             mark_slot(idx);
             q_.count--;
           } else {
             q_.spec_rr[idx] = 0;
-            restored_rr_mask[w] |= (1ull << (idx & 63));
-            has_restored_rr = true;
+            q_.rf_rr[idx] = 0;
+            if (lsu_cn) {
+              restored_rr_mask[w] |= (1ull << (idx & 63));
+              has_restored_rr = true;
+            }
             mark_slot(idx);
           }
         }
       has_spec_rr_ = false;
+      has_rf_rr_ = false;
     }
-    commit_issue(committed_indices);
-    committed_indices.clear();
+    commit_issue(committed_picks_);
+    committed_picks_.clear();
     if (has_spec_t1_) {
       std::fill(q_.spec_t1.begin(), q_.spec_t1.end(), 0);
       has_spec_t1_ = false;
+    }
+    if (has_src_byp_) {
+      std::fill(q_.src_byp.begin(), q_.src_byp.end(), 0);
+      has_src_byp_ = false;
     }
     if (!cancel_pregs_.empty()) apply_cancel(has_restored_rr ? &restored_rr_mask : nullptr);
     else Assert(!has_restored_rr && "restored spec_rr without cancel_pregs");
@@ -443,7 +505,7 @@ private:
   std::vector<std::pair<int, int>> sched_result;
   std::vector<int> ready_indices;
   std::vector<uint8_t> inst_issued;
-  std::vector<int> committed_indices;
+  std::vector<CommittedPick> committed_picks_;
   bool grants_live = true;  // out.issue_grants may hold a payload (conservative until the first comb_issue)
 
   static bool port_uop_allowed(int phys_port, const Uop &u) {
@@ -544,19 +606,48 @@ private:
       return result;
     }
 
+    bool std0_amo_s1 = false;
     for (int p = 0; p < num_ports; p++) {
+      if (id_ == IQ_STD && p > 0 && std0_amo_s1) continue;  // STD0 AMO src1 borrows STD1's INT read port
+      const bool port_has_br = (ports[p].capability_mask & OP_MASK_BR) != 0;
+      if (port_has_br) {
+        // BR-capable INT ports (Port 4/5): oldest ready branch/jump first (matches 32-entry age matrix), fallback to lowest-slot ALU.
+        int best_br = -1;
+        for (int idx : ready_indices) {
+          if (inst_issued[idx]) continue;
+          const uint64_t op_bit = 1ULL << q_.entry[idx].uop.op;
+          if (!(op_bit & OP_MASK_BR)) continue;
+          if (!port_uop_allowed(ports[p].port_idx, q_.entry[idx].uop)) continue;
+          if (in.presel_ok && !in.presel_ok(q_.entry[idx].uop, ports[p].port_idx)) continue;
+          if (best_br < 0) {
+            best_br = idx;
+          } else {
+            const auto &a = q_.entry[idx].uop;
+            const auto &b = q_.entry[best_br].uop;
+            const bool older = (a->rob_flag == b->rob_flag) ? (a->rob_idx < b->rob_idx)
+                                                            : (a->rob_idx > b->rob_idx);
+            if (older) best_br = idx;
+          }
+        }
+        if (best_br >= 0) {
+          result.push_back({best_br, ports[p].port_idx});
+          inst_issued[best_br] = 1;
+          continue;
+        }
+      }
+
+      const bool port_no_pc =
+          (ports[p].port_idx >= IQ_ALU_PORT_BASE &&
+           ports[p].port_idx < IQ_ALU_PORT_BASE + ALU_NUM &&
+           !port_has_br);
+
       for (int idx : ready_indices) {
         if (inst_issued[idx]) {
           continue;
         }
-        
+
         uint32_t op_type = q_.entry[idx].uop.op;
         uint64_t op_bit = (1ULL << op_type);
-        const bool port_no_pc =
-            (ports[p].port_idx >= IQ_ALU_PORT_BASE &&
-             ports[p].port_idx < IQ_ALU_PORT_BASE + ALU_NUM &&
-             ports[p].port_idx != IQ_ALU_PORT_BASE &&
-             ports[p].port_idx != IQ_ALU_PORT_BASE + 2);
 
         if ((ports[p].capability_mask & op_bit) &&
             !(port_no_pc && q_.entry[idx].uop->src1_is_pc) &&
@@ -564,6 +655,7 @@ private:
             (!in.presel_ok || in.presel_ok(q_.entry[idx].uop, ports[p].port_idx))) {
           result.push_back({idx, ports[p].port_idx});
           inst_issued[idx] = 1;
+          if (id_ == IQ_STD && p == 0 && q_.entry[idx].uop->src1_en) std0_amo_s1 = true;
           break; // Move to the next port
         }
       }
