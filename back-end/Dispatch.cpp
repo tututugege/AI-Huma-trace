@@ -4,6 +4,20 @@
 #include "config.h"
 #include "util.h"
 
+namespace {
+inline bool is_br_inst(const Uop &inst) {
+  const InstType t = decode_inst_type(inst->type);
+  return t == BR || t == JAL || t == JALR;
+}
+inline bool is_int_steer_inst(const Uop &inst) {
+  if (is_eliminated_move(inst)) return false;
+  const InstType t = decode_inst_type(inst->type);
+  return t == ADD || t == MUL || t == NOP || t == FENCE || t == ECALL ||
+         t == MRET || t == SRET || t == SFENCE_VMA || t == FENCE_I ||
+         t == EBREAK || t == WFI;
+}
+}  // namespace
+
 // A source woken by this cycle's wake-up bus (it carries the load write-backs too) is no longer busy.
 void Dispatch::apply_wakeup_to_uop(Uop &uop) const {
   const IssAwakeIO &w = *in.iss_awake;
@@ -21,6 +35,7 @@ void Dispatch::init() {
   for (int &o : stq_port_owner) o = -1;
   for (int &o : ldq_port_owner) o = -1;
   std::memset(q_.busy_table, 0, sizeof(q_.busy_table));
+  q_.br_tog = 0;
 }
 
 // The instructions of the stage go to the ROB's input (out.dis2rob.uop, also this cycle's working copy of each slot) with
@@ -107,6 +122,19 @@ void Dispatch::comb_dispatch() {
   const bool global_flush = in.rob_bcast->flush || in.dec_bcast->mispred || in.rob2dis->stall;
   int usage[IQ_NUM] = {0};
   int rob_used = 0;  // ROB entries taken by the older slots of this group
+  bool br_par[DECODE_WIDTH] = {};
+  bool int_par[DECODE_WIDTH] = {};
+  {
+    bool bp = false, ip = false;
+    for (int i = 0; i < DECODE_WIDTH; i++) {
+      br_par[i] = bp;
+      int_par[i] = ip;
+      if (q.inst_valid[i]) {
+        bp ^= is_br_inst(q.inst_r[i]);
+        ip ^= is_int_steer_inst(q.inst_r[i]);
+      }
+    }
+  }
   bool stalled = false, fired = false;
   for (int i = 0; i < DECODE_WIDTH; i++) {
     out.dis2rob.dis_fire[i] = false;
@@ -122,9 +150,14 @@ void Dispatch::comb_dispatch() {
     for (int k = 0; k < cnt; k++) expect |= rob_cplt_mask_from_kind(uops[k].kind);
     // SC returns its 0/1 result through the load-like write-back and still completes an STD
     if (type == AMO && (u->func7 >> 2) == AmoOp::SC) expect = ROB_CPLT_G0 | ROB_CPLT_G2;
+    auto steer_iq = [&](const UopPacket &pkt) {
+      const bool to_int1 = (pkt.kind == UK_BR) ? (static_cast<bool>(q.br_tog) ^ br_par[i])
+                                               : ((!static_cast<bool>(q.br_tog)) ^ int_par[i]);
+      return route_iq(pkt.kind, pkt.uop.op, to_int1);
+    };
     int lane_use[IQ_NUM] = {0};   // uops of this instruction already counted for each queue (a memory queue can take two: LD + STA of an AMO)
     for (int k = 0; k < cnt && fit_[i]; k++) {
-      const int iq = route_iq(uops[k].kind, uops[k].uop.op, u->rob_idx);
+      const int iq = steer_iq(uops[k]);
       const int u_iq = usage[iq] + lane_use[iq]++;
       fit_[i] = u_iq < GLOBAL_IQ_CONFIG[iq].dispatch_width && u_iq < in.iss2dis->ready_num[iq];
       if (!fit_[i]) {
@@ -142,7 +175,7 @@ void Dispatch::comb_dispatch() {
     fired = true;
     u->expect_mask = expect;
     for (int k = 0; k < cnt; k++) {
-      const int iq = route_iq(uops[k].kind, uops[k].uop.op, u->rob_idx);
+      const int iq = steer_iq(uops[k]);
       out.dis2iss.req[iq][usage[iq]].valid = true;
       out.dis2iss.req[iq][usage[iq]].uop = uops[k].uop;
       usage[iq]++;
@@ -185,12 +218,18 @@ void Dispatch::seq() {
     if (in.iss_awake->wake[k].valid) d.busy_table[in.iss_awake->wake[k].preg] = false;
     if (distr_on() && in.iss_awake->wake[k].valid && in.iss_awake->wake[k].preg == 123) std::fprintf(stderr, "DISTR %llu WAKE123 ch=%d\n", (unsigned long long)g_dbg_cycle, k);
   }
+  bool fired_br_par = false, fired_int_par = false;
   for (int i = 0; i < DECODE_WIDTH; i++) {
+    if (out.dis2rob.dis_fire[i]) {
+      fired_br_par ^= is_br_inst(d.inst_r[i]);
+      fired_int_par ^= is_int_steer_inst(d.inst_r[i]);
+    }
     if (out.dis2rob.dis_fire[i] && d.inst_r[i].dest_en && !is_eliminated_move(d.inst_r[i]))
       d.busy_table[d.inst_r[i]->dest_preg] = true;
     if (distr_on() && out.dis2rob.dis_fire[i] && d.inst_r[i].dest_en && d.inst_r[i]->dest_preg == 123)
       std::fprintf(stderr, "DISTR %llu SET123 lane=%d rob=%d pc=%llx elim=%d\n", (unsigned long long)g_dbg_cycle, i, (int)d.inst_r[i]->rob_idx, (unsigned long long)d.inst_r[i]->dbg.pc, (int)is_eliminated_move(d.inst_r[i]));
   }
+  d.br_tog = static_cast<bool>(d.br_tog) ^ (fired_br_par || fired_int_par);
   const Regs &q = q_;
   const bool kill = in.rob_bcast->flush || in.dec_bcast->mispred;
   for (int i = 0; i < DECODE_WIDTH; i++) {
@@ -229,7 +268,6 @@ namespace {
 struct Piece {
   int kind, op;
   int src1_en, src2_en, dest_en;
-  bool imm4;    // immediate becomes the instruction length (the "PC + 4" link value; 2 for a compressed instruction)
   bool atomic;  // marks the STD of an atomic
 };
 }  // namespace
@@ -240,8 +278,8 @@ int Dispatch::decompose_inst(const Uop &inst, UopPacket *out) {
   Piece pieces[MAX_UOPS_PER_INST];
   int n = 0;
   if (is_eliminated_move(inst)) return 0;  // renamed away by move elimination: completes in the ROB at dispatch
-  auto add = [&](int kind, int op, int s1 = -1, int s2 = -1, int dst = -1, bool imm4 = false, bool atomic = false) {
-    pieces[n++] = {kind, op, s1, s2, dst, imm4, atomic};
+  auto add = [&](int kind, int op, int s1 = -1, int s2 = -1, int dst = -1, bool atomic = false) {
+    pieces[n++] = {kind, op, s1, s2, dst, atomic};
   };
   switch (type) {
   case ADD:   add(UK_INT, UOP_ADD); break;
@@ -262,24 +300,22 @@ int Dispatch::decompose_inst(const Uop &inst, UopPacket *out) {
     add(UK_STA, UOP_STA, -1, 0);
     add(UK_STD, UOP_STD, 0, 1);
     break;
-  case JALR:  // link value through the integer queue, then the jump (needs the base register)
-    add(UK_INT, UOP_ADD, 0, 0, -1, true);
-    add(UK_BR, UOP_JUMP, 1, -1, 0);
+  case JALR:  // single uop on BRU (Port 4/5): computes jump target and link value pc + ilen
+    add(UK_BR, UOP_JUMP, 1, 0, -1);
     break;
   case JAL:
-    add(UK_INT, UOP_ADD, 0, 0, -1, true);
-    add(UK_BR, UOP_JUMP, -1, -1, 0);
+    add(UK_BR, UOP_JUMP, 0, 0, -1);
     break;
   case AMO:
     if (amo == AmoOp::LR) {
       add(UK_LD, UOP_LOAD, -1, 0);
     } else if (amo == AmoOp::SC) {  // the 0/1 result comes back through the STA write-back port
       add(UK_STA, UOP_STA, -1, 0, 1);
-      add(UK_STD, UOP_STD, 0, -1, 0, false, true);
+      add(UK_STD, UOP_STD, 0, -1, 0, true);
     } else {  // read-modify-write: load, store address, store data (data source patched below)
       add(UK_LD, UOP_LOAD, -1, 0);
       add(UK_STA, UOP_STA, -1, 0, 0);
-      add(UK_STD, UOP_STD, -1, -1, 0, false, true);
+      add(UK_STD, UOP_STD, -1, -1, 0, true);
     }
     break;
   case NOP:        add(UK_INT, UOP_ADD); break;
@@ -304,7 +340,6 @@ int Dispatch::decompose_inst(const Uop &inst, UopPacket *out) {
     if (p.src1_en >= 0) u->src1_en = p.src1_en;
     if (p.src2_en >= 0) u->src2_en = p.src2_en;
     if (p.dest_en >= 0) u.dest_en = p.dest_en;
-    if (p.imm4) u->imm = ilen_of(u->is_rvc);
     if (p.atomic) u->is_atomic = true;
   }
   if (type == AMO && amo != AmoOp::LR && amo != AmoOp::SC) {

@@ -147,6 +147,7 @@ inline void resolve_branch(ExuInst &inst) {
                    (!br_taken && !pred_taken));
   inst.br_taken = br_taken;
   inst.diag_val = br_taken ? pc_br : (inst_pc + ilen_of(inst->is_rvc));
+  if (inst.op == UOP_JUMP && inst.dest_en) inst.result = inst_pc + ilen_of(inst->is_rvc);
 }
 
 }  // namespace fu

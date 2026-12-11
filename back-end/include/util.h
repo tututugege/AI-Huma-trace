@@ -33,14 +33,14 @@ inline uint8_t rob_cplt_popcount(wire<ROB_CPLT_MASK_WIDTH> mask) {
 }
 
 // The queue a uop of kind `kind` (UopKind) is enqueued in: loads and store addresses go to IQ_MEM;
-// integer uops split across IQ_INT / IQ_INT1 (CSR -> IQ_INT, I2F -> IQ_INT1, others by rob_idx parity).
-inline int route_iq(int kind, int op = 0, uint32_t rob_idx = 0) {
+// integer and branch uops split across IQ_INT / IQ_INT1 (CSR/DIV -> IQ_INT, I2F -> IQ_INT1, others steered by Dispatch).
+inline int route_iq(int kind, int op = 0, bool to_int1 = false) {
   switch (kind) {
-  case UK_INT: return (op == UOP_CSR || op == UOP_DIV) ? IQ_INT : op == UOP_I2F ? IQ_INT1 : (rob_idx & 1 ? IQ_INT1 : IQ_INT);
+  case UK_INT: return (op == UOP_CSR || op == UOP_DIV) ? IQ_INT : op == UOP_I2F ? IQ_INT1 : (to_int1 ? IQ_INT1 : IQ_INT);
+  case UK_BR:  return to_int1 ? IQ_INT1 : IQ_INT;
   case UK_LD:
   case UK_STA: return IQ_MEM;
   case UK_STD: return IQ_STD;
-  case UK_BR:  return IQ_BR;
   default:     return IQ_FP;
   }
 }
@@ -48,10 +48,10 @@ inline int route_iq(int kind, int op = 0, uint32_t rob_idx = 0) {
 inline wire<ROB_CPLT_MASK_WIDTH> rob_cplt_mask_from_kind(int kind) {
   switch (kind) {
   case UK_INT:
+  case UK_BR:
   case UK_LD:
   case UK_FP:
     return ROB_CPLT_G0;
-  case UK_BR:
   case UK_STA:
     return ROB_CPLT_G1;
   case UK_STD:
@@ -72,9 +72,6 @@ inline wire<ROB_CPLT_MASK_WIDTH> rob_cplt_mask_from_issue_port(int port_idx) {
   }
   if (port_idx >= ROB_WB_FP_BASE && port_idx < ROB_WB_FP_BASE + GLOBAL_IQ_CONFIG[IQ_FP].port_num) {
     return ROB_CPLT_G0;
-  }
-  if (port_idx >= ROB_WB_BR_BASE && port_idx < ROB_WB_BR_BASE + BRU_NUM) {
-    return ROB_CPLT_G1;
   }
   if (port_idx >= ROB_WB_STA_BASE &&
       port_idx < ROB_WB_STA_BASE + LSU_STA_COUNT) {

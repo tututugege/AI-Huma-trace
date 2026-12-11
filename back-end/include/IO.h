@@ -240,6 +240,8 @@ struct IssPrfIO {
     wire<1> valid = {};
     Uop uop = {};
     uint8_t spec_mask = 0;  // 4-bit load-port mask of unverified L1-spec loads that woke this uop
+    uint8_t src_byp = 0;    // bit0: src1 EXU bypass, bit1: src2 EXU bypass, bit2: src1 L1-LSU bypass, bit3: src2 L1-LSU bypass
+    bool rf_park = false;   // true if uop may perform an INT PRF bank read in RR (parked 1 cycle in IQ for RF cancel/replay)
   };
 
   IssPrfEntry iss_entry[ISSUE_WIDTH] = {};
@@ -250,7 +252,8 @@ struct ExeIssIO {
   wire<1> div_wb_in2 = 0;
   wire<1> div_wake_valid = 0;
   wire<PRF_IDX_WIDTH> div_wake_preg = 0;
-  int inflight_loads = 0;  // LSU_RQ: registered loads currently in EXU RR + EX AGU slots
+  int inflight_loads = 0;       // LSU_RQ: registered loads currently in EXU RR + EX AGU slots
+  uint32_t rf_cancel_mask = 0;  // bit p (0..IQ_FP_PORT_BASE-1): RR-stage INT PRF bank conflict cancelled port p
 };
 
 struct LsuVioReq {

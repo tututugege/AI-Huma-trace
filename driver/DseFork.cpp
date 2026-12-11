@@ -46,7 +46,7 @@ void set_cap(DseCaps &c, const std::string &key, int v, const std::string &line)
       {"ldq", &c.ldq, LDQ_SIZE, 1},                    {"stq", &c.stq, STQ_SIZE, 1},
       {"mshr", &c.mshr, DCACHE_MSHR_ENTRIES, 1},       {"iq_int", &c.iq_int, IQ_INT_SIZE, 1},
       {"iq_mem", &c.iq_mem, CFG_MEM_IQ_SIZE, 1},       {"iq_std", &c.iq_std, CFG_STD_IQ_SIZE, 1},
-      {"iq_br", &c.iq_br, CFG_BR_IQ_SIZE, 1},          {"iq_fp", &c.iq_fp, CFG_FP_IQ_SIZE, 1},
+      {"iq_fp", &c.iq_fp, CFG_FP_IQ_SIZE, 1},
   };
   for (const K &k : keys)
     if (key == k.name) {
@@ -137,7 +137,7 @@ int dse_fork() {
       const DseCaps &c = g_dse;
       std::cout << "[DSE] config " << g_cfgs[i].name << ": rob=" << c.rob << " prf=" << c.prf << " fprf=" << c.fprf
                 << " br=" << c.br << " ldq=" << c.ldq << " stq=" << c.stq << " mshr=" << c.mshr << " iq_int=" << c.iq_int
-                << " iq_mem=" << c.iq_mem << " iq_std=" << c.iq_std << " iq_br=" << c.iq_br << " iq_fp=" << c.iq_fp << std::endl;
+                << " iq_mem=" << c.iq_mem << " iq_std=" << c.iq_std << " iq_fp=" << c.iq_fp << std::endl;
       return -1;
     }
     pids[i] = p;
