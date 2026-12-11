@@ -108,45 +108,9 @@ struct L1iModel {
   }
 };
 
-// LLC: line-granular tag state with the DUT's policy (hit or refill leaves the round-robin pointer after the way).
-struct LlcModel {
-  axi_interconnect::AXI_LLCConfig cfg;
-  uint32_t sets = 0, ways = 0;
-  std::vector<uint32_t> tag;
-  std::vector<uint8_t> valid, dirty;
-  std::vector<uint32_t> repl;
-  uint64_t dirty_lines = 0;
-  void init(const axi_interconnect::AXI_LLCConfig &c) {
-    cfg = c; sets = c.set_count(); ways = c.ways;
-    tag.assign(size_t(sets) * ways, 0); valid.assign(tag.size(), 0); dirty.assign(tag.size(), 0); repl.assign(sets, 0);
-  }
-  bool enabled() const { return sets != 0; }
-  // read: allocate clean on a miss; write: a dirty line (hit or allocate). Returns true on a miss.
-  bool access(uint32_t pa, bool is_write) {
-    const uint32_t set = axi_interconnect::AXI_LLC::set_index(cfg, pa), t = axi_interconnect::AXI_LLC::tag_of(cfg, pa);
-    const size_t base = size_t(set) * ways;
-    int hit = -1, inv = -1;
-    for (uint32_t w = 0; w < ways; ++w) {
-      if (valid[base + w]) { if (tag[base + w] == t) { hit = int(w); break; } }
-      else if (inv < 0) inv = int(w);
-    }
-    const bool miss = hit < 0;
-    const uint32_t way = hit >= 0 ? uint32_t(hit) : (inv >= 0 ? uint32_t(inv) : repl[set] % ways);
-    if (miss) {
-      if (valid[base + way] && dirty[base + way]) --dirty_lines;
-      valid[base + way] = 1; tag[base + way] = t; dirty[base + way] = 0;
-    }
-    if (is_write && !dirty[base + way]) { dirty[base + way] = 1; ++dirty_lines; }
-    repl[set] = (way + 1) % ways;
-    return miss;
-  }
-};
-
 struct Warm {
   TlbModel itlb{ITLB_ENTRIES}, dtlb{DTLB_ENTRIES};
   L1iModel l1i;
-  LlcModel llc;
-  bool llc_ready = false;
 };
 std::unique_ptr<Warm> g_warm;   // the replay's state, from fast_warm_replay to fast_warm_install
 
@@ -158,7 +122,6 @@ bool fast_warm_replay(SimCpu &cpu, bool skip_until_mret, uint64_t steps, FastWar
   RefCpuContext *rc = refcore_ctx();
   g_warm = std::make_unique<Warm>();
   Warm &W = *g_warm;
-  W.llc.init(cpu.axi.interconnect.get_llc_config());
   const uint64_t t0 = static_cast<uint64_t>(sim_time);
   refcpu_set_sim_time(rc, t0);
   // The reference core delivers the timer / external interrupts itself during the replay (in the detailed run the trace
@@ -210,14 +173,6 @@ bool fast_warm_replay(SimCpu &cpu, bool skip_until_mret, uint64_t steps, FastWar
                 cpu.axi.l3.warm_access(l2_ev, l2_ev_dirty);
               }
               if (l2_miss && !vmode) {
-                cpu.axi.l3.warm_access(ipa, false);
-              }
-            }
-          } else if (W.llc.enabled()) {
-            ++st.llc_acc;
-            if (W.llc.access(ipa, false)) {
-              ++st.llc_miss;
-              if (cpu.axi.l3.enabled() && !cpu.axi.l3.get_config().victim_mode) {
                 cpu.axi.l3.warm_access(ipa, false);
               }
             }
@@ -289,15 +244,6 @@ bool fast_warm_replay(SimCpu &cpu, bool skip_until_mret, uint64_t steps, FastWar
                 cpu.axi.l3.warm_access(pa, false);
               }
             }
-          } else if (W.llc.enabled()) {
-            if (wb != 0xffffffffu) W.llc.access(wb, true);
-            ++st.llc_acc;
-            if (W.llc.access(pa, false)) {
-              ++st.llc_miss;
-              if (cpu.axi.l3.enabled() && !cpu.axi.l3.get_config().victim_mode) {
-                cpu.axi.l3.warm_access(pa, false);
-              }
-            }
           }
         }
       }
@@ -315,11 +261,4 @@ void fast_warm_install(SimCpu &cpu) {
   cpu.front.warm_icache(W.l1i.tag, W.l1i.valid);
   cpu.front.warm_itlb(W.itlb.e.data(), int(W.itlb.e.size()), W.itlb.ptr);
   cpu.back.warm_dtlb(W.dtlb.e.data(), int(W.dtlb.e.size()), W.dtlb.ptr);
-  if (!cpu.axi.l2.enabled() && W.llc.enabled()) {
-    for (uint32_t set = 0; set < W.llc.sets; ++set) {
-      const size_t b = size_t(set) * W.llc.ways;
-      cpu.mem_subsystem.llc_warm_set(set, &W.llc.tag[b], &W.llc.valid[b], &W.llc.dirty[b], W.llc.repl[set]);
-    }
-    cpu.axi.interconnect.warm_set_llc_dirty_lines(uint32_t(W.llc.dirty_lines));
-  }
 }

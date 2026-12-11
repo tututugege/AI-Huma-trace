@@ -36,7 +36,7 @@ TOPS = {
                           call='mem_subsystem.{m}.', own='{m}.', alias=None),   # alias: its pointer members (SimCpu::init)
 }
 MODULES = [   # (path, class), in each top's tie-break order
-    ('back.pre', 'PreIduQueue'), ('back.rename', 'Ren'), ('back.idu', 'Idu'), ('back.lsu', 'RealLsu'),
+    ('back.pre', 'FtqIbuf'), ('back.rename', 'Ren'), ('back.idu', 'Idu'), ('back.lsu', 'RealLsu'),
     ('back.rob', 'Rob'), ('back.dis', 'Dispatch'), ('back.exu', 'Exu'), ('back.isu', 'Isu'),
     ('front.core.ctrl', 'FrontControl'), ('front.core.bpu_pipe', 'BpuPipe'),
     ('front.core.inst_port', 'InstPort'),
@@ -53,9 +53,7 @@ SUBMODULES = {
     'RealLsu': [(r'\bdtlb\s*\.\s*(\w+)\s*\(', 'TlbMmu', {'walk_req': 'out.dtlb_walk', 'walk_resp': 'in.dtlb_walk'})],
     'ICacheTop': [(r'\bitlb\s*\.\s*(\w+)\s*\(', 'TlbMmu', {'walk_req': 'out.itlb_walk', 'walk_resp': 'in.itlb_walk'})],
     'PeripheralAxi': [(r'\bperipheral_model\s*->\s*(\w+)\s*\(', 'PeripheralModel', {'csr_interrupt_inject': 'out.csr_interrupt_inject'})],
-    'AxiSubsystem': [(r'\binterconnect\s*\.\s*(\w+)\s*\(', 'AXI_Interconnect',
-                      {'read_ports': 'out.read_ports', 'write_ports': 'out.write_ports'}),
-                     (r'\bl2\s*\.\s*(\w+)\s*\(', 'AXI_L2',
+    'AxiSubsystem': [(r'\bl2\s*\.\s*(\w+)\s*\(', 'AXI_L2',
                       {'read_ports': 'out.read_ports', 'write_ports': 'out.write_ports'})],
 }
 # a call through a port to an object's method: the part of the object it reads or writes (else: a const method reads it,

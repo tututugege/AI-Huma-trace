@@ -138,14 +138,9 @@ def top_domain(root, ASSIGN):
             b = ic[1]
         return scan_paths(b, ASSIGN, src, notes, f'{obj}.{meth}', roots=members, prefix=obj + '.')
 
-    ax_members = ('read_ports', 'write_ports', 'axi_ddr_io', 'axi_mmio_io', 'llc_lookup_in_', 'llc_lookup_in')
-    for meth in ('comb_outputs', 'comb_inputs', 'set_llc_lookup_in'):
-        S['axi.interconnect.' + meth] = class_summary('axi.interconnect', 'AXI_Interconnect', meth, ax_members)
     for obj, cls in (('axi.ddr', 'SimDDR'), ('axi.mmio', 'MMIO_Bus_AXI4')):
         for meth in ('comb_outputs', 'comb_inputs'):
             S[obj + '.' + meth] = class_summary(obj, cls, meth, ('io',))
-    S['mem_subsystem.llc_comb_outputs'] = class_summary('mem_subsystem', 'MemSubsystem', 'llc_comb_outputs', ('axi_kit_runtime',))
-    S['mem_subsystem.llc_lookup_in'] = ({'mem_subsystem.axi_kit_runtime'}, set())
 
     # ---- phases: cycle() inlined -------------------------------------------------------------------------------------
     rows = []

@@ -24,7 +24,7 @@ struct PendingBpuSeqTxn {
   wire<1> reset = false;
 };
 
-// The front end's own registers (Unified FTQ-64 lives in PreIduQueue): q = the value of this cycle, comb builds d, seq copies d to q.
+// The front end's own registers (Unified FTQ-64 lives in FtqIbuf): q = the value of this cycle, comb builds d, seq copies d to q.
 struct FrontRegs {
   wire<1> predecode_refetch = false;          // the predecode checker flushed last cycle: refetch from predecode_refetch_address
   fetch_addr_t predecode_refetch_address = 0;

@@ -1,12 +1,12 @@
 #include "BackPorts.h"
-#include "PreIduQueue.h"
+#include "FtqIbuf.h"
 #include "types.h"
 
 #include <cstring>
 #include <cstdlib>
 
 
-FtqPc PreIduQueue::ftq_pc(uint32_t idx, uint32_t off) const {
+FtqPc FtqIbuf::ftq_pc(uint32_t idx, uint32_t off) const {
   const Regs &q = q_;
   const FTQEntry &entry = q.ftq_lookup_entries[idx];
   FtqPc r;
@@ -21,7 +21,7 @@ FtqPc PreIduQueue::ftq_pc(uint32_t idx, uint32_t off) const {
 // BPU S2 (s2_ptr), Predecode (pd_ptr), and Commit (comm_ptr).
 
 // Drop every block younger than the one holding the mispredicted branch.
-void PreIduQueue::ftq_recover(int new_tail) {
+void FtqIbuf::ftq_recover(int new_tail) {
   const uint32_t tail = static_cast<uint32_t>(new_tail) & (FTQ_SIZE - 1);
   const uint32_t discarded = (q_.bpu_ptr - tail) & (FTQ_SIZE - 1);
   for (uint32_t i = 0; i < discarded; i++) {
@@ -33,7 +33,7 @@ void PreIduQueue::ftq_recover(int new_tail) {
   q_.fresh_v = false;
 }
 
-void PreIduQueue::ftq_flush() {
+void FtqIbuf::ftq_flush() {
   q_.comm_ptr = q_.pd_ptr = q_.s2_ptr = q_.ifu_ptr = q_.bpu_ptr = 0;
   q_.fresh_v = false;
   q_.fresh_slot = 0;
@@ -43,7 +43,7 @@ void PreIduQueue::ftq_flush() {
   }
 }
 
-void PreIduQueue::init() {
+void FtqIbuf::init() {
   q_.ibuf.init();
   q_.flush_q = false;
   q_.comm_ptr = q_.pd_ptr = q_.s2_ptr = q_.ifu_ptr = q_.bpu_ptr = 0;
@@ -59,7 +59,7 @@ void PreIduQueue::init() {
 }
 
 // Publish the oldest DECODE_WIDTH buffered instructions to decode.
-void PreIduQueue::begin_cycle() {
+void FtqIbuf::begin_cycle() {
   const Regs &q = q_;
 
   const int n = q.ibuf.count() < DECODE_WIDTH ? q.ibuf.count() : DECODE_WIDTH;
@@ -73,7 +73,7 @@ void PreIduQueue::begin_cycle() {
 
 // Accept one checked fetch block per cycle if the instruction buffer has room for all its instructions;
 // its FTQ entry already lives at in.top_in->ftq_idx (allocated at BPU S0, filled at S2, updated at Predecode).
-void PreIduQueue::comb_accept_front() {
+void FtqIbuf::comb_accept_front() {
   const Regs &q = q_;
   begin_cycle();   // the first phase of the cycle: default outputs
   if (in.idu_br_latch->mispred || q.flush_q) return;  // the cycle after a mispredict / flush: ready stays false
@@ -112,7 +112,7 @@ void PreIduQueue::comb_accept_front() {
 }
 
 // The clock edge: update Unified FTQ-64 pointers/arrays (flush > mispred > S0/IFU/S2/PD/Commit) and ibuf.
-void PreIduQueue::seq() {
+void FtqIbuf::seq() {
   const bool flush = in.rob_bcast->flush, mispred = in.idu_br_latch->mispred;
   q_.flush_q = flush;   // the next cycle sees this cycle's ROB flush (accept_front stays closed)
   if (flush) {
@@ -237,7 +237,7 @@ void PreIduQueue::seq() {
 
 // What the predictor needs to train on each committing instruction: the fetched PC / direction and the prediction
 // metadata of its block (guaranteed within 8-bank window [comm_ptr .. comm_ptr + 7]).
-void PreIduQueue::comb_commit_info() {
+void FtqIbuf::comb_commit_info() {
   const Regs &q = q_;
 
   for (int i = 0; i < COMMIT_WIDTH; i++) {

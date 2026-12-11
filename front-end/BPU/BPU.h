@@ -527,10 +527,6 @@ struct OutputPayload {
   wire<1> out_pred_dir[FW];
   PredMeta meta;
   pc_t out_pred_base_pc;
-  wire<1> update_queue_full;  // the update queue drops instead of stalling: always 0
-  // free entries of the update queue / uBTB train queue at the start of the cycle (registered): compact ROB commit
-  // credits (EXP-028); 255 = no limit
-  uint8_t upd_free = 255, tq_free = 255;
 };
 
 }  // namespace bpuf

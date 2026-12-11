@@ -1,6 +1,6 @@
 #pragma once
 #include "IO.h"
-#include "PreIduQueue.h"
+#include "FtqIbuf.h"
 #include "config.h"
 class SimContext;
 

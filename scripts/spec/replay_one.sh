@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # usage: tm_one.sh <ckpt.gz>   -> tm/res/<bench>/<name>.log  (+ .done line in tm/res/<bench>.tsv)
-SIM=${SIM:-~/work/AI-Huma/trace-model/build/simulator}
+REPO_ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+SIM=${SIM:-$REPO_ROOT/trace-model/build/simulator}
 C=$1; b=$(basename $(dirname $C)); n=$(basename $C .gz)
 O=${OUT:?set by replay.sh}/$b; mkdir -p $O
 [ -f $O/$n.ok ] && exit 0
-python3 -I ${CKPT2STUB:-~/work/AI-Huma/function-model/tools/ckpt2stub.py} $C $O/$n.stub > $O/$n.stub.log 2>&1 || { echo "$b $n STUBFAIL" >> ${OUT:?set by replay.sh}/fail.txt; exit 1; }
+python3 -I ${CKPT2STUB:-$REPO_ROOT/function-model/tools/ckpt2stub.py} $C $O/$n.stub > $O/$n.stub.log 2>&1 || { echo "$b $n STUBFAIL" >> ${OUT:?set by replay.sh}/fail.txt; exit 1; }
 case $n in *nowarmup*) ARGS="-w 0 -c 10000000";; *) ARGS="-c 10000000";; esac
 # FASTW=<n>: fast warm-up (EXP-011): functional replay of interval-n instructions into caches/TLBs/BPU, n detailed warm-up
 [ -n "${FASTW:-}" ] && case $n in *nowarmup*) ;; *) ARGS="--fast-warmup -w $FASTW -c 10000000";; esac

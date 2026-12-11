@@ -6,7 +6,7 @@
 #include "BackPorts.h"
 #include "Idu.h"
 #include "Isu.h"
-#include "PreIduQueue.h"
+#include "FtqIbuf.h"
 #include "Ren.h"
 #include "RealLsu.h"
 #include "Rob.h"
@@ -43,7 +43,7 @@ private:
 public:
   SimContext *ctx;
 
-  std::unique_ptr<PreIduQueue> pre;
+  std::unique_ptr<FtqIbuf> pre;
   std::unique_ptr<Idu> idu;
   std::unique_ptr<Ren> rename;
   std::unique_ptr<Dispatch> dis;

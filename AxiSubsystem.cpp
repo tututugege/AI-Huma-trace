@@ -12,16 +12,6 @@ bool env_bool(const char *name, bool def_val) {
   return def_val;
 }
 
-axi_interconnect::AXI_LLCConfig default_llc_config() {
-  axi_interconnect::AXI_LLCConfig llc_cfg;
-  llc_cfg.enable = (CONFIG_AXI_LLC_ENABLE != 0);
-  llc_cfg.size_bytes = CONFIG_AXI_LLC_SIZE_BYTES;
-  llc_cfg.ways = CONFIG_AXI_LLC_WAYS;
-  llc_cfg.mshr_num = CONFIG_AXI_LLC_MSHR_NUM;
-  llc_cfg.lookup_latency = CONFIG_AXI_LLC_LOOKUP_LATENCY;
-  return llc_cfg;
-}
-
 axi_interconnect::AXI_L3Config default_l3_config(bool pf_glob) {
   axi_interconnect::AXI_L3Config cfg;
   cfg.enable = true;
@@ -31,8 +21,8 @@ axi_interconnect::AXI_L3Config default_l3_config(bool pf_glob) {
   cfg.mshr_per_slice = 8;
   cfg.vqd_per_slice = 8;
   cfg.tag_lat = 3;
-  cfg.data_lat = 5;
-  cfg.resp_extra_lat = 10;
+  cfg.data_lat = 4;
+  cfg.resp_extra_lat = 0;
   cfg.slice_xor = true;
   cfg.use_drrip = false;      // SRRIP (EXP-076, matches rtl/memsys/l3_cache)
   cfg.victim_mode = false;    // NINE
@@ -71,11 +61,7 @@ void AxiSubsystem::init() {
   const auto l3_cfg = default_l3_config(pf_glob);
   const auto l2_cfg = default_l2_config(pf_glob);
 
-  const auto llc_cfg = default_llc_config();
-  interconnect.set_llc_config(llc_cfg);
-  if (llc) llc->set_llc_config(llc_cfg);
-  interconnect.init();
-
+  interconnect = {};
   l2.read_ports = interconnect.read_ports;
   l2.write_ports = interconnect.write_ports;
   l2.set_config(l2_cfg);
@@ -117,64 +103,33 @@ void AxiSubsystem::comb_begin() {
 void AxiSubsystem::comb_outputs() {
   ddr.comb_outputs();
   mmio.comb_outputs();
-  if (l2.enabled()) {
-    if (l3.enabled()) {
-      connect_slave_outputs(l3.dn_io, ddr.io);
-      l3.comb_outputs();
-      connect_slave_outputs(l2.dn_ddr_io, l3.up_io);
-    } else {
-      connect_slave_outputs(l2.dn_ddr_io, ddr.io);
-    }
-    connect_slave_outputs(l2.dn_mmio_io, mmio.io);
-    l2.comb_outputs();
+  if (l3.enabled()) {
+    connect_slave_outputs(l3.dn_io, ddr.io);
+    l3.comb_outputs();
+    connect_slave_outputs(l2.dn_ddr_io, l3.up_io);
   } else {
-    llc->llc_comb_outputs();
-    interconnect.set_llc_lookup_in(llc->llc_lookup_in());
-    if (l3.enabled()) {
-      connect_slave_outputs(l3.dn_io, ddr.io);
-      l3.comb_outputs();
-      connect_slave_outputs(interconnect.axi_ddr_io, l3.up_io);
-    } else {
-      connect_slave_outputs(interconnect.axi_ddr_io, ddr.io);
-    }
-    connect_slave_outputs(interconnect.axi_mmio_io, mmio.io);
-    interconnect.comb_outputs();
+    connect_slave_outputs(l2.dn_ddr_io, ddr.io);
   }
+  connect_slave_outputs(l2.dn_mmio_io, mmio.io);
+  l2.comb_outputs();
 }
 
 void AxiSubsystem::comb_inputs() {
-  if (l2.enabled()) {
-    l2.comb_inputs();
-    if (l3.enabled()) {
-      connect_master_outputs(l2.dn_ddr_io, l3.up_io);
-      l3.comb_inputs();
-      connect_master_outputs(l3.dn_io, ddr.io);
-    } else {
-      connect_master_outputs(l2.dn_ddr_io, ddr.io);
-    }
-    connect_master_outputs(l2.dn_mmio_io, mmio.io);
+  l2.comb_inputs();
+  if (l3.enabled()) {
+    connect_master_outputs(l2.dn_ddr_io, l3.up_io);
+    l3.comb_inputs();
+    connect_master_outputs(l3.dn_io, ddr.io);
   } else {
-    interconnect.comb_inputs();
-    if (l3.enabled()) {
-      connect_master_outputs(interconnect.axi_ddr_io, l3.up_io);
-      l3.comb_inputs();
-      connect_master_outputs(l3.dn_io, ddr.io);
-    } else {
-      connect_master_outputs(interconnect.axi_ddr_io, ddr.io);
-    }
-    connect_master_outputs(interconnect.axi_mmio_io, mmio.io);
+    connect_master_outputs(l2.dn_ddr_io, ddr.io);
   }
+  connect_master_outputs(l2.dn_mmio_io, mmio.io);
   ddr.comb_inputs();
   mmio.comb_inputs();
 }
 
 void AxiSubsystem::seq() {
-  if (l2.enabled()) {
-    l2.seq();
-  } else {
-    llc->llc_seq(interconnect.get_llc_table_out());
-    interconnect.seq();
-  }
+  l2.seq();
   if (l3.enabled()) {
     l3.seq();
   }

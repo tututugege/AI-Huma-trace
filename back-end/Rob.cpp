@@ -3,7 +3,7 @@
 #include "Rob.h"
 #include "trace_win.h"
 #include "Csr.h"
-#include "PreIduQueue.h"
+#include "FtqIbuf.h"
 #include "IO.h"
 #include "RealLsu.h"
 #include "SimCpu.h"
@@ -141,7 +141,6 @@ void Rob::commit() {
 
   for (int k = 0; k < COMMIT_WIDTH; k++) out.rob_commit.commit_entry[k].valid = false;   // (the uops are written for the committing slots only)
 
-  const bool front_stall = static_cast<bool>(in.top_in->front_stall);
   const bool mispred = in.dec_bcast->mispred;
   const bool ren_walking = static_cast<bool>(in.ren2rob->walking);
   const bool intr = csr_state().interrupt_req();
@@ -156,29 +155,16 @@ void Rob::commit() {
       single = (h.flush_self || rob_is_complete(h)) && !(rob_is_fence(h) && in.lsu2rob->committed_store_pending) &&
                !(h.illegal_inst && !q.head_inst_valid);
     } else {
-      const int lim = front_stall ? 1 : COMMIT_WIDTH;  // BPU update back-pressure: one per cycle
-      int blocks = 0, ctl = 0;
-      const int upd_free = static_cast<int>(in.top_in->front_upd_free) - q.c_prev_ctl;
-      const int tq_free = static_cast<int>(in.top_in->front_tq_free) - q.c_prev_blk;
       const uint32_t ftq_head = ftq->ftq_head();
-      for (int k = 0; k < lim && k < q.c_count; k++) {
+      for (int k = 0; k < COMMIT_WIDTH && k < q.c_count; k++) {
         const Uop &u = q.cent((q.c_head + k) % ROB_NUM).uop;
         if (!rob_is_complete(u) || rob_is_flush_inst(u) || rob_is_fence(u) || rob_is_wfi(u)) break;
         if (k > 0 && (((u->ftq_idx - ftq_head) & (FTQ_SIZE - 1)) >= COMMIT_WIDTH)) break;
-        const InstType ty = rob_type(u);
-        const bool is_ctl = ty == BR || ty == JAL || ty == JALR;
-        if (k > 0 && is_ctl && ctl >= upd_free) break;               // the oldest one always goes (progress)
-        if (k > 0 && u.ftq_is_last && blocks >= tq_free) break;
-        blocks += u.ftq_is_last ? 1 : 0;
-        ctl += is_ctl ? 1 : 0;
         n++;
       }
-      cw_.prev_ctl = ctl; cw_.prev_blk = blocks;
     }
   }
   if (single) n = 1;
-  if (single || n == 0) { cw_.prev_ctl = 0; cw_.prev_blk = 0; }
-  if (single) { const Uop &h = q.cent(q.c_head).uop; const InstType ty = rob_type(h); cw_.prev_ctl = (ty == BR || ty == JAL || ty == JALR); cw_.prev_blk = h.ftq_is_last ? 1 : 0; }
   cw_.n = n;
   out.rob2csr.interrupt_resp = single && intr;
   bc.interrupt = single && intr;
@@ -203,8 +189,8 @@ void Rob::commit() {
 
   cw_.stall_cycle = (n > 0 ? 0 : q.stall_cycle) + 1;
   if (cw_.stall_cycle > 50000) {
-    std::fprintf(stderr, "ROB deadlock at cycle %llu: count=%d head=%d n=%d single=%d front_stall=%d\n",
-                 (unsigned long long)ctx->perf.cycle, q.c_count, q.c_head, n, (int)single, (int)front_stall);
+    std::fprintf(stderr, "ROB deadlock at cycle %llu: count=%d head=%d n=%d single=%d\n",
+                 (unsigned long long)ctx->perf.cycle, q.c_count, q.c_head, n, (int)single);
     for (int k = 0; k < q.c_count && k < 3; k++) {   // the oldest entries: what they wait for
       const Uop &h = q.cent((q.c_head + k) % ROB_NUM).uop;
       std::fprintf(stderr, "  rob[%d] idx=%d type=%d pc=%llx expect=%x cplt=%x flush_pipe=%d valid=%d\n", k, (q.c_head + k) % ROB_NUM, (int)rob_type(h),
@@ -366,7 +352,7 @@ void Rob::seq() {
     if (head + cw_.n >= ROB_NUM) c_hflag = !c_hflag;
     c_count = count - cw_.n;
   }
-  q_.c_prev_ctl = cw_.prev_ctl; q_.c_prev_blk = cw_.prev_blk; q_.stall_cycle = cw_.stall_cycle;
+  q_.stall_cycle = cw_.stall_cycle;
   complete();
   branch(head, count, c_count);
   fire(c_count);

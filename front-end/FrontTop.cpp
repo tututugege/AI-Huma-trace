@@ -37,8 +37,8 @@ void FrontTop::comb_core() {
   core->comb();
 }
 
-void FrontTop::seq_core() {
-  core->seq(in);
+void FrontTop::seq_core(bool next_rf_valid) {
+  core->seq(in, next_rf_valid);
   core->read_q(*read_data_);   // q and the FIFOs' read data of the next cycle
 }
 

@@ -47,8 +47,6 @@ struct FrontTopOut {
   // Fixed-width interface to the backend. Lanes at or above
   // FETCH_WIDTH are kept invalid by front_output_comb().
   wire<1> FIFO_valid;
-  wire<1> commit_stall;
-  uint8_t commit_upd_free = 255, commit_tq_free = 255;  // BPU update / uBTB train queue free entries (EXP-028)
   pc_t pc[BACKEND_FETCH_WIDTH];
   wire<1> is_rvc[BACKEND_FETCH_WIDTH] = {};   // 16-bit instruction (RVC=1); the instruction word is then the expanded 32-bit equivalent
   inst_word_t instructions[BACKEND_FETCH_WIDTH];
@@ -59,7 +57,7 @@ struct FrontTopOut {
   wire<1> pf_inst_hi[BACKEND_FETCH_WIDTH] = {};
   wire<1> inst_valid[BACKEND_FETCH_WIDTH];
   wire<FTQ_IDX_WIDTH> ftq_idx = 0;
-  // Unified FTQ-64 write requests (applied directly in PreIduQueue::seq() at the clock edge)
+  // Unified FTQ-64 write requests (applied directly in FtqIbuf::seq() at the clock edge)
   FtqFrontS0Req ftq_s0{};
   FtqFrontS2Req ftq_s2{};
   FtqFrontPdReq ftq_pd{};

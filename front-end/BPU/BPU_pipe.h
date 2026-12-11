@@ -21,7 +21,7 @@
 struct FrontTopIn;
 struct FrontReadData;
 class SimContext;
-class PreIduQueue;
+class FtqIbuf;
 
 namespace bpuf {
 
@@ -151,7 +151,7 @@ class BpuPipe {
     const FrontReadData *rd = nullptr;
     const Decision *pipe_dec = nullptr;
   } in;
-  const ::PreIduQueue *ftq = nullptr;
+  const ::FtqIbuf *ftq = nullptr;
   SimContext *ctx = nullptr;
   struct SeqTxn { bool valid = false, reset = false; };
   struct Out {
@@ -190,6 +190,8 @@ class BpuPipe {
     FtbEnt clr_t1_set[FTB_S1_W]{};
     // T0 -> T1 commit training register (bpu_ftb_brq.sv)
     TrainPipeEnt train_pipe{};
+    // 2-bank 1RW u_rec (BRQ pre-read valid; u_rf_rec is 0-cycle read-priority 1RW using out_rf_valid)
+    bool brq_rd_v = false;
     // T1 -> T2 ExTAGE / ITT / uFTB write pipeline registers (bpu_ftb_arrays.sv)
     BpuFtb::TageUpdPipe tage_upd_q{};
     BpuFtb::IttUpdPipe itt_upd_q{};
@@ -405,7 +407,7 @@ class BpuPipe {
 
   BpuPipe() { reset(); }
   void comb_cycle(const InputPayload &in, const Decision &d, OutputPayload &out) { comb(in, d, out, txn_d_); txn_d_valid_ = true; }
-  void seq() { if (txn_d_valid_) commit(txn_d_); txn_d_valid_ = false; }
+  void seq(bool next_rf_valid = false) { if (txn_d_valid_) commit(txn_d_, next_rf_valid); txn_d_valid_ = false; }
 
   void dump_hist(uint32_t c) const {
     auto fhash = [](const HistRing &h) { uint64_t x = 1469598103934665603ull; for (int k = 0; k < EX_FH_K; k++) for (int i = 0; i < EX_TN; i++) x = (x ^ h.ex_fh[k][i]) * 1099511628211ull; return x; };
@@ -578,7 +580,8 @@ class BpuPipe {
     // ---- Step 1: T0 pops one branch from the commit queue into the T0 -> T1 register; T1 builds the write plan ----
     FtbTrkState &ft = n.ftb_trk;
     TrainPipeEnt pop_ent{};
-    if (ft.brq_n > 0) {
+    const bool brq_can_pop = (ft.brq_n > 0) && n.brq_rd_v;
+    if (brq_can_pop) {
       const FtbBrqEnt &q = ft.brq[ft.brq_h];
       const FtbBlkRec &rc = ftb_rec_[q.blk_id & (FTB_REC_N - 1)];
       const bool carried = (q.pc + SLOT_BYTES == rc.base);
@@ -786,13 +789,19 @@ class BpuPipe {
         ft.brq_n++;
       }
     }
-
-    out.upd_free = 15;
-    out.tq_free = 15;
+    // 2-bank (even/odd) 1RW u_rec pre-read for next cycle's BRQ head (write-priority on S2 d_valid)
+    if (ft.brq_n > 0) {
+      const uint16_t next_id = ft.brq[ft.brq_h].blk_id;
+      const bool conflict = t.ftb_rec_v && ((next_id & 1u) == (seq0 & 1u));
+      n.brq_rd_v = !conflict;
+    } else {
+      n.brq_rd_v = false;
+    }
   }
 
-  void commit(const Txn &t) {
-    if (t.rec_v) rec_[t.rec.id & 255] = t.rec;
+  void commit(const Txn &t, bool next_rf_valid = false) {
+    // Pure 1RW read-priority u_rf_rec[256] (matches bpu.sv u_rf_rec .we(d_valid && !next_rf_valid))
+    if (t.rec_v && !next_rf_valid) rec_[t.rec.id & 255] = t.rec;
     if (t.ftb_rec_v) ftb_rec_[t.ftb_rec.id & (FTB_REC_N - 1)] = t.ftb_rec;
 
     // Snapshot T0 1RW SRAM read BEFORE T1/commit writes (read/write are bank-disjoint by construction)

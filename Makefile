@@ -76,7 +76,8 @@ INCLUDES += -I$(AXI_KIT_DIR)/include/ \
             -I$(AXI_KIT_DIR)/axi_interconnect/include/ \
             -I$(AXI_KIT_DIR)/sim_ddr/include/ \
             -I$(AXI_KIT_DIR)/mmio/include/
-AXI_KIT_SRC := $(shell find $(AXI_KIT_DIR)/axi_interconnect -name "*.cpp" ! -name "*_test.cpp") \
+AXI_KIT_SRC := $(AXI_KIT_DIR)/axi_interconnect/AXI_L2.cpp \
+               $(AXI_KIT_DIR)/axi_interconnect/AXI_L3.cpp \
                $(shell find $(AXI_KIT_DIR)/sim_ddr -name "*.cpp" ! -name "*_test.cpp") \
                $(shell find $(AXI_KIT_DIR)/mmio -name "*.cpp" ! -name "*_test.cpp")
 endif
