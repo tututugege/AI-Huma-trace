@@ -38,7 +38,7 @@ public:
   void init();
   void read_core_q();
   void comb_core();
-  void seq_core();   // the clock edge, then the registers' q of the next cycle (read_data)
+  void seq_core(bool next_rf_valid = false);   // the clock edge, then the registers' q of the next cycle (read_data)
   // between cycles (a switch from fast mode): the fetch restarts at pc next cycle
   void restart_at(pc_t pc);
   void step_bpu();

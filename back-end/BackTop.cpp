@@ -16,7 +16,7 @@
 BackTop::~BackTop() = default;
 
 void BackTop::init() {
-  pre = std::make_unique<PreIduQueue>(ctx);
+  pre = std::make_unique<FtqIbuf>(ctx);
   idu = std::make_unique<Idu>(ctx, MAX_BR_PER_CYCLE);
   rename = std::make_unique<Ren>(ctx);
   dis = std::make_unique<Dispatch>(ctx);

@@ -4,7 +4,7 @@
 #include "BPU/BPU.h"
 #include "BPU/BPU_pipe.h"
 #include "Pmu.h"
-#include "PreIduQueue.h"
+#include "FtqIbuf.h"
 #include "front_IO.h"
 #include "front_core.h"
 #include "front_module.h"
@@ -256,9 +256,6 @@ void FrontControl::finish() {
     fo.ftq_pd.next_pc = checker_out.predict_next_fetch_address_corrected;
   }
 
-  fo.commit_stall = bpu_output.update_queue_full;
-  fo.commit_upd_free = bpu_output.upd_free;
-  fo.commit_tq_free = bpu_output.tq_free;
   // PMU frontend delivery split (EXP-025): how many instructions of this cycle's fetch group the back end gets, and why the other slots are empty
   {
     const uint64_t cyc = ctx ? ctx->perf.cycle : 0;
@@ -635,7 +632,7 @@ FrontCore::FrontCore() {
 }
 FrontCore::~FrontCore() = default;
 
-void FrontCore::set_ftq(const PreIduQueue *ftq) {
+void FrontCore::set_ftq(const FtqIbuf *ftq) {
   ctrl.ftq = ftq;
   bpu_pipe.ftq = ftq;
   inst_port.ftq = ftq;
@@ -676,12 +673,12 @@ void FrontCore::read_q(FrontReadData &rd) const {
   inst_fifo.read_q(rd.fifo_rd_snapshot);
 }
 
-void FrontCore::seq(const FrontTopIn &inp) {
+void FrontCore::seq(const FrontTopIn &inp, bool next_rf_valid) {
   (void)inp;
   icache.seq();   // first: the I-cache edge comes before everything below that reads the arrays / ITLB (FE_IPF)
   if (bpu_pipe.out.bpu_seq_txn.valid) {
     if (bpu_pipe.out.bpu_seq_txn.reset) bpu_pipe.reset();
-    else bpu_pipe.seq();
+    else bpu_pipe.seq(next_rf_valid);
     if (fpr::on() && fpr::in_dump()) bpu_pipe.dump_hist(static_cast<uint32_t>(fpr::cycle()));
   }
   inst_fifo.seq(inst_port.out.fifo_req);

@@ -28,9 +28,6 @@ void Front2Back::comb() {
   o.ftq_s0 = fo.ftq_s0;
   o.ftq_s2 = fo.ftq_s2;
   o.ftq_pd = fo.ftq_pd;
-  o.front_stall = static_cast<bool>(fo.commit_stall);
-  o.front_upd_free = fo.commit_upd_free;
-  o.front_tq_free = fo.commit_tq_free;
 }
 
 // The clock edge: the hold register.

@@ -19,12 +19,9 @@ class SimContext;
 class Csr;
 class MemSubsystemPtwWalkPortAdapter;
 class RealLsu;
-struct AxiKitRuntime;
 namespace axi_interconnect {
 struct ReadMasterPort_t;
-struct AXI_LLCConfig;
-struct AXI_LLC_LookupIn_t;
-struct AXI_LLC_TableOut_t;
+struct WriteMasterPort_t;
 }
 // The memory subsystem's modules (the blocks below) declare their comb phases above their classes, in their own port
 // names; MemSubsystem::init binds their ports (scripts/comb/modules.py, gen_top_order.py).
@@ -69,13 +66,6 @@ public:
   bool dcache_warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line) { return dcache_.arrays.warm_access(paddr, is_store, wb_line); }   // fast-warmup replay
   void sync_mmio_devices_from_backing();
   void set_ptw_coherent_source(RealLsu *lsu) { ptw_coherent_source_ = lsu; }
-  void set_llc_config(const axi_interconnect::AXI_LLCConfig &cfg);
-
-  // Fast-warmup replay (EXP-011): write one LLC set (per way: tag, valid, dirty) and its round-robin pointer.
-  void llc_warm_set(uint32_t set, const uint32_t *tag, const uint8_t *valid, const uint8_t *dirty, uint32_t repl_next);
-  void llc_comb_outputs();
-  const axi_interconnect::AXI_LLC_LookupIn_t &llc_lookup_in() const;
-  void llc_seq(const axi_interconnect::AXI_LLC_TableOut_t &table_out);
 
   // Modules: their comb phases (the CONTRACT lines above their classes) are SimCpu-level phases
   // (scripts/comb/gen_top_order.py schedules them with the other modules')
@@ -104,8 +94,6 @@ private:
   PtwEvent ptw_events;
 
   ReplayWakeup wakeup;
-
-  std::unique_ptr<AxiKitRuntime> axi_kit_runtime;
 
   void dcache_domain_seq(bool sample_mshr_perf);
 

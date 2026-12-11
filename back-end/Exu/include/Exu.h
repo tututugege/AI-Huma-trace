@@ -70,7 +70,7 @@ public:
     const RobBroadcastIO *rob_bcast = nullptr;
   } in;
 
-  const class PreIduQueue *ftq = nullptr;
+  const class FtqIbuf *ftq = nullptr;
 
 private:
   // phases of one cycle, run in the order of the methods above

@@ -81,7 +81,7 @@ struct PredMetaT {
   }
 };using PredMeta = PredMetaT<FETCH_WIDTH>;
 
-// Unified FTQ-64 frontend write requests (applied in PreIduQueue::seq() at the clock edge)
+// Unified FTQ-64 frontend write requests (applied in FtqIbuf::seq() at the clock edge)
 struct FtqFrontS0Req {
   wire<1> wr_en = false;
   fetch_addr_t addr = 0;

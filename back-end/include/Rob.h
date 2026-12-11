@@ -19,7 +19,7 @@ struct BackIn;
 
 // Reorder buffer (compact, line-organized). Contract (checked by scripts/comb/comb_graph.py against the code): the signals
 // each phase reads (in) and writes (out), and the outputs only this module drives.
-//   CONTRACT comb_commit  in: in.dec_bcast in.lsu2rob in.ren2rob in.top_in.front_stall in.top_in.front_tq_free in.top_in.front_upd_free  out: out.rob2csr out.rob2dis out.rob_bcast out.rob_bcast_d out.rob_commit
+//   CONTRACT comb_commit  in: in.dec_bcast in.lsu2rob in.ren2rob  out: out.rob2csr out.rob2dis out.rob_bcast out.rob_bcast_d out.rob_commit
 //   CONTRACT comb_redirect  in: in.dec_bcast in.ftq_commit_info in.idu_br_latch in.pre2front out.top_out.flush out.top_out.mispred out.top_out.redirect_pc out.top_out.rf_slot out.top_out.rf_valid  out: out.rob2csr out.top_out
 class Rob {
 public:
@@ -55,7 +55,7 @@ public:
     const ExuIdIO *idu_br_latch = nullptr;   // the IDU's branch latch (its register): the mispredict target
     const RenRobIO *ren2rob = nullptr;       // Ren walking state (stalls commit in 1R1W RenLog mode)
   } in;
-  const class PreIduQueue *ftq = nullptr;
+  const class FtqIbuf *ftq = nullptr;
 
   // Registers (q): read by the comb phases, updated only by seq (the RTL's rob_entry always_ff: enqueue, write-back,
   // branch clear, commit clear, flush).
@@ -63,8 +63,6 @@ public:
     RobStoredEntry entry[ROB_BANK_NUM][ROB_LINE_NUM];
     // head entry, number of valid entries, wrap flag of the head
     int c_head = 0, c_count = 0; bool c_hflag = false;
-    // control-flow instructions / fetch-block ends committed last cycle (still on their way to the BPU queues)
-    int c_prev_ctl = 0, c_prev_blk = 0;
     bool head_inst_valid = false;  // ROB_INST_WORD SRAM read valid for current c_head (registered head_q read)
     int stall_cycle = 0;   // cycles without a commit (deadlock watchdog)
     RobStoredEntry &cent(int idx) { return entry[idx % ROB_BANK_NUM][idx / ROB_BANK_NUM]; }
@@ -87,7 +85,6 @@ private:
   FtqPc head_pc_{};   // the FTQ read of the head (comb_commit)
   struct CommitWires {   // what comb_commit decided, applied by seq
     int n = 0;                         // entries retiring from the head
-    int prev_ctl = 0, prev_blk = 0;    // their control-flow instructions / fetch-block ends (the BPU credits)
     int stall_cycle = 0;               // cycles without a commit, this one included
   } cw_;
   Regs q_;

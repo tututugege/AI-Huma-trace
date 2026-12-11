@@ -25,7 +25,7 @@ struct RenRobIO {
   wire<1> walking = {};
 };
 
-// IDU -> PreIduQueue consume handshake (only what PreIduQueue needs).
+// IDU -> FtqIbuf consume handshake (only what FtqIbuf needs).
 struct IduConsumeIO {
   wire<1> fire[DECODE_WIDTH] = {};
 };
@@ -42,8 +42,6 @@ struct FrontPreIO {
   wire<XLEN> pc[BACKEND_FETCH_WIDTH] = {};
   wire<1> is_rvc[BACKEND_FETCH_WIDTH] = {};   // the instruction is 16 bits (RVC=1)
   wire<1> valid[BACKEND_FETCH_WIDTH] = {};
-  wire<1> front_stall = {};
-  int front_upd_free = 255, front_tq_free = 255;  // free entries at the start of the cycle (registered)
   wire<1> predict_dir[BACKEND_FETCH_WIDTH] = {};
 
   PredMetaT<BACKEND_FETCH_WIDTH> meta = {};
@@ -75,7 +73,7 @@ struct DecBroadcastIO {
   }
 };
 
-// What an FTQ PC read returns (PreIduQueue::ftq_pc: a combinational read of the registered FTQ array)
+// What an FTQ PC read returns (FtqIbuf::ftq_pc: a combinational read of the registered FTQ array)
 struct FtqPc {
   wire<XLEN> pc = {};
   wire<1> is_rvc = {};

@@ -5,7 +5,7 @@
 //   - 2-Ahead: 2-way 6-table Ahead ExBlockTage (base counter = the FTB slot counter) + 4-table Ahead ITT (512 x 4)
 //   - Single unified folded-history engine ex_fh[3][6] (lengths {5,11,22,44,89,178}); zero-T0-read meta + WRBypass + PLRU
 #include "BPU.h"
-#include "BpuSc.h"
+#include "BpuExTage.h"
 #include <algorithm>
 #include <cstring>
 #include <vector>

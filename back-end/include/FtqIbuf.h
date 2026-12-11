@@ -15,7 +15,7 @@ struct BackIn;
 // and writes (out), and the outputs only this module drives.
 //   CONTRACT comb_accept_front  in: in.idu_br_latch in.top_in.ftq_idx in.top_in.inst in.top_in.is_rvc in.top_in.page_fault_inst in.top_in.pc in.top_in.pf_inst_hi in.top_in.valid  out: out.pre2front out.pre_issue
 //   CONTRACT comb_commit_info  in: in.rob_commit  out: out.ftq_commit_info
-class PreIduQueue {
+class FtqIbuf {
 public:
   // Registers: read by the comb phases (including FrontCore read-only), updated only by seq.
   struct Regs {
@@ -36,7 +36,7 @@ public:
   };
   const Regs &q() const { return q_; }
   Regs &q_mut() { return q_; }   // checkpoint restore only
-  explicit PreIduQueue(SimContext * = nullptr) {}
+  explicit FtqIbuf(SimContext * = nullptr) {}
   // Outputs: the signals this module drives (it alone).
   struct Out {
     PreFrontIO pre2front;
