@@ -305,6 +305,9 @@ void AXI_L2::init() {
   dn_aw_rr_ = 0;
   up_r_rr_ = 0;
   up_rd_rr_ = 0;
+  ic_dem_q_.clear();
+  ic_pf_q_.clear();
+  ic_sel_ = false;
   ic_front_stall_ = 0;
   ic_switch_hold_ = false;
   bop_q_.clear();
@@ -435,14 +438,25 @@ void AXI_L2::comb_outputs() {
     read_ports[m].req.ready = !up_rd_q_[m].valid && (same_cycle || !rd_acc_q_[m]);
     read_ports[m].req.accepted = rd_acc_q_[m];
     read_ports[m].req.accepted_id = rd_acc_id_q_[m];
-    const bool suppress_ic_resp = (m == MASTER_ICACHE) && ic_switch_hold_;
-    read_ports[m].resp.valid = !up_r_q_[m].empty() && !suppress_ic_resp;
-    if (read_ports[m].resp.valid) {
-      read_ports[m].resp.id = up_r_q_[m].front().id;
-      read_ports[m].resp.data = up_r_q_[m].front().data;
+    if (m == MASTER_ICACHE) {
+      const auto &icq = ic_sel_ ? ic_pf_q_ : ic_dem_q_;
+      read_ports[m].resp.valid = !icq.empty() && !ic_switch_hold_;
+      if (read_ports[m].resp.valid) {
+        read_ports[m].resp.id = icq.front().id;
+        read_ports[m].resp.data = icq.front().data;
+      } else {
+        read_ports[m].resp.id = 0;
+        read_ports[m].resp.data.clear();
+      }
     } else {
-      read_ports[m].resp.id = 0;
-      read_ports[m].resp.data.clear();
+      read_ports[m].resp.valid = !up_r_q_[m].empty();
+      if (read_ports[m].resp.valid) {
+        read_ports[m].resp.id = up_r_q_[m].front().id;
+        read_ports[m].resp.data = up_r_q_[m].front().data;
+      } else {
+        read_ports[m].resp.id = 0;
+        read_ports[m].resp.data.clear();
+      }
     }
   }
 
@@ -1091,7 +1105,15 @@ void AXI_L2::step_prefetchers() {
 void AXI_L2::step_upstream_egress(const ReadMasterPort_t read_ports[NUM_READ_MASTERS],
                                   const WriteMasterPort_t write_ports[NUM_WRITE_MASTERS]) {
   // 1. Pop consumed upstream responses
-  for (uint32_t m = 0; m < NUM_READ_MASTERS; ++m) {
+  // Note: ic_pop is NOT gated by !ic_switch_hold_ so if ICache accepts the
+  // adapter-latched response during the 1-cycle hold window, it is popped cleanly.
+  const bool ic_cur_v = ic_sel_ ? !ic_pf_q_.empty() : !ic_dem_q_.empty();
+  const bool ic_pop = ic_cur_v && read_ports[MASTER_ICACHE].resp.ready;
+  if (ic_pop) {
+    if (ic_sel_) ic_pf_q_.pop_front();
+    else         ic_dem_q_.pop_front();
+  }
+  for (uint32_t m = 1; m < NUM_READ_MASTERS; ++m) {
     if (!up_r_q_[m].empty() && read_ports[m].resp.ready) {
       up_r_q_[m].pop_front();
     }
@@ -1102,53 +1124,56 @@ void AXI_L2::step_upstream_egress(const ReadMasterPort_t read_ports[NUM_READ_MAS
     }
   }
 
-  // 2. Drain up to 1 ready read response per bank into master up_r_q
+  // 2. Drain up to 1 ready read response per destination queue (RR across banks, WR_PORTS=1)
+  bool ic_dem_pushed = false;
+  bool ic_pf_pushed = false;
+  bool up_r_pushed[NUM_READ_MASTERS]{};
   for (uint32_t k = 0; k < cfg_.banks; ++k) {
     const uint32_t b = (up_r_rr_ + k) % cfg_.banks;
     Bank &bk = banks_[b];
     if (!bk.r_out_q.empty()) {
       const BankROut &ro = bk.r_out_q.front();
-      if (up_r_q_[ro.master].size() < kUpRQDepth) {
-        UpReadResp r{};
-        r.id = ro.id;
-        r.data.clear();
-        r.data[0] = ro.data0;
-        up_r_q_[ro.master].push_back(r);
-        bk.r_out_q.pop_front();
+      UpReadResp r{};
+      r.id = ro.id;
+      r.data.clear();
+      r.data[0] = ro.data0;
+      if (ro.master == MASTER_ICACHE) {
+        if ((ro.id & 8u) == 0u) {
+          if (!ic_dem_pushed && ic_dem_q_.size() < kIcRQDepth) {
+            ic_dem_q_.push_back(r);
+            ic_dem_pushed = true;
+            bk.r_out_q.pop_front();
+          }
+        } else {
+          if (!ic_pf_pushed && ic_pf_q_.size() < kIcRQDepth) {
+            ic_pf_q_.push_back(r);
+            ic_pf_pushed = true;
+            bk.r_out_q.pop_front();
+          }
+        }
+      } else {
+        if (!up_r_pushed[ro.master] && up_r_q_[ro.master].size() < kUpRQDepth) {
+          up_r_q_[ro.master].push_back(r);
+          up_r_pushed[ro.master] = true;
+          bk.r_out_q.pop_front();
+        }
       }
     }
   }
   up_r_rr_ = (up_r_rr_ + 1u) % cfg_.banks;
 
-  // 3. Provably race-free HoL avoidance on MASTER_ICACHE (1-cycle icache_axi_q safe):
-  // Cycle T (stall >= 16): set ic_switch_hold_ = true without modifying ic_rq.front().
-  // Cycle T+1: comb_outputs drives resp.valid=0 (so T+2 icache_axi_q.resp.valid==0).
-  //   - If resp.ready==1 on T+1, step 1 above already popped the original front FDIP!
-  //   - If resp.ready==0 on T+1, it is now guaranteed safe to promote oldest id<8 to front!
-  auto &ic_rq = up_r_q_[MASTER_ICACHE];
-  if (ic_switch_hold_) {
-    ic_switch_hold_ = false;
+  // 3. MASTER_ICACHE 2:1 priority arbitration (Demand > Prefetch) + race-free HoL escape hatch
+  const bool prev_switch_hold = ic_switch_hold_;
+  ic_switch_hold_ = false;
+  if (!ic_cur_v || ic_pop) {
     ic_front_stall_ = 0;
-    if (!read_ports[MASTER_ICACHE].resp.ready && ic_rq.size() > 1u && ic_rq.front().id >= 8u) {
-      for (size_t i = 1; i < ic_rq.size(); ++i) {
-        if (ic_rq[i].id < 8u) {
-          UpReadResp dem = ic_rq[i];
-          ic_rq.erase(ic_rq.begin() + ptrdiff_t(i));
-          ic_rq.push_front(dem);
-          break;
-        }
-      }
-    }
-  } else if (!ic_rq.empty() && !read_ports[MASTER_ICACHE].resp.ready && ic_rq.front().id >= 8u) {
+    ic_sel_ = !ic_dem_q_.empty() ? false : (!ic_pf_q_.empty() ? true : false);
+  } else if (prev_switch_hold) {
+    ic_front_stall_ = 0;
+    if (ic_sel_ && !ic_dem_q_.empty()) ic_sel_ = false;
+  } else if (ic_sel_) {
     if (ic_front_stall_ < 255u) ic_front_stall_++;
-    if (ic_front_stall_ >= 16u && ic_rq.size() > 1u) {
-      for (size_t i = 1; i < ic_rq.size(); ++i) {
-        if (ic_rq[i].id < 8u) {
-          ic_switch_hold_ = true;
-          break;
-        }
-      }
-    }
+    if (ic_front_stall_ >= 16u && !ic_dem_q_.empty()) ic_switch_hold_ = true;
   } else {
     ic_front_stall_ = 0;
   }
