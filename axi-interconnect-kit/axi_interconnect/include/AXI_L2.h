@@ -391,8 +391,12 @@ private:
   bool rd_acc_q_[NUM_READ_MASTERS]{};
   uint8_t rd_acc_id_q_[NUM_READ_MASTERS]{};
   bool wr_acc_q_[NUM_WRITE_MASTERS]{};
+  static constexpr size_t kIcRQDepth = 8;
   std::deque<UpReadResp> up_r_q_[NUM_READ_MASTERS]{};
+  std::deque<UpReadResp> ic_dem_q_{};
+  std::deque<UpReadResp> ic_pf_q_{};
   std::deque<UpWriteResp> up_b_q_[NUM_WRITE_MASTERS]{};
+  bool ic_sel_ = false;
   uint8_t ic_front_stall_ = 0;
   bool ic_switch_hold_ = false;
 

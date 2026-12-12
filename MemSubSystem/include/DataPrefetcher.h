@@ -808,7 +808,12 @@ class DataPrefetcher {
     // 1. Hist stage 2 (16x16 dedup): hist1_pipe -> next_srch; stage 1: pop srchq -> next_hist1
     BertiHw::SrchRes next_srch = bertihw_.eval_hist_dedup(bertihw_.hist1_pipe);
     BertiHw::HistStage1 next_hist1;
-    if (!bertihw_.srch_pipe.v && !bertihw_.hist1_pipe.v && !bertihw_.tab1a_pipe.v && bertihw_.srchq_n > 0) {
+    // Shared single hist_q read port: training dedup (tset) takes priority over search H1 (sset)
+    const bool trn_v_cur = (bertihw_.trnq_n > 0);
+    const bool hist_rd_ok =
+        !trn_v_cur || (BertiHw::hset(bertihw_.srchq[0].pc) == BertiHw::hset(bertihw_.trnq[0].pc));
+    if (!bertihw_.srch_pipe.v && !bertihw_.hist1_pipe.v && !bertihw_.tab1a_pipe.v &&
+        bertihw_.srchq_n > 0 && hist_rd_ok) {
       BertiHw::SrchEv ev = bertihw_.srchq[0];
       for (int i = 1; i < bertihw_.srchq_n; i++) bertihw_.srchq[i - 1] = bertihw_.srchq[i];
       bertihw_.srchq_n--;
