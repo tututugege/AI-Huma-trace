@@ -138,3 +138,6 @@ PMU_EV(ISS_LOST_AGU,         flow,   4, "  of ISS_REF_AGU: another ready uop cou
 
 // ---- rename ROB/RenLog-full split (appended so existing ids do not move; trace-model only) ----
 PMU_EV(SLOT_REN_ROBFULL,     slot,   4, "empty slots, rename stalled: RenLog/ROB full (Backend Bound)")  // model-only
+// ---- backend opt1 diagnostics (appended so existing ids do not move; trace-model only) ----
+PMU_EV(PRF_BANK_CANCEL,      flow,   4, "uops cancelled in RR by INT PRF bank read-port conflict")  // model-only
+PMU_EV(ZERO_IDIOM_ELIM,      flow,   4, "zero-idioms eliminated at rename (dispatched)")  // model-only

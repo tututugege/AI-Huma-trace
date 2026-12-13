@@ -37,8 +37,13 @@ private:
 public:
   // Registers: read by the comb phases, updated only by seq (from the registers and this cycle's wires).
   struct Regs {
+    static constexpr int DISBUF_SIZE = 16;
     Uop inst_r[DECODE_WIDTH];
     reg<1> inst_valid[DECODE_WIDTH];
+    Uop disbuf[DISBUF_SIZE];  // DISBUF_EN=1: 16-entry ring dispatch buffer replacing inst_stage (0 extra latency)
+    int disbuf_head = 0;      // 4-bit ring head pointer (oldest entry)
+    int disbuf_tail = 0;      // 4-bit ring tail pointer (next enqueue slot)
+    int disbuf_cnt = 0;       // 0..DISBUF_SIZE occupancy
     reg<1> busy_table[TAG_NUM];
     reg<1> br_tog = 0;   // alternating cluster toggle for balanced BR / steerable-INT dispatch
   };
