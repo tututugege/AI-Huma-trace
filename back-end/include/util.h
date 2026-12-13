@@ -1,5 +1,4 @@
 #pragma once
-#include "env.h"
 #include "types.h"
 #include <cstdio>
 #include <cstdlib>
@@ -112,12 +111,12 @@ inline bool is_load(InstInfo uop) {
   return uop->type == LOAD || (uop->type == AMO && (uop->func7 >> 2) != AmoOp::SC);
 }
 
-// Move elimination (EXP-012): `addi rd, rs, 0` with rd and rs both real registers is renamed away: rd takes over rs's
-// physical register, no uop is issued, the ROB entry completes at dispatch.
-// With ZERO_IDIOM=1, also eliminate zero-idioms (`addi rd, x0, 0`, including expanded `c.li rd, 0`, and `lui rd, 0`) by mapping rd -> p0.
+// Move elimination (EXP-012) & zero-idiom elimination: `addi rd, rs, 0` (including `addi rd, x0, 0`, expanded
+// `c.li rd, 0`, and `lui rd, 0`) with real rd is renamed away: rd takes over rs's physical register (p0 for x0),
+// no uop is issued, the ROB entry completes at dispatch.
 inline bool is_move_shape(const InstInfo &u) {
   return decode_inst_type(u->type) == ADD && u->src2_is_imm && !u->is_word && u->func3 == 0 && u->imm == 0 && u->src1_en &&
-         !u->src1_is_pc && (sim_env().zero_idiom || u->src1_areg != 0) && u.dest_en && u->dest_areg != 0;
+         !u->src1_is_pc && u.dest_en && u->dest_areg != 0;
 }
 // After rename: an eliminated move shares its source's physical register.
 inline bool is_eliminated_move(const InstInfo &u) {

@@ -26,10 +26,6 @@ struct SimEnv {
   bool fpr_dump = false;             // FPR_DUMP=<from>:<to>: the events of these cycles (FPRRAW)
   unsigned fpr_from = 1, fpr_to = 0;
   bool tb_trace_commit = false;      // TB_TRACE_COMMIT: [COMMIT] per committed instruction
-  // Backend Option-1 switches (exp/be-opt1-g2; all default off = 0-cycle identical to main)
-  bool disbuf_en = false;            // DISBUF_EN=1: 16-entry ring DisBuf (head_q/tail_q/cnt_q) replacing inst_stage
-  bool zero_idiom = false;           // ZERO_IDIOM=1: rename-stage zero-idiom elimination (addi rd, x0, 0 -> p0)
-  int int_steer_mode = 0;            // INT_STEER_MODE=1: registered occupancy-aware + overflow IQ_INT0/1 steering
 
   SimEnv() {
     if (const char *v = std::getenv("SIM_MAX_CYCLES")) { sim_max_cycles_set = true; sim_max_cycles = std::atoll(v); }
@@ -44,9 +40,6 @@ struct SimEnv {
     if (const char *v = std::getenv("FPR")) { fpr = std::atoi(v) > 0; if (fpr) fpr_bin = static_cast<unsigned>(std::atoi(v)); }
     if (const char *v = std::getenv("FPR_DUMP")) { unsigned f = 0, t = 0; if (std::sscanf(v, "%u:%u", &f, &t) == 2) { fpr_from = f; fpr_to = t; fpr_dump = true; } }
     tb_trace_commit = std::getenv("TB_TRACE_COMMIT") != nullptr;
-    if (const char *v = std::getenv("DISBUF_EN")) disbuf_en = std::atoi(v) != 0;
-    if (const char *v = std::getenv("ZERO_IDIOM")) zero_idiom = std::atoi(v) != 0;
-    if (const char *v = std::getenv("INT_STEER_MODE")) int_steer_mode = std::atoi(v);
   }
 };
 
