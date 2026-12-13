@@ -2,9 +2,7 @@
 #include "Rob.h"
 #include "BackPorts.h"
 #include "config.h"
-#include "env.h"
 #include "util.h"
-#include <algorithm>
 
 namespace {
 inline bool is_br_inst(const Uop &inst) {
@@ -34,7 +32,7 @@ void Dispatch::init() {
     q_.inst_valid[i] = false;
     fit_[i] = true;
   }
-  for (int i = 0; i < Regs::DISBUF_SIZE; i++) q_.disbuf[i] = {};
+  for (int i = 0; i < DISBUF_SIZE; i++) q_.disbuf[i] = {};
   q_.disbuf_head = 0;
   q_.disbuf_tail = 0;
   q_.disbuf_cnt = 0;
@@ -141,11 +139,6 @@ void Dispatch::comb_dispatch() {
       }
     }
   }
-  const int steer_mode = sim_env().int_steer_mode;
-  const int free0 = static_cast<int>(in.iss2dis->ready_num[IQ_INT]);
-  const int free1 = static_cast<int>(in.iss2dis->ready_num[IQ_INT1]);
-  const int cap0 = std::min(GLOBAL_IQ_CONFIG[IQ_INT].dispatch_width, free0);
-  const int cap1 = std::min(GLOBAL_IQ_CONFIG[IQ_INT1].dispatch_width, free1);
   bool stalled = false, fired = false;
   for (int i = 0; i < DECODE_WIDTH; i++) {
     out.dis2rob.dis_fire[i] = false;
@@ -161,36 +154,14 @@ void Dispatch::comb_dispatch() {
     for (int k = 0; k < cnt; k++) expect |= rob_cplt_mask_from_kind(uops[k].kind);
     // SC returns its 0/1 result through the load-like write-back and still completes an STD
     if (type == AMO && (u->func7 >> 2) == AmoOp::SC) expect = ROB_CPLT_G0 | ROB_CPLT_G2;
-    auto steer_iq = [&](const UopPacket &pkt, const int (&lu)[IQ_NUM]) {
-      if (steer_mode == 1) {
-        // Registered occupancy-aware steering with overflow to the non-full cluster (preserving CSR/DIV->IQ_INT, I2F->IQ_INT1).
-        const int u0 = usage[IQ_INT] + lu[IQ_INT];
-        const int u1 = usage[IQ_INT1] + lu[IQ_INT1];
-        const bool ok0 = (u0 < cap0);
-        const bool ok1 = (u1 < cap1);
-        bool to_int1 = false;
-        if (ok0 && !ok1) {
-          to_int1 = false;
-        } else if (!ok0 && ok1) {
-          to_int1 = true;
-        } else {
-          const int rem0 = free0 - u0;
-          const int rem1 = free1 - u1;
-          if (rem1 > rem0) to_int1 = true;
-          else if (rem0 > rem1) to_int1 = false;
-          else to_int1 = static_cast<bool>(q.br_tog);
-        }
-        return route_iq(pkt.kind, pkt.uop.op, to_int1);
-      }
+    auto steer_iq = [&](const UopPacket &pkt) {
       const bool to_int1 = (pkt.kind == UK_BR) ? (static_cast<bool>(q.br_tog) ^ br_par[i])
                                                : ((!static_cast<bool>(q.br_tog)) ^ int_par[i]);
       return route_iq(pkt.kind, pkt.uop.op, to_int1);
     };
     int lane_use[IQ_NUM] = {0};   // uops of this instruction already counted for each queue (a memory queue can take two: LD + STA of an AMO)
-    int chosen_iq[MAX_UOPS_PER_INST] = {0};
     for (int k = 0; k < cnt && fit_[i]; k++) {
-      const int iq = steer_iq(uops[k], lane_use);
-      chosen_iq[k] = iq;
+      const int iq = steer_iq(uops[k]);
       const int u_iq = usage[iq] + lane_use[iq]++;
       fit_[i] = u_iq < GLOBAL_IQ_CONFIG[iq].dispatch_width && u_iq < in.iss2dis->ready_num[iq];
       if (!fit_[i]) {
@@ -208,14 +179,14 @@ void Dispatch::comb_dispatch() {
     fired = true;
     u->expect_mask = expect;
     for (int k = 0; k < cnt; k++) {
-      const int iq = chosen_iq[k];
+      const int iq = steer_iq(uops[k]);
       out.dis2iss.req[iq][usage[iq]].valid = true;
       out.dis2iss.req[iq][usage[iq]].uop = uops[k].uop;
       usage[iq]++;
     }
     if (type == AMO || type == WFI) stalled = true;  // exclusive issue slot
   }
-  out.dis2ren.ready = sim_env().disbuf_en ? ((Regs::DISBUF_SIZE - q.disbuf_cnt) >= DECODE_WIDTH) : !stalled;
+  out.dis2ren.ready = (DISBUF_SIZE - q.disbuf_cnt) >= DECODE_WIDTH;
 
   // the LSQ allocation requests of the fired loads and stores (the LSU reads the rest from the pool by id)
   for (int k = 0; k < MAX_STQ_DISPATCH_WIDTH; k++) {
@@ -262,65 +233,45 @@ void Dispatch::seq() {
     if (distr_on() && out.dis2rob.dis_fire[i] && d.inst_r[i].dest_en && d.inst_r[i]->dest_preg == 123)
       std::fprintf(stderr, "DISTR %llu SET123 lane=%d rob=%d pc=%llx elim=%d\n", (unsigned long long)g_dbg_cycle, i, (int)d.inst_r[i]->rob_idx, (unsigned long long)d.inst_r[i]->dbg.pc, (int)is_eliminated_move(d.inst_r[i]));
   }
-  d.br_tog = static_cast<bool>(d.br_tog) ^ ((sim_env().int_steer_mode == 1) ? (fired_br_par ^ fired_int_par)
-                                                                            : (fired_br_par || fired_int_par));
-  const Regs &q = q_;
+  d.br_tog = static_cast<bool>(d.br_tog) ^ (fired_br_par || fired_int_par);
   const bool kill = in.rob_bcast->flush || in.dec_bcast->mispred;
-  if (sim_env().disbuf_en) {
-    // 16-entry ring DisBuf (head_q/tail_q/cnt_q) replacing inst_stage: 0 extra latency, pure FF dis2ren.ready, hole-free head window.
-    // Every entry in DisBuf is strictly younger than any branch in ROB/EXU, so kill (flush_all || flush_br) clears all.
-    if (kill) {
-      d.disbuf_head = 0;
-      d.disbuf_tail = 0;
-      d.disbuf_cnt = 0;
-    } else {
-      int fired_cnt = 0;
-      bool seen_unfired = false;
-      for (int i = 0; i < DECODE_WIDTH; i++) {
-        if (out.dis2rob.dis_fire[i]) {
-          Assert(!seen_unfired && "DisBuf: non-contiguous dis_fire");
-          fired_cnt++;
-        } else if (i < d.disbuf_cnt) {
-          seen_unfired = true;
-        }
-      }
-      Assert(fired_cnt <= d.disbuf_cnt && "DisBuf: fired_cnt exceeds disbuf_cnt");
-      d.disbuf_head = (d.disbuf_head + fired_cnt) & (Regs::DISBUF_SIZE - 1);
-      int rem = d.disbuf_cnt - fired_cnt;
-      if (out.dis2ren.ready) {
-        for (int i = 0; i < DECODE_WIDTH; i++) {
-          if (in.ren2dis->valid[i]) {
-            Assert(rem < Regs::DISBUF_SIZE && "DisBuf: overflow on enqueue");
-            d.disbuf[d.disbuf_tail] = in.ren2dis->uop[i];
-            d.disbuf_tail = (d.disbuf_tail + 1) & (Regs::DISBUF_SIZE - 1);
-            rem++;
-          }
-        }
-      }
-      d.disbuf_cnt = rem;
-      Assert(((d.disbuf_head + d.disbuf_cnt) & (Regs::DISBUF_SIZE - 1)) == d.disbuf_tail && "DisBuf: ring ptr mismatch");
-    }
-    for (int i = 0; i < DECODE_WIDTH; i++) {
-      const bool v = (i < d.disbuf_cnt);
-      d.inst_valid[i] = v;
-      d.inst_r[i] = v ? d.disbuf[(d.disbuf_head + i) & (Regs::DISBUF_SIZE - 1)] : Uop{};
-    }
+  // 16-entry ring DisBuf (head_q/tail_q/cnt_q): 0 extra latency, pure FF dis2ren.ready, hole-free head window.
+  // Every entry in DisBuf is strictly younger than any branch in ROB/EXU, so kill (flush_all || flush_br) clears all.
+  if (kill) {
+    d.disbuf_head = 0;
+    d.disbuf_tail = 0;
+    d.disbuf_cnt = 0;
   } else {
+    int fired_cnt = 0;
+    bool seen_unfired = false;
     for (int i = 0; i < DECODE_WIDTH; i++) {
-      if (kill) { d.inst_valid[i] = false; continue; }
-      if (out.dis2ren.ready) {
-        d.inst_valid[i] = in.ren2dis->valid[i];
-        d.inst_r[i] = in.ren2dis->uop[i];
-        continue;
-      }
-      d.inst_valid[i] = q.inst_valid[i] && !out.dis2rob.dis_fire[i];
-      if (d.inst_valid[i]) {
-        d.inst_r[i].src1_busy = out.dis2rob.uop[i].src1_busy;
-        d.inst_r[i].src2_busy = out.dis2rob.uop[i].src2_busy;
-        d.inst_r[i].src3_busy = out.dis2rob.uop[i].src3_busy;
-        apply_wakeup_to_uop(d.inst_r[i]);
+      if (out.dis2rob.dis_fire[i]) {
+        Assert(!seen_unfired && "DisBuf: non-contiguous dis_fire");
+        fired_cnt++;
+      } else if (i < d.disbuf_cnt) {
+        seen_unfired = true;
       }
     }
+    Assert(fired_cnt <= d.disbuf_cnt && "DisBuf: fired_cnt exceeds disbuf_cnt");
+    d.disbuf_head = (d.disbuf_head + fired_cnt) & (DISBUF_SIZE - 1);
+    int rem = d.disbuf_cnt - fired_cnt;
+    if (out.dis2ren.ready) {
+      for (int i = 0; i < DECODE_WIDTH; i++) {
+        if (in.ren2dis->valid[i]) {
+          Assert(rem < DISBUF_SIZE && "DisBuf: overflow on enqueue");
+          d.disbuf[d.disbuf_tail] = in.ren2dis->uop[i];
+          d.disbuf_tail = (d.disbuf_tail + 1) & (DISBUF_SIZE - 1);
+          rem++;
+        }
+      }
+    }
+    d.disbuf_cnt = rem;
+    Assert(((d.disbuf_head + d.disbuf_cnt) & (DISBUF_SIZE - 1)) == d.disbuf_tail && "DisBuf: ring ptr mismatch");
+  }
+  for (int i = 0; i < DECODE_WIDTH; i++) {
+    const bool v = (i < d.disbuf_cnt);
+    d.inst_valid[i] = v;
+    d.inst_r[i] = v ? d.disbuf[(d.disbuf_head + i) & (DISBUF_SIZE - 1)] : Uop{};
   }
 }
 
