@@ -31,7 +31,10 @@ void Dispatch::pmu_slots(PmuVec &e, bool recovering, bool recovering_by_flush, i
     if (out.dis2rob.dis_fire[i]) {
       e.add(PMU_SLOT_FIRE);
       fired_before = true;
-      if (is_eliminated_move(q.inst_r[i])) e.add(PMU_MOVE_ELIMINATED);
+      if (is_eliminated_move(q.inst_r[i])) {
+        e.add(PMU_MOVE_ELIMINATED);
+        if (q.inst_r[i]->src1_areg == 0) e.add(PMU_ZERO_IDIOM_ELIM);
+      }
       continue;
     }
     if (!blocked && q.inst_valid[i] && kill) { e.add(PMU_SLOT_KILLED); continue; }
@@ -84,6 +87,8 @@ void BackTop::pmu_sample() {
   PmuVec &e = p.cur;
   e = PmuVec{};
   e.add(PMU_CYCLES);
+  if (exu->out.exe2iss.rf_cancel_mask)
+    e.add(PMU_PRF_BANK_CANCEL, static_cast<unsigned>(__builtin_popcount(exu->out.exe2iss.rf_cancel_mask)));
   pmu_issue_refusals(e);
 
   // ---- slots ----

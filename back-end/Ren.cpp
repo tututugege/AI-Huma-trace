@@ -152,13 +152,16 @@ void Ren::seq() {
   for (int i = 0; i < COMMIT_WIDTH; i++) {
     if (d.cnt_pipe_valid[i]) {
       d.arch_cnt[d.cnt_pipe_dest[i]]++;
+      Assert(d.arch_cnt[d.cnt_pipe_old[i]] > 0 && "Ren: arch_cnt underflow");
       if (--d.arch_cnt[d.cnt_pipe_old[i]] == 0) {
+        Assert(d.cnt_pipe_old[i] != 0 && "Ren: p0 must never be reclaimed to free list");
         d.reclaim_q_valid[i] = 1;
         d.reclaim_q_preg[i] = d.cnt_pipe_old[i];
       }
       d.cnt_pipe_valid[i] = 0;
     }
   }
+  Assert(d.arch_cnt[0] >= 1 && "Ren: arch_cnt[0] must stay >= 1");
 
   // 1. Commit: read from local RenLog (assert lockstep with ROB), advance ren_rob_head, retire old checkpoints
   const bool interrupt = in.rob_bcast->interrupt || in.rob_bcast->flush_self;
