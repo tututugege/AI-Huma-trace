@@ -834,4 +834,15 @@ constexpr int LSU_LOAD_WINDOW_WIDTH = LSU_LDU_COUNT * 5;
 constexpr int LSU_STORE_WINDOW_WIDTH = LSU_STA_COUNT * 5;
 constexpr int LSU_REPLAY_WAIT_CYCLES_WIDTH = clog2(LSU_REPLAY_WAIT_CYCLES + 1);
 
+// ---- BPU BTB-X (btbx_8k_u256_opt: 2048x4 4-Bank 1RW Main FTB + 64x4 FF uFTB + FarHi-16) ----
+constexpr int BPU_FTB0_SETS = 64;
+constexpr int BPU_FTB0_WAYS = 4;
+constexpr int BPU_FTB0_TAGB = 12;
+constexpr int BPU_FTB0_TGTB = 20;
+constexpr int BPU_FTB1_SETS = 2048;
+constexpr int BPU_FTB1_WAYS = 4;
+constexpr int BPU_FTB1_BANKS = 4;
+constexpr int BPU_FTB1_TAGB = 13;
+constexpr int BPU_FAR_HI_N = 16;
+
 #include "types.h"
