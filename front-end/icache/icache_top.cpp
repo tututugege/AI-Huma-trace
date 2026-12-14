@@ -213,6 +213,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
   hin.dcache_resp_valid = in.probe_resp->resp_valid;
   hin.dcache_resp_retry = in.probe_resp->resp_retry;
   hin.dcache_resp_miss = in.probe_resp->resp_miss;
+  hin.dcache_resp_l2_stale = in.probe_resp->resp_l2_stale;
   hin.dcache_probe_busy = fdip_q_.probe_v;
 
   fill_lookup_meta();

@@ -209,6 +209,7 @@ constexpr int ICACHE_WORD_NUM = ICACHE_LINE_SIZE / 4;
 constexpr int ICACHE_TAG_BITS = 20; // full physical PPN PA[31:12] for alias-safe VIPT
 constexpr uint32_t ICACHE_TAG_MASK = (1u << ICACHE_TAG_BITS) - 1u;
 
+
 constexpr int DCACHE_SETS_NUM = 256;
 constexpr int DCACHE_WAYS_NUM = 4;
 
@@ -217,7 +218,11 @@ constexpr int DCACHE_WORD_NUM = DCACHE_LINE_SIZE / 4;
 
 constexpr int DCACHE_OFFSET_BITS = clog2(DCACHE_LINE_SIZE);
 constexpr int DCACHE_INDEX_BITS = clog2(DCACHE_SETS_NUM);
-constexpr int DCACHE_TAG_BITS = 32 - DCACHE_INDEX_BITS - DCACHE_OFFSET_BITS;
+// 64 KiB 4-way VIPT Scheme B: VA[13:6] indexes 256 sets (vcolor=VA[13:12]), Tag stores full 20-bit PPN PA[31:12]
+constexpr int DCACHE_COLOR_BITS = (DCACHE_INDEX_BITS + DCACHE_OFFSET_BITS > 12)
+                                      ? (DCACHE_INDEX_BITS + DCACHE_OFFSET_BITS - 12)
+                                      : 0;
+constexpr int DCACHE_TAG_BITS = 32 - 12;
 
 #ifndef CFG_DCACHE_MSHR
 #define CFG_DCACHE_MSHR 16

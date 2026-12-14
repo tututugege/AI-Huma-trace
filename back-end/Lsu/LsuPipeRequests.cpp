@@ -162,19 +162,25 @@ void RealLsu::lsu2dcache_ldq() {
     sl.spec_preg = l.spec_preg;
     const uint32_t bidx = (uint32_t(e.vaddr) >> 3) & 0xFFu;
     const bool bloom_hit = !l.replay && ((pcur_.stq_bloom[bidx >> 6] >> (bidx & 63u)) & 1u);
-    // Launch DCache in L1 unless port is retry-busy or 256-bit STQ word bloom filter predicts STLF hit (first pass only).
-    if (l.hit && !l.mmio && in.top_in->dcache2lsu.load_retry_busy[k]) {
-      sl.dcblk = 1;  // the port belongs to the DCache hidden retry this cycle
-    } else if (l.hit && !l.mmio && bloom_hit) {
-      sl.bloom = 1;  // likely STLF: skip speculative DCache launch to avoid bank conflicts / STQ drain starvation
-    } else if (l.hit && !l.mmio) {
-      e.epoch = (e.epoch + 1) & ((1u << EPOCH_W) - 1);
+    // VIPT S1 launch: decoupled from DTLB hit/mmio (only checks retry-busy, VA bloom filter,
+    // and pure-FF DTLB-miss polling replay `l.replay && l.need_tlb` to avoid starving real loads during PTW walks).
+    // On first-issue AGU loads (!l.replay), S1 always launches in parallel with DTLB (0-cycle penalty);
+    // if DTLB misses/faults/hits MMIO, registered s2_tlb_ok=0 silently cancels the speculative S1 read in S2.
+    if (in.top_in->dcache2lsu.load_retry_busy[k] || (l.replay && l.need_tlb)) {
+      sl.dcblk = 1;
+    } else if (bloom_hit) {
+      sl.bloom = 1;
+    } else {
+      if (l.hit && !l.mmio) {
+        e.epoch = (e.epoch + 1) & ((1u << EPOCH_W) - 1);
+      }
       ports[k].valid = true;
-      ports[k].addr = l.paddr;
+      ports[k].addr = (l.hit && !l.mmio) ? l.paddr : 0u;
       ports[k].req_id = (uint32_t(e.epoch) << LDQ_IDX_WIDTH) | l.ldq;
       ports[k].pc = e.pc();
       ports[k].vaddr = e.vaddr;
       ports[k].replay = e.rtype != (uint8_t)ReplayType::HIT;
+      ports[k].tlb_ok = (l.hit && !l.mmio);
     }
     sl.epoch = e.epoch;
   }
@@ -258,6 +264,8 @@ void RealLsu::wb_drain(uint32_t n, const bool *rdy) {
         const uint8_t stx = get_store_strb(sx.paddr, sx.func3);
         for (int k2 = 0; k2 < k && !blocked; k2++) {  // older registered entries (not done: they are still valid)
           const PWbE &o = C.wb[order[k2]];
+          // Prevent same-PA different-vcolor committed stores from flying concurrently to L1D
+          if (o.line == w.line && o.vcolor != w.vcolor) { blocked = true; break; }
           for (int y = 0; y < o.cnt && !blocked; y++) {
             const PStq &sy = pnxt.stq[o.mem[y]];
             if (CheckAddr(sy.paddr, get_store_strb(sy.paddr, sy.func3), sx.paddr, stx)) blocked = true;
@@ -275,6 +283,23 @@ void RealLsu::wb_drain(uint32_t n, const bool *rdy) {
       p.replay = lead.rtype != (uint8_t)ReplayType::HIT;
       p.l2_valid = (w.cnt > 1);
       p.l2_word = (w.cnt > 1) ? ((pnxt.stq[w.mem[1]].paddr >> 3) & 7u) : 0u;
+      p.vcolor = w.vcolor;
+      {
+        auto shift_store_dw = [&](const PStq &st, uint32_t idx) -> uint64_t {
+          const MsStq &m = ms_stq_[idx];
+          const uint64_t raw = (m.v && m.amo) ? (m.new_ >> (8 * m.off)) : uint64_t(st.data);
+          return raw << (8u * (st.paddr & 7u));
+        };
+        p.dbg_data = shift_store_dw(lead, w.mem[0]);
+        if (w.cnt > 1) {
+          const PStq &f1 = pnxt.stq[w.mem[1]];
+          p.dbg_l2_data = shift_store_dw(f1, w.mem[1]);
+          p.dbg_l2_strb = get_store_strb(f1.paddr, f1.func3);
+        } else {
+          p.dbg_l2_data = 0;
+          p.dbg_l2_strb = 0;
+        }
+      }
       lead.mf = 0;
       lead.iss = 1;
       for (int x = 1; x < w.cnt; x++) {

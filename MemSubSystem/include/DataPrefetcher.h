@@ -68,7 +68,7 @@ struct PfXQ {
   PfXReq pop() { const PfXReq r = q[0]; for (int i = 1; i < n; i++) q[i - 1] = q[i]; n--; return r; }
 };
 inline PfXQ g_pf_xq;
-struct PfXAns { uint32_t line = 0; bool llc = false; };
+struct PfXAns { uint32_t line = 0; bool llc = false; uint8_t vcolor = 0; };
 inline PfXAns g_pf_xans[8];
 inline int g_pf_xans_n = 0;
 inline void extern_reset_xq() { g_pf_xq.pushed = g_pf_xq.dropped = g_pf_xq.sent = g_pf_xq.hit = g_pf_xq.miss = g_pf_xq.fault = 0; g_pf_walk.pushed = g_pf_walk.sent = g_pf_walk.hit = g_pf_walk.walk = g_pf_walk.fault = 0; }
@@ -107,7 +107,7 @@ struct PfFill {
   bool is_prefetch = false;
 };
 
-#define PF_REQ_FIELDS(X) X(line, PF_LINE_BITS) X(llc, 1)
+#define PF_REQ_FIELDS(X) X(line, PF_LINE_BITS) X(llc, 1) X(vcolor, 2)
 PF_ENTRY(PfReqE, PF_REQ_FIELDS)
 #undef PF_REQ_FIELDS
 #define PF_STRIDE_FIELDS(X) X(valid, 1) X(last, PF_LINE_BITS) X(stride, PF_STRIDE_BITS) X(conf, 2)
@@ -620,8 +620,8 @@ class BertiHw {
     gen.left = DEG;
   }
 
-  // Step generator: returns 0 (idle/stalled), 1 (same-page -> out_line/out_llc), 2 (cross-page -> pushed to g_pf_xq)
-  int step_gen(bool reqq_busy, uint32_t &out_line, bool &out_llc) {
+  // Step generator: returns 0 (idle/stalled), 1 (same-page -> out_line/out_llc/out_vcolor), 2 (cross-page -> pushed to g_pf_xq)
+  int step_gen(bool reqq_busy, uint32_t &out_line, bool &out_llc, uint8_t &out_vcolor) {
     if (gen.left == 0 || gen.mask == 0) return 0;
     int best = -1;
     uint8_t best_key = 0;
@@ -638,6 +638,7 @@ class BertiHw {
     if (same_page) {
       out_line = ((gen.pline >> 6) << 6) | (t & 63u);
       out_llc = (gen.st[best] == 2);
+      out_vcolor = static_cast<uint8_t>((gen.vline >> 6) & 3u); // VA[13:12] of trigger's 4 KiB page
       return 1;
     }
     const uint64_t hi = gen.vaneg ? ~uint64_t(0x3fffffffffull) : 0ull;
@@ -656,6 +657,7 @@ class DataPrefetcher {
   bool head_valid() const { return enabled_ && !reqq.empty(); }
   uint32_t head_addr() const { return reqq.front().line << 6; }
   bool head_llc_only() const { return reqq.front().llc; }
+  uint8_t head_vcolor() const { return static_cast<uint8_t>(reqq.front().vcolor & 3u); }
   // set by the L1D in stage 1: the head was sent to the tag probe this cycle
   bool head_taken = false;
   bool enabled() const { return enabled_; }
@@ -823,21 +825,22 @@ class DataPrefetcher {
     BertiHw::TabStage1a next_tab1a = bertihw_.eval_tab_s1a(bertihw_.srch_pipe);
     BertiHw::TabStage1  next_tab   = bertihw_.eval_tab_s1b(bertihw_.tab1a_pipe);
     // 2. Push previous cycle's registered gen output to reqq; generate next_push from xans_q / gen
-    if (push_r_v_) push_candidate(push_r_line_, push_r_llc_);
+    if (push_r_v_) push_candidate(push_r_line_, push_r_llc_, push_r_vcolor_);
     bool next_push_v = false, next_push_llc = false;
     uint32_t next_push_line = 0;
+    uint8_t next_push_vcolor = 0;
     bool reqq_used = false;
     if (g_pf_xans_n > 0) {
-      next_push_v = true; next_push_line = g_pf_xans[0].line; next_push_llc = g_pf_xans[0].llc;
+      next_push_v = true; next_push_line = g_pf_xans[0].line; next_push_llc = g_pf_xans[0].llc; next_push_vcolor = g_pf_xans[0].vcolor;
       for (int i = 1; i < g_pf_xans_n; i++) g_pf_xans[i - 1] = g_pf_xans[i];
       g_pf_xans_n--;
       reqq_used = true;
     }
-    uint32_t gline = 0; bool gllc = false;
-    if (bertihw_.step_gen(reqq_used, gline, gllc) == 1) {
-      next_push_v = true; next_push_line = gline; next_push_llc = gllc;
+    uint32_t gline = 0; bool gllc = false; uint8_t gvcolor = 0;
+    if (bertihw_.step_gen(reqq_used, gline, gllc, gvcolor) == 1) {
+      next_push_v = true; next_push_line = gline; next_push_llc = gllc; next_push_vcolor = gvcolor;
     }
-    push_r_v_ = next_push_v; push_r_line_ = next_push_line; push_r_llc_ = next_push_llc;
+    push_r_v_ = next_push_v; push_r_line_ = next_push_line; push_r_llc_ = next_push_llc; push_r_vcolor_ = next_push_vcolor;
     // 3. Decoupled pfi/pfl/infl CAM lookups (matches dcache_pf_berti_hist.sv: no same-cycle pfi_en->fill->pf_hit bypass)
     const uint32_t fill_pline = (fill_in.paddr >> 6) & pf::wmask(PF_LINE_BITS);
     int pfi_fill_idx = -1;
@@ -1031,11 +1034,11 @@ class DataPrefetcher {
     }
   }
 
-  void push_candidate(uint32_t line, bool llc) {
+  void push_candidate(uint32_t line, bool llc, uint8_t vcolor = 0) {
     const bool dup = reqq.contains([&](const PfReqE &x) { return x.line == line; }, PF_LINE_BITS);
     if (dup) { g_pf_stats.q_dup++; return; }
     if (reqq.count() == PF_QUEUE) g_pf_stats.q_full++; else g_pf_stats.q_push++;
-    PfReqE e; e.line = line; e.llc = llc;
+    PfReqE e; e.line = line; e.llc = llc; e.vcolor = vcolor & 3u;
     reqq.push(e);   // a full queue drops the candidate
   }
 
@@ -1094,6 +1097,7 @@ class DataPrefetcher {
   bool push_r_v_ = false;
   uint32_t push_r_line_ = 0;
   bool push_r_llc_ = false;
+  uint8_t push_r_vcolor_ = 0;
   uint32_t brf_[256] = {};   // recently pushed lines + 1 (0 = empty)
   int brf_n_ = 0, brf_ptr_ = 0;
   uint64_t st_rfilt_ = 0;

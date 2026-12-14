@@ -1,4 +1,5 @@
 #include "WriteBuffer.h"
+#include "ViptDataChecker.h"
 #include "config.h"
 #include "types.h"
 #include <cassert>
@@ -47,6 +48,11 @@ void WriteBuffer::comb_outputs_dcache() {
     
     out.clear();
     out.wb2dcache->free = DCACHE_WB_ENTRIES - d.count;
+    out.wb2dcache->wb_valid_mask = 0;
+    for (uint32_t cnt = 0, idx = d.head; cnt < d.count; ++cnt, idx = (idx + 1) % DCACHE_WB_ENTRIES) {
+        out.wb2dcache->wb_valid_mask |= static_cast<uint8_t>(1u << idx);
+        out.wb2dcache->wb_line_addr[idx] = d.write_buffer[idx].addr;
+    }
 
     // reg<1> bypassvalid[LSU_LDU_COUNT];
     for(int i=0;i<LSU_LDU_COUNT;i++){
@@ -109,6 +115,7 @@ void WriteBuffer::comb_inputs_axi(){
     }
     if (resp_valid) {
         if (d.count > 0) {
+            g_vipt_dc.on_wb_pop(static_cast<int>(d.head));
             d.count = d.count - 1;
             d.head = (d.head + 1) % DCACHE_WB_ENTRIES;
         }
@@ -123,9 +130,11 @@ void WriteBuffer::comb_inputs_dcache() {
     
     if(in.dcache2wb->dirty_info.valid){
         if(d.count < DCACHE_WB_ENTRIES){
-            WriteBufferEntry &e = d.write_buffer[(d.head + d.count) % DCACHE_WB_ENTRIES];
+            const uint32_t tail_idx = (d.head + d.count) % DCACHE_WB_ENTRIES;
+            WriteBufferEntry &e = d.write_buffer[tail_idx];
             e.addr     = in.dcache2wb->dirty_info.addr;
             e.lsu_origin = in.dcache2wb->dirty_info.lsu_origin;
+            g_vipt_dc.on_wb_push(static_cast<int>(tail_idx), in.dcache2wb->dirty_info.addr);
         }
         else{
                 assert(false && "WriteBuffer overflow: MSHR is producing evictions faster than WriteBuffer can drain them");

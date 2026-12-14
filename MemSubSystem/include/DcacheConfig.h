@@ -18,6 +18,7 @@ struct MSHRFindReq{
     wire<1> is_prefetch; // the lookup comes from a prefetch probe (it must not promote an in-flight prefetch)
     wire<DCACHE_SET_BITS> set_idx;
     wire<DCACHE_TAG_BITS> tag;
+    wire<2> vcolor = 0;
 };
 struct MSHRFindResp{
     wire<1> valid;
@@ -32,6 +33,16 @@ struct MSHRReq{
     wire<1> is_prefetch; // allocated by the L1D prefetcher (lowest priority towards AXI)
     wire<1> no_fill;     // prefetch into the LLC only: the response is dropped, the line is not filled into the L1D
     uint16_t pc_hash = 0; // EXP-058: 12-bit load PC hash -> AXI ARUSER -> LLC Bingo
+    uint8_t vcolor = 0;   // VIPT target virtual color VA[13:12]
+    bool dirty_evict_seen = false; // Latch if normal dirty eviction matched PA while in 1-cycle pipe_req
+    // Shadow byte-merge payload for VIPT_DATA_CHECK=1 (not hardware timing state)
+    uint8_t dbg_word1 = 0;
+    uint8_t dbg_strb1 = 0;
+    uint64_t dbg_data1 = 0;
+    bool dbg_l2_valid = false;
+    uint8_t dbg_word2 = 0;
+    uint8_t dbg_strb2 = 0;
+    uint64_t dbg_data2 = 0;
 };
 
 struct MSHRFillReq{
@@ -42,16 +53,36 @@ struct MSHRFillReq{
     wire<1> is_prefetch;
     wire<DCACHE_WAY_BITS> way_idx;
     wire<32> addr;
+    uint8_t vcolor = 0;   // VIPT fill set = {vcolor, addr[11:6]}
 };
 struct MSHRFillResp{
     wire<1> done;
     wire<DCACHE_MSHR_BITS> id;
+    // 3-Color Tag Probe feedback, dirty-eviction snoop & WB-presence mask (dcache_.comb_stage2 -> mshr_.comb_dcache_to_axi)
+    bool probe_valid = false;
+    uint8_t probe_id = 0;
+    bool probe_done = false;
+    bool probe_syn_dirty = false;
+    bool dirty_evict_valid = false;
+    uint32_t dirty_evict_addr = 0;
+    uint32_t wb_has_mask = 0; // bit e: line_q[e] is currently present in WriteBuffer (or being pushed this cycle)
+};
+struct MSHRProbeReq {
+    bool valid = false;
+    uint8_t id = 0;
+    uint32_t addr = 0;    // 64B-aligned PA[31:6] << 6
+    uint8_t vcolor = 0;   // target virtual color VA[13:12]
 };
 struct MSHRDcacheIO {
     MSHRFillReq fill_req;
     MSHRFindResp find_resp[LSU_LDU_COUNT + LSU_STA_COUNT]; // one MSHRResp per load/store slot, for miss allocation and hit check
     wire<DCACHE_MSHR_COUNT_BITS> free;
     wire<1> release_event; // an LLC-only prefetch entry was released this cycle (wakes loads waiting for a free MSHR)
+    MSHRProbeReq probe_req;
+    uint32_t mshr_valid_mask = 0;
+    uint32_t mshr_probe_need_mask = 0;
+    uint32_t mshr_line_addr[DCACHE_MSHR_ENTRIES] = {};
+    uint8_t mshr_vcolor[DCACHE_MSHR_ENTRIES] = {};
     void clear() {
         *this = {};
     }
@@ -107,6 +138,8 @@ struct WBDcacheIO{
 
     BypassResp bypass_resp[LSU_LDU_COUNT];
     MergeResp merge_resp[LSU_STA_COUNT];
+    uint8_t wb_valid_mask = 0;
+    uint32_t wb_line_addr[DCACHE_WB_ENTRIES] = {};
 
     void clear() {
         *this = {};
@@ -119,6 +152,11 @@ struct PendingWrite {
     wire<DCACHE_OFFSET_BITS> word_off = 0;
     wire<1>     l2_valid = false;
     wire<3>     l2_word  = 0;
+    uint32_t    dbg_addr = 0;
+    uint8_t     dbg_strb = 0;
+    uint64_t    dbg_data = 0;
+    uint8_t     dbg_l2_strb = 0;
+    uint64_t    dbg_l2_data = 0;
 };
 struct FillWrite {
     wire<1>     valid    = false;
@@ -194,6 +232,7 @@ struct AddrFields {
 };
 
 AddrFields decode(uint32_t addr);
+AddrFields decode_vipt(uint32_t paddr, uint8_t vcolor);
 uint32_t dcache_runtime_bank_mask();
 bool dcache_runtime_1rw();
 bool dcache_runtime_word_bank();
@@ -216,7 +255,7 @@ public:
     void init();
     void write_dcache_line(uint32_t set_idx, uint32_t way, uint32_t tag);
     void plru_touch_way(uint32_t set_idx, uint32_t way);
-    bool warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line);   // fast-warmup replay (EXP-011)
+    bool warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line, uint64_t vaddr = 0);   // fast-warmup replay (EXP-011)
     void begin_data_bank_cycle();
     void check_data_bank_access(uint32_t set_idx, uint32_t word_off, const char *op, const char *source, bool all_banks = false);
 
