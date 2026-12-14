@@ -21,6 +21,11 @@ struct MSHREntry {
     bool is_prefetch;
     bool no_fill;
     uint16_t pc_hash;
+    uint8_t vcolor = 0;     // VIPT target virtual color VA[13:12] for L1D fill
+    bool probe_done = false;// 3-Color Tag Probe completed (single-color invariant verified)
+    bool syn_wait_wb = false;  // dirty synonym (or normal dirty evict) in WB; wait for WB drain + spec discard before re-issue
+    bool discard_spec = false; // speculative AXI AR in flight must be discarded when its R response arrives
+    bool dirty_evict_seen = false; // latched on ANY dirty eviction matching PA (closes spec-AR vs normal-evict race)
 };
 
 

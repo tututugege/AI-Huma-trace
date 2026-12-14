@@ -714,6 +714,44 @@ void ICache::eval_state_machine() {
         io.regs.miss_txid_valid_r &&
         (mem_axi_state != AXI_IDLE || req_accepted_now ||
          io.regs.miss_ready_seen_r || req_ready_seen_now);
+    const bool l2_stale_retry =
+        !kill_pipe && io.regs.dcache_probe_inflight_r &&
+        io.in.dcache_resp_valid && io.in.dcache_resp_l2_stale;
+    if (l2_stale_retry) {
+      // A dirty code line in L1D was evicted to WB during the 4-color probe and has now drained to L2.
+      // Cancel/discard the stale parallel L2 AXI read and re-enter IDLE (keeping req_valid_r=true) to re-fetch cleanly.
+      const bool req_already_inflight =
+          io.regs.miss_txid_valid_r &&
+          (mem_axi_state != AXI_IDLE || req_accepted_now);
+      const bool req_waiting_accept =
+          io.regs.miss_txid_valid_r && !req_already_inflight &&
+          (io.regs.miss_ready_seen_r || req_ready_seen_now);
+      if (req_already_inflight) {
+        uint8_t txid = io.regs.miss_txid_r & 0xF;
+        io.reg_write.txid_canceled_r[txid] = true;
+        io.reg_write.txid_inflight_r[txid] = true;
+        state_next = IDLE;
+        mem_axi_state_next = AXI_IDLE;
+        io.reg_write.miss_txid_valid_r = false;
+        io.reg_write.miss_ready_seen_r = false;
+        reset_dcache_probe_regs();
+        req_ready_w = false;
+      } else if (req_waiting_accept) {
+        state_next = CANCEL_WAIT_ACCEPT;
+        mem_axi_state_next = AXI_IDLE;
+        io.reg_write.stale_reissue_r = true;
+        reset_dcache_probe_regs();
+        req_ready_w = false;
+      } else {
+        state_next = IDLE;
+        mem_axi_state_next = AXI_IDLE;
+        io.reg_write.miss_txid_valid_r = false;
+        io.reg_write.miss_ready_seen_r = false;
+        reset_dcache_probe_regs();
+        req_ready_w = false;
+      }
+      break;
+    }
     if (kill_pipe) {
       const bool req_already_inflight =
           io.regs.miss_txid_valid_r &&
@@ -817,6 +855,16 @@ void ICache::eval_state_machine() {
       break;
     }
     {
+      if (io.regs.dcache_probe_inflight_r && io.in.dcache_resp_valid && io.in.dcache_resp_l2_stale) {
+        // Stale L2 refill already arrived while 4-color probe saw a dirty eviction; drop refill and re-fetch post-WB.
+        state_next = IDLE;
+        mem_axi_state_next = AXI_IDLE;
+        io.reg_write.miss_txid_valid_r = false;
+        io.reg_write.miss_ready_seen_r = false;
+        reset_dcache_probe_regs();
+        req_ready_w = false;
+        break;
+      }
       DcacheProbeStep dcache_step = step_dcache_probe();
       if (!dcache_step.done) {
         state_next = WAIT_DCACHE_AFTER_MEM;
@@ -841,7 +889,8 @@ void ICache::eval_state_machine() {
     io.reg_write.miss_txid_valid_r = false;
     io.reg_write.miss_ready_seen_r = false;
     reset_dcache_probe_regs();
-    req_ready_w = true;
+    req_ready_w = !io.regs.stale_reissue_r;
+    io.reg_write.stale_reissue_r = false;
     break;
 
   case DRAIN:

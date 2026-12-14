@@ -241,6 +241,7 @@ inline void wb_insert(LsuPipeState &S, const LsuPipeState &C, uint32_t n, const 
     if (s.mmio || s.done) { s.wbi = 2; continue; }  // MMIO and suppressed stores do not use the buffer
     const bool mergeable = !s.lrsc;
     const uint32_t line = s.paddr >> lp_mgran_sh;
+    const uint8_t vcolor = static_cast<uint8_t>((s.vaddr >> 12) & 3u);
     int tail = -1;  // youngest entry: registered ones and the ones started in this cycle
     for (int e = 0; e < WB_MAX; e++) {
       const bool reg = C.wb[e].v, now = !C.wb[e].v && S.wb[e].v;
@@ -254,7 +255,7 @@ inline void wb_insert(LsuPipeState &S, const LsuPipeState &C, uint32_t n, const 
       // timing cut: whether the registered tail is sent in this cycle is late; only an entry started in this cycle takes more stores
       const bool waiting = !reg;
       const PWbE &t = S.wb[tail];
-      if (mergeable && waiting && t.mergeable && t.line == line && t.cnt < lp_wmax) e = tail;
+      if (mergeable && waiting && t.mergeable && t.line == line && t.vcolor == vcolor && t.cnt < lp_wmax) e = tail;
     }
     if (e < 0) {
       int fr = -1;
@@ -266,6 +267,7 @@ inline void wb_insert(LsuPipeState &S, const LsuPipeState &C, uint32_t n, const 
       w.v = true;
       w.seq = ++S.wb_seq;
       w.line = line;
+      w.vcolor = vcolor;
       w.mergeable = mergeable;
       allocated++;
     }

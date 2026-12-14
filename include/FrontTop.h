@@ -23,6 +23,7 @@ struct ICacheMemPortResp{
   bool resp_retry = false;
   bool resp_miss = false;
   uint32_t resp_data;
+  bool resp_l2_stale = false;
 };
 
 // The front end's modules (core->...) have their own CONTRACT lines; SimCpu::cycle() calls their phases.

@@ -425,7 +425,8 @@ struct LoadReq {
   wire<32> req_id;
   wire<1> replay;
   wire<32> pc = 0;   // EXP-048: the load's PC (L1D prefetcher training, Berti)
-  wire<XLEN> vaddr = 0;   // EXP-048: the load's virtual address (Berti in virtual mode)
+  wire<XLEN> vaddr = 0;   // EXP-048: the load's virtual address (Berti & VIPT S1 indexing)
+  wire<1> tlb_ok = true;  // VIPT S2 qualification (registered pl12_q tlb_hit && !mmio; S1 never reads it)
 };
 
 struct StoreReq {
@@ -436,6 +437,10 @@ struct StoreReq {
   wire<1> replay;
   wire<1> l2_valid = false;
   wire<3> l2_word = 0;
+  wire<2> vcolor = 0;      // VIPT VA[13:12] carried from PStq / lp_wbuf
+  uint64_t dbg_data = 0;   // Shadow data-coherence verifier payload (VIPT_DATA_CHECK=1 only)
+  uint64_t dbg_l2_data = 0;
+  uint8_t dbg_l2_strb = 0;
 };
 
 
@@ -503,6 +508,12 @@ struct DcacheLsuIO {
   // otherwise a new request wins the port every cycle and the retry starves (LSU_PIPE_RBLK).
   wire<1> load_retry_busy[LSU_LDU_COUNT] = {};
   wire<1> store_retry_busy[LSU_STA_COUNT] = {};  // same for the store ports
+  // Dirty eviction snoop & WB occupancy exported to MemRouteBlock so parallel MASTER_PTW_R / ICache L2 reads
+  // cannot return stale data if a normal fill evicts a dirty PTE / code line during a 4-color P3 scan.
+  bool dirty_evict_valid = false;
+  uint32_t dirty_evict_addr = 0;
+  uint32_t wb_valid_mask = 0;
+  uint32_t wb_line_addr[DCACHE_WB_ENTRIES] = {};
 
   // no response this cycle: the response valids and the stand-alone signals (mshr_fill, the retry-busy bits)
   void clear_valid() {
@@ -510,6 +521,9 @@ struct DcacheLsuIO {
     mshr_fill = false;
     for (auto &b : load_retry_busy) b = false;
     for (auto &b : store_retry_busy) b = false;
+    dirty_evict_valid = false;
+    dirty_evict_addr = 0;
+    wb_valid_mask = 0;
   }
 };
 
