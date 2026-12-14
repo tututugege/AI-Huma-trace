@@ -21,7 +21,7 @@ axi_interconnect::AXI_L3Config default_l3_config(bool pf_glob) {
   cfg.mshr_per_slice = 8;
   cfg.vqd_per_slice = 8;
   cfg.tag_lat = 3;
-  cfg.data_lat = 4;
+  cfg.data_lat = 5;
   cfg.resp_extra_lat = 0;
   cfg.slice_xor = true;
   cfg.use_drrip = false;      // SRRIP (EXP-076, matches rtl/memsys/l3_cache)
