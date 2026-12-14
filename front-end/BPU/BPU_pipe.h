@@ -201,6 +201,28 @@ class BpuPipe {
       FtbEnt ent{};
       bool has_taken = false;
     } uftb_wr_q{};
+    // W0/C0 pre-decoded uFTB write & clear pipeline registers (matches bpu_uftb.sv btbx_u256_opt bit-for-bit)
+    struct UftbClrPipe {
+      bool valid = false;
+      pc_t base = 0;
+      uint8_t off = 0;
+    } uftb_clr_q{};
+    struct UftbW1Pipe {
+      bool fire = false;
+      uint32_t set = 0;
+      uint8_t woh = 0;
+      uint16_t tag = 0;
+      FtbEnt ent{};
+      uint8_t plru = 0;
+    } uftb_w1_q{};
+    struct UftbC1Pipe {
+      bool fire = false;
+      uint32_t set = 0;
+      uint8_t woh = 0;
+      uint8_t smask = 0;
+      bool kill_way = false;
+      bool kill_car = false;
+    } uftb_c1_q{};
   };
 
   struct Txn {
@@ -729,10 +751,12 @@ class BpuPipe {
             c_ent = n.clr_t1_set[w];
             bool s_any = false;
             for (int k = 0; k < FTB_SLOTS; k++) {
-              if (c_ent.s[k].valid && c_ent.s[k].offset == clr_off) c_ent.s[k] = FtbSlot{};
-              else if (c_ent.s[k].valid) s_any = true;
+              if (c_ent.s[k].valid && c_ent.s[k].offset == clr_off) {
+                c_ent.s[k] = FtbSlot{};
+                if (clr_off == 0) c_ent.carried = false;
+              } else if (c_ent.s[k].valid) s_any = true;
             }
-            if (!s_any) c_ent.valid = false;
+            if (!s_any) { c_ent.valid = false; c_ent.carried = false; }
           }
         }
       }
@@ -810,16 +834,105 @@ class BpuPipe {
       st_.clr_t1_base = t.clr_rd_base;
       st_.clr_t1_pc = t.clr_rd_pc;
     }
-    if (st_.uftb_wr_q.valid) {
-      ftb_.mirror_ent_to_ftb0(st_.uftb_wr_q.base, st_.uftb_wr_q.ent, st_.uftb_wr_q.has_taken);
+    // ---- uFTB W0/C0 pre-decode (from pre-clock ftb0_ + W1/C1->W0 bypass) -> W1/C1 apply ----
+    State::UftbW1Pipe w1_d{};
+    {
+      const uint32_t wr_s = ftb_.ftb0_.index(st_.uftb_wr_q.base);
+      const uint16_t wr_tg = ftb_.ftb0_.tag(st_.uftb_wr_q.base);
+      bool v_cur[FTB_S0_W];
+      uint16_t t_cur[FTB_S0_W];
+      for (int w = 0; w < FTB_S0_W; w++) {
+        v_cur[w] = ftb_.ftb0_.e[wr_s * FTB_S0_W + w].valid;
+        t_cur[w] = ftb_.ftb0_.e[wr_s * FTB_S0_W + w].tag;
+      }
+      uint8_t pb = ftb_.ftb0_.plru.bits[wr_s];
+      // C1 -> W0 bypass first, then W1 -> W0 bypass (W1 wins over C1 on same set & way)
+      if (st_.uftb_c1_q.fire && st_.uftb_c1_q.kill_way && st_.uftb_c1_q.set == wr_s) {
+        for (int w = 0; w < FTB_S0_W; w++) if ((st_.uftb_c1_q.woh >> w) & 1u) v_cur[w] = false;
+      }
+      if (st_.uftb_w1_q.fire && st_.uftb_w1_q.set == wr_s) {
+        for (int w = 0; w < FTB_S0_W; w++) {
+          if ((st_.uftb_w1_q.woh >> w) & 1u) { v_cur[w] = true; t_cur[w] = st_.uftb_w1_q.tag; }
+        }
+        pb = st_.uftb_w1_q.plru;
+      }
+      const uint8_t vic = ((pb & 1u) == 0) ? ((pb & 2u) ? 1u : 0u) : ((pb & 4u) ? 3u : 2u);
+      bool hit_f = false, inv_f = false;
+      uint8_t sel_w = vic;
+      for (int w = 0; w < FTB_S0_W; w++) if (!inv_f && !v_cur[w]) { inv_f = true; sel_w = static_cast<uint8_t>(w); }
+      for (int w = 0; w < FTB_S0_W; w++) if (!hit_f && v_cur[w] && t_cur[w] == wr_tg) { hit_f = true; sel_w = static_cast<uint8_t>(w); }
+      bool any_v = false, has_off0 = false;
+      FtbEnt u{};
+      u.valid = true;
+      u.tag = wr_tg;
+      for (int k = 0; k < FTB_SLOTS; k++) {
+        if (st_.uftb_wr_q.ent.s[k].valid) {
+          u.s[k] = st_.uftb_wr_q.ent.s[k];
+          if (u.s[k].offset == 0) has_off0 = true;
+          any_v = true;
+        }
+      }
+      u.carried = has_off0 && st_.uftb_wr_q.ent.carried;
+      w1_d.fire = st_.uftb_wr_q.valid && any_v && (hit_f || st_.uftb_wr_q.has_taken);
+      w1_d.set = wr_s;
+      w1_d.woh = static_cast<uint8_t>(1u << sel_w);
+      w1_d.tag = wr_tg;
+      w1_d.ent = u;
+      uint8_t pn = pb;
+      if (sel_w < 2) { pn |= 1u; if (sel_w == 0) pn |= 2u; else pn &= ~2u; }
+      else           { pn &= ~1u; if (sel_w == 2) pn |= 4u; else pn &= ~4u; }
+      w1_d.plru = pn;
     }
+    State::UftbC1Pipe c1_d{};
+    {
+      const uint32_t clr_s = ftb_.ftb0_.index(st_.uftb_clr_q.base);
+      const uint16_t clr_tg = ftb_.ftb0_.tag(st_.uftb_clr_q.base);
+      bool clr_f = false;
+      uint8_t clr_w = 0;
+      for (int w = 0; w < FTB_S0_W; w++) {
+        const FtbEnt &e = ftb_.ftb0_.e[clr_s * FTB_S0_W + w];
+        if (!clr_f && e.valid && e.tag == clr_tg) { clr_f = true; clr_w = static_cast<uint8_t>(w); }
+      }
+      const FtbEnt &ce = ftb_.ftb0_.e[clr_s * FTB_S0_W + clr_w];
+      uint8_t smask = 0;
+      bool any_rem = false;
+      for (int k = 0; k < FTB_SLOTS; k++) {
+        if (ce.s[k].valid && ce.s[k].offset == st_.uftb_clr_q.off) smask |= static_cast<uint8_t>(1u << k);
+        else if (ce.s[k].valid) any_rem = true;
+      }
+      c1_d.fire = st_.uftb_clr_q.valid && clr_f && (smask != 0);
+      c1_d.set = clr_s;
+      c1_d.woh = static_cast<uint8_t>(1u << clr_w);
+      c1_d.smask = smask;
+      c1_d.kill_way = !any_rem;
+      c1_d.kill_car = !any_rem || (st_.uftb_clr_q.off == 0);
+    }
+    // W1 / C1 array update (W1 wins over C1 on exact same set & way; C1 touches only valid + carried bits)
+    if (st_.uftb_c1_q.fire) {
+      for (int w = 0; w < FTB_S0_W; w++) {
+        if (((st_.uftb_c1_q.woh >> w) & 1u) == 0) continue;
+        if (st_.uftb_w1_q.fire && st_.uftb_w1_q.set == st_.uftb_c1_q.set && ((st_.uftb_w1_q.woh >> w) & 1u)) continue;
+        FtbEnt &e = ftb_.ftb0_.e[st_.uftb_c1_q.set * FTB_S0_W + w];
+        if (st_.uftb_c1_q.kill_way) e.valid = false;
+        for (int k = 0; k < FTB_SLOTS; k++) if ((st_.uftb_c1_q.smask >> k) & 1u) e.s[k].valid = false;
+        if (st_.uftb_c1_q.kill_car) e.carried = false;
+      }
+    }
+    if (st_.uftb_w1_q.fire) {
+      ftb_.ftb0_.plru.bits[st_.uftb_w1_q.set] = st_.uftb_w1_q.plru;
+      for (int w = 0; w < FTB_S0_W; w++) {
+        if ((st_.uftb_w1_q.woh >> w) & 1u) ftb_.ftb0_.e[st_.uftb_w1_q.set * FTB_S0_W + w] = st_.uftb_w1_q.ent;
+      }
+    }
+
     if (t.cp.valid) ftb_.apply_commit_ftb_meta(t.cp);
     ftb_.apply_tage_itt_plans(t.t2_tage_wp, t.t2_itt_wp);
     if (t.do_ftb1_wr) ftb_.apply_ftb1_write(t.ftb1_wr.set, t.ftb1_wr.way, t.ftb1_wr.ent);
-    if (t.do_clr_ftb0) ftb_.clear_false_branch_ftb0(t.clr_ftb0_base, t.clr_ftb0_pc);
     if (t.do_clr_wr) ftb_.apply_ftb1_clr_write(t.clr_wr_set, t.clr_wr_tg, t.clr_wr_way, t.clr_wr_ent);
     ftb_.ah_ex_tage_.try_rst(t.ah1_ex_tbl_busy);
 
+    st_.uftb_w1_q = w1_d;
+    st_.uftb_c1_q = c1_d;
     st_.uftb_wr_q.valid = t.cp.valid || t.do_fast_ftb0;
     if (t.cp.valid) {
       st_.uftb_wr_q.base = t.cp.ev.start;
@@ -829,6 +942,16 @@ class BpuPipe {
       st_.uftb_wr_q.base = t.fast_ftb0_base;
       st_.uftb_wr_q.ent = t.fast_ftb0_ent;
       st_.uftb_wr_q.has_taken = true;
+    }
+    st_.uftb_clr_q.valid = false;
+    if (t.do_clr_ftb0) {
+      const bool ccar = (t.clr_ftb0_pc + SLOT_BYTES == t.clr_ftb0_base);
+      const bool cvok = ccar || (t.clr_ftb0_pc >= t.clr_ftb0_base);
+      if (cvok) {
+        st_.uftb_clr_q.valid = true;
+        st_.uftb_clr_q.base = t.clr_ftb0_base;
+        st_.uftb_clr_q.off = ccar ? 0u : static_cast<uint8_t>(((t.clr_ftb0_pc - t.clr_ftb0_base) >> SLOT_SHIFT) & 0xfu);
+      }
     }
 
     st_.ftb1_wb = t.next_ftb1_wb;

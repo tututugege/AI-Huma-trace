@@ -1,8 +1,9 @@
 #pragma once
 // 6-table long-history block TAGE (ExBlockTage), used as the 2-way 2-Ahead direction predictor of the single-set BPU
 // (u_ah_ex_tage; rtl/docs/modules/bpu.md), and the shared 1RW bank geometry.
-//   - u_ftb1: 2-bank 1RW Main FTB; u_ah_ex_tage / u_aitt: multi-bank 1RW, zero T0 read (meta + WRBypass)
+//   - u_ftb1: 4-bank 1RW Main FTB (2048x4 BTB-X); u_ah_ex_tage / u_aitt: multi-bank 1RW, zero T0 read (meta + WRBypass)
 //   - Unified single folded-history engine ex_fh[3][6] (lengths {5, 11, 22, 44, 89, 178}).
+#include "config.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -11,12 +12,11 @@
 
 namespace bpuf {
 
-// 1RW bank geometry
-constexpr int BPU_FTB1_BANKS    = 2;  // Main FTB: 2-bank 1RW (512-deep per bank -> 512x72 macros)
+// 1RW bank geometry (BPU_FTB1_BANKS / BPU_FTB1_SETS exported from config.h)
 constexpr int BPU_S2_TAGE_BANKS = 8;  // ExBlockTage default bank count (the 2-Ahead instance passes its own)
 constexpr int BPU_AH1_BANKS     = 2;  // Ahead ITT: 2-bank 1RW
 
-inline uint32_t s2_bank_of_w(uint32_t w)  { return (w ^ (w >> 10)) & uint32_t(BPU_FTB1_BANKS - 1); }
+inline uint32_t s2_bank_of_w(uint32_t w)  { return (w ^ (w >> clog2(BPU_FTB1_SETS))) & uint32_t(BPU_FTB1_BANKS - 1); }
 
 // 38-bit Sv39 VA target compression (stores pc[38:1], sign-extends bit 38 to [63:39], bit 0 = 0)
 inline uint64_t sv39_va_roundtrip(uint64_t pc) {
