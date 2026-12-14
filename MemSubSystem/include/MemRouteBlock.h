@@ -84,9 +84,28 @@ struct MemRouteBlockState {
   // Direct PTW -> L2 (MASTER_PTW_R) channel state when PTW_L2=1
   bool ptw_l2_busy = false;
   bool ptw_l2_sent = false;
+  bool ptw_l2_discard = false;
   uint32_t ptw_l2_addr = 0;
   uint32_t ptw_l2_req_id = 0;
   uint8_t ptw_l2_axi_id = 0;
+  // 4-color physical-address probe FSM on Load port P3 (ICache / PTW) — 100% pure-FF driven into dcache_s1
+  bool probe_active = false;
+  bool probe_cont_q = false;
+  uint8_t probe_next_step_q = 0;
+  Owner probe_owner = Owner::NONE;
+  uint32_t probe_addr = 0;
+  uint32_t probe_req_id = 0;
+  uint8_t probe_step = 0;
+  uint8_t probe_c0 = 0;
+  uint8_t ic_hint_color = 0;
+  bool ic_pend_valid = false;
+  uint32_t ic_pend_addr = 0;
+  // Dirty-eviction snoop state for speculative parallel MASTER_PTW_R & ICache L2 reads (BLOCKER 1)
+  bool ptw_dirty_evict_seen = false;
+  bool ptw_wait_wb = false;
+  bool ptw_l2_reissue = false;
+  bool ic_dirty_evict_seen = false;
+  bool ic_wait_wb = false;
 };
 
 // Comb phases in this block's own ports (MemSubsystem::init binds them; scripts/comb/modules.py checks them):
@@ -105,6 +124,28 @@ public:
   bool ptw_l2_start_ = false;
   uint32_t ptw_l2_start_addr_ = 0;
   uint32_t ptw_l2_start_id_ = 0;
+  bool probe_cont_ = false;
+  uint8_t probe_next_step_ = 0;
+  uint8_t ic_hint_next_ = 0;
+  bool ic_hint_upd_ = false;
+  bool req_is_cont_ = false;
+  uint8_t req_c0_ = 0;
+  uint8_t req_step_ = 0;
+  uint32_t req_id_used_ = 0;
+  bool ic_pend_take_ = false;
+  bool ic_pend_set_ = false;
+  uint32_t ic_pend_set_addr_ = 0;
+  bool ptw_l2_mark_discard_ = false;
+  bool ptw_l2_cancel_ = false;
+  bool probe_resp_done_ = false;
+  bool dirty_evict_v_ = false;
+  uint32_t dirty_evict_a_ = 0;
+  bool ptw_dirty_snoop_ = false;
+  bool ptw_l2_drop_stale_ = false;
+  bool ptw_wb_drained_ = false;
+  bool ic_dirty_snoop_ = false;
+  bool ic_enter_wait_wb_ = false;
+  bool ic_wb_done_ = false;
   const Regs &q() const { return q_; }
   MemRouteIn in;
   MemRouteOut out;

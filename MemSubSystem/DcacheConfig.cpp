@@ -98,7 +98,7 @@ void DcacheArrays::init()
 AddrFields decode(uint32_t addr)
 {
     AddrFields f;
-    f.tag = addr >> (DCACHE_SET_BITS + DCACHE_OFFSET_BITS);
+    f.tag = addr >> 12;
     f.set_idx = (addr >> DCACHE_OFFSET_BITS) & (DCACHE_SETS_NUM - 1);
     f.word_off = (addr >> 2) & (DCACHE_WORD_NUM - 1);
     f.bank = dcache_runtime_word_bank() ? ((f.word_off >> 1) & 0x7u)
@@ -106,9 +106,20 @@ AddrFields decode(uint32_t addr)
     return f;
 }
 
+AddrFields decode_vipt(uint32_t paddr, uint8_t vcolor)
+{
+    AddrFields f;
+    f.tag = paddr >> 12; // 20-bit full physical PPN PA[31:12]
+    f.set_idx = ((static_cast<uint32_t>(vcolor) & 3u) << 6) | ((paddr >> DCACHE_OFFSET_BITS) & 0x3Fu);
+    f.word_off = (paddr >> 2) & (DCACHE_WORD_NUM - 1);
+    f.bank = dcache_runtime_word_bank() ? ((f.word_off >> 1) & 0x7u)
+                                        : (f.set_idx & dcache_runtime_bank_mask());
+    return f;
+}
+
 uint32_t get_addr(uint32_t set_idx, uint32_t tag, uint32_t word_off)
 {
-    return (tag << (DCACHE_SET_BITS + DCACHE_OFFSET_BITS)) | (set_idx << DCACHE_OFFSET_BITS) | (word_off << 2);
+    return (tag << 12) | ((set_idx & 0x3Fu) << DCACHE_OFFSET_BITS) | (word_off << 2);
 }
 
 uint32_t choose_plru_tree_victim(const bool plru_tree[DCACHE_PLRU_TREE_BITS], const bool valid[DCACHE_WAYS_NUM])
@@ -219,8 +230,9 @@ void Dcache_Write(DcacheArrays &a, const PendingWrite pws[LSU_LDU_COUNT+LSU_STA_
 // Fast-warmup replay (EXP-011): one L1D access applied to the tag/valid/dirty/PLRU arrays as the cache would (hit: touch,
 // store marks dirty; miss: PLRU victim, install, store installs dirty). Returns true on a miss; *wb_line is the dirty
 // victim's line address, or 0xffffffff if there is none.
-bool DcacheArrays::warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line) {
-    const AddrFields f = decode(paddr);
+bool DcacheArrays::warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line, uint64_t vaddr) {
+    const uint8_t vcolor = static_cast<uint8_t>((vaddr >> 12) & 3u);
+    const AddrFields f = decode_vipt(paddr, vcolor);
     *wb_line = 0xffffffffu;
     for (uint32_t w = 0; w < DCACHE_WAYS_NUM; w++) {
         if (valid_array[f.set_idx][w] && tag_array[f.set_idx][w] == f.tag) {
@@ -229,10 +241,25 @@ bool DcacheArrays::warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line)
             return false;
         }
     }
+    // Single-color residency invariant during FastWarm: evict/migrate any synonym in other 3 colors
+    bool syn_dirty = false;
+    const uint32_t po_set = f.set_idx & 0x3Fu;
+    for (uint32_t c = 0; c < 4u; c++) {
+        if (c == vcolor) continue;
+        const uint32_t oset = (c << 6) | po_set;
+        for (uint32_t w = 0; w < DCACHE_WAYS_NUM; w++) {
+            if (valid_array[oset][w] && tag_array[oset][w] == f.tag) {
+                syn_dirty |= static_cast<bool>(dirty_array[oset][w]);
+                valid_array[oset][w] = false;
+                dirty_array[oset][w] = false;
+                pf_array[oset][w] = false;
+            }
+        }
+    }
     const uint32_t v = choose_plru_tree_victim(plru_tree_state[f.set_idx], valid_array[f.set_idx]);
     if (valid_array[f.set_idx][v] && dirty_array[f.set_idx][v]) *wb_line = get_addr(f.set_idx, tag_array[f.set_idx][v], 0);
     valid_array[f.set_idx][v] = true;
-    dirty_array[f.set_idx][v] = is_store;
+    dirty_array[f.set_idx][v] = is_store || syn_dirty;
     tag_array[f.set_idx][v] = f.tag;
     plru_touch_way(f.set_idx, v);
     return true;

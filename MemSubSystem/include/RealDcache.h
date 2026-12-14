@@ -30,6 +30,7 @@ struct S1S2Reg {
         reg<1>    pf_llc = false;    // ... whose line only goes to the LLC
         reg<32>   pc = 0;            // EXP-048: the load's PC (prefetcher training)
         reg<64>   va = 0;            // EXP-048: the load's virtual address
+        reg<1>    tlb_ok = true;     // VIPT S2 qualification from registered pl12_q
     } loads[LSU_LDU_COUNT];
 
     // Store slots
@@ -43,6 +44,10 @@ struct S1S2Reg {
         reg<1>     perf_replay = false;
         reg<1>     l2_valid = false;
         reg<3>     l2_word  = 0;
+        reg<2>     vcolor = 0;       // VIPT VA[13:12]
+        uint64_t   dbg_data = 0;
+        uint64_t   dbg_l2_data = 0;
+        uint8_t    dbg_l2_strb = 0;
     } stores[LSU_STA_COUNT];
 };
 // Comb phases in this block's own ports (MemSubsystem::init binds them; scripts/comb/modules.py checks them):
@@ -92,6 +97,10 @@ private:
         reg<32> req_id = 0;
         reg<1> l2_valid = false;
         reg<3> l2_word = 0;
+        reg<2> vcolor = 0;
+        uint64_t dbg_data = 0;
+        uint64_t dbg_l2_data = 0;
+        uint8_t dbg_l2_strb = 0;
     };
     struct BankRetryState {
         BankRetryLoad loads[LSU_LDU_COUNT];
@@ -106,12 +115,79 @@ private:
         uint8_t way_idx = 0;
         uint8_t bank_mask = 0;
     };
+    enum class SynState : uint8_t {
+        IDLE = 0,
+        SYN_EVICT_S1 = 1,
+        SYN_EVICT_S2 = 2,
+    };
+    // Stage P0->P1 pre-arbitrated probe FF (100% decoupled from P2 Tag SRAM outputs)
+    struct ProbeP0Reg {
+        bool valid = false;
+        uint8_t mshr_id = 0;
+        uint32_t pa_line = 0;      // 64B-aligned PA[31:6] << 6
+        uint8_t target_vcolor = 0; // 0..3
+        uint8_t tried_mask = 0;    // 4-bit bitmask of colors already launched/skipped
+        bool skip_sram = false;
+    };
+    // Stage P1->P2 in-flight Tag SRAM compare FF (aligned with probe_snap_[0..2])
+    struct ProbeP2Reg {
+        bool valid = false;
+        bool is_final = false;     // true on the last burst beat for this MSHR
+        bool skip_sram = false;
+        uint8_t mshr_id = 0;
+        uint32_t pa_line = 0;
+    };
+    // Separate pure-FF Synonym Evict FSM (triggered by P2 hit; takes effect next cycle!)
+    struct SynEvictReg {
+        SynState state = SynState::IDLE;
+        uint8_t mshr_id = 0;
+        uint32_t pa_line = 0;
+        uint16_t syn_set = 0;      // {old_color, PA[11:6]}
+        uint8_t syn_way = 0;       // 0..3
+    };
+    struct ProbeRegs {
+        ProbeP0Reg p0;
+        ProbeP2Reg p2;
+        SynEvictReg syn;
+        uint32_t inflight_mask = 0; // bit m: MSHR m currently in P0, P2, or SYN_EVICT
+    };
+    struct ProbeTagSnap {
+        bool valid = false;
+        uint8_t color = 0;
+        uint16_t set_idx = 0;
+        bool way_valid[DCACHE_WAYS_NUM] = {};
+        uint32_t way_tag[DCACHE_WAYS_NUM] = {};
+    };
+    struct SynInval {
+        bool valid = false;
+        uint16_t set_idx = 0;
+        uint8_t way_idx = 0;
+    };
     struct Regs {
         S1S2Reg s1s2;               // the stage-1 -> stage-2 pipeline register
         BankRetryState bank_retry;  // per-port hidden retry latches for LSU bank conflicts
         SwbEntry swb[kMaxSwbEntries]; // optional Load-priority store write-coalescing buffer (DCACHE_SWB)
+        ProbeRegs probe;            // Scheme B 3-Color Tag Probe & Synonym Evict FSM
     };
     Regs q_, d;
+    static constexpr int kProbePorts = 3; // {u_tag_fs_sram, u_tag_st_sram[0], u_tag_st_sram[1]} (zero mux on load Tag SRAMs)
+    SynEvictReg syn_after_s2_{};
+    uint32_t p2_clear_inflight_w_ = 0;
+    bool probe_sram_rd_nxt_[kProbePorts] = {};
+    uint16_t probe_sram_set_nxt_[kProbePorts] = {};
+    uint8_t probe_sram_color_nxt_[kProbePorts] = {};
+    bool probe_sram_rd_q_[kProbePorts] = {};
+    uint16_t probe_sram_set_q_[kProbePorts] = {};
+    uint8_t probe_sram_color_q_[kProbePorts] = {};
+    ProbeTagSnap probe_snap_[kProbePorts]{};
+    SynInval syn_inval_{};
+    bool probe_evict_swb_valid_ = false;
+    uint16_t probe_evict_swb_set_ = 0;
+    uint8_t probe_evict_swb_way_ = 0;
+    bool dirty_push_v_ = false;
+    uint32_t dirty_push_addr_ = 0;
+    bool probe_resp_valid_w_ = false;
+    uint8_t probe_resp_id_w_ = 0;
     uint32_t fill_victim_ = 0;
     uint32_t fill_way_tgt_ = 0;
     // Combinational scratch from comb_stage2() to comb_stage1(); not sequenced state.

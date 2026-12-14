@@ -132,7 +132,7 @@ void RealLsu::tlb() {
     const auto r = tlb_resp_[q].result;
     if (r == TlbMmu::Result::OK) {
       g_pf_xq.hit++;
-      if (g_pf_xans_n < 8) g_pf_xans[g_pf_xans_n++] = {tlb_resp_[q].paddr >> 6, pf_x_[q].llc};
+      if (g_pf_xans_n < 8) g_pf_xans[g_pf_xans_n++] = {tlb_resp_[q].paddr >> 6, pf_x_[q].llc, static_cast<uint8_t>((pf_x_[q].va >> 12) & 3u)};
     } else if (r == TlbMmu::Result::RETRY) {
       g_pf_xq.miss++;
       if (dtlb.walk_page_next() == (pf_x_[q].va >> 12)) dtlb.set_pf_page(pf_x_[q].va);   // the walk it started: drop it on a fault

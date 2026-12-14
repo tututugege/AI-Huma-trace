@@ -234,6 +234,7 @@ struct PWbE {
   uint8_t st = 0;               // 0 waiting, 1 sent to the DCache
   bool mergeable = true;
   uint32_t line = 0;
+  uint8_t vcolor = 0;           // VIPT VA[13:12]: forbid merging different-vcolor stores of the same PA line
   uint64_t seq = 0;             // age
   uint8_t cnt = 0;
   uint8_t mem[WB_MEM] = {};     // STQ indices, oldest first
