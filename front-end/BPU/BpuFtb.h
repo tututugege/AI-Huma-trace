@@ -1,7 +1,7 @@
 #pragma once
-// Single-set unified 2-Ahead block branch prediction unit (fe-2ahead; rtl/docs/modules/bpu.md).
-//   - S0: uFTB (256 = 64 sets x 4 ways FF, 20b compressed target) with directions / ITT target from the 2-Ahead read
-//   - S1/S2: Main FTB (ftb1 4096 x 4, 2-bank 1RW)
+// Single-set unified 2-Ahead block branch prediction unit + BTB-X btbx_8k_u256_opt (rtl/docs/modules/bpu.md).
+//   - S0: uFTB (64 x 4 = 256 FF, 106b + 1b valid, W0/C0 pre-decoded) with directions / ITT target from the 2-Ahead read
+//   - S1/S2: Main FTB (ftb1 2048 x 4 = 8192, 4-bank 1RW, 108b/way) + shared FarHi-16 FF pool
 //   - 2-Ahead: 2-way 6-table Ahead ExBlockTage (base counter = the FTB slot counter) + 4-table Ahead ITT (512 x 4)
 //   - Single unified folded-history engine ex_fh[3][6] (lengths {5,11,22,44,89,178}); zero-T0-read meta + WRBypass + PLRU
 #include "BPU.h"
@@ -12,40 +12,128 @@
 
 namespace bpuf {
 
-// Fixed geometry
+// Fixed geometry (BTB-X btbx_8k_u256_opt; sourced from config.h)
 constexpr int FTB_SLOTS     = 4;
-constexpr int FTB_S0_N      = 256;   // 64 sets x 4 ways FF
-constexpr int FTB_S0_W      = 4;
-constexpr int FTB_S0_TAGB   = 12;
-constexpr int FTB_S0_TGTB   = 20;
-constexpr int FTB_S1_N      = 4096;  // 1024 sets x 4 ways (2-Bank 1RW: 512x4w, 215b/way -> 3 x 512x72 macros!)
-constexpr int FTB_S1_W      = 4;
-constexpr int FTB_S1_TAGB   = 14;
+constexpr int FTB_S0_N      = BPU_FTB0_SETS * BPU_FTB0_WAYS;  // 64 sets x 4 ways = 256 FF uFTB (106b + 1b valid)
+constexpr int FTB_S0_W      = BPU_FTB0_WAYS;
+constexpr int FTB_S0_TAGB   = BPU_FTB0_TAGB;
+constexpr int FTB_S0_TGTB   = BPU_FTB0_TGTB;
+constexpr int FTB_S1_N      = BPU_FTB1_SETS * BPU_FTB1_WAYS;  // 2048 sets x 4 ways = 8192 (4-Bank 1RW: 512x432b -> 24 x 512x72 macros)
+constexpr int FTB_S1_W      = BPU_FTB1_WAYS;
+constexpr int FTB_S1_TAGB   = BPU_FTB1_TAGB;
+constexpr int FTB_FAR_HI_N  = BPU_FAR_HI_N;                   // 16 x 18b upper VA (target[38:21]) FarHi FF pool
 constexpr int FTB_ITT_N     = 512;   // Ahead ITT: 4 tables x 512 (2-bank 1RW)
 constexpr int FTB_BRQ_N     = 16;
 constexpr int FTB_REC_N     = 512;
 constexpr uint16_t FTB_TAGE_TAG_MASK = 0x3ffu;
 
+// RV64GC B-type / CB-type 12-bit signed halfword relative offset helpers (exact +-4 KB: [-4096, +4094] bytes, UB-free)
+inline bool btbx_off12_fits(pc_t bpc, pc_t target) {
+  const int64_t diff = static_cast<int64_t>(sv39_va_roundtrip(target)) - static_cast<int64_t>(sv39_va_roundtrip(bpc));
+  if (diff & 1) return false;
+  const int64_t hw = diff >> 1;
+  return hw >= -2048 && hw <= 2047;
+}
+inline int16_t btbx_encode_off12(pc_t bpc, pc_t target) {
+  const int64_t diff = static_cast<int64_t>(sv39_va_roundtrip(target)) - static_cast<int64_t>(sv39_va_roundtrip(bpc));
+  return static_cast<int16_t>((diff >> 1) & 0xfff);
+}
+inline pc_t btbx_decode_off12(pc_t bpc, int16_t off12_raw) {
+  const uint16_t u = static_cast<uint16_t>(off12_raw) & 0xfffu;
+  const int64_t s = (u & 0x800u) ? (static_cast<int64_t>(u) - 4096) : static_cast<int64_t>(u);
+  return sv39_va_roundtrip(bpc + static_cast<pc_t>(s * 2));
+}
+inline bool btbx_tgt20_fits(pc_t base, pc_t target) {
+  constexpr pc_t mask = ~((pc_t(1) << (FTB_S0_TGTB + SLOT_SHIFT)) - 1u);
+  return (sv39_va_roundtrip(base) & mask) == (sv39_va_roundtrip(target) & mask);
+}
+inline uint32_t btbx_tgt20_pack(pc_t target) {
+  return static_cast<uint32_t>((sv39_va_roundtrip(target) >> SLOT_SHIFT) & ((1u << FTB_S0_TGTB) - 1u));
+}
+inline pc_t btbx_tgt20_unpack(pc_t base, uint32_t tgt20) {
+  constexpr pc_t lo_mask = (pc_t(1) << (FTB_S0_TGTB + SLOT_SHIFT)) - 1u;
+  return sv39_va_roundtrip((base & ~lo_mask) | (static_cast<pc_t>(tgt20) << SLOT_SHIFT));
+}
+
+// Shared FarHi-16 FF pool (16 x 18b upper VA target[38:21])
+struct FarAllocPlan {
+  bool valid = false;
+  bool evicted = false;
+  uint8_t idx = 0;
+  uint32_t hi18 = 0;
+};
+
+struct FarHiPool {
+  static constexpr int N = FTB_FAR_HI_N;
+  bool valid[N] = {};
+  uint32_t hi18[N] = {};
+  uint8_t rr_ptr = 0;
+
+  void init() {
+    for (int i = 0; i < N; i++) { valid[i] = false; hi18[i] = 0; }
+    rr_ptr = 0;
+  }
+  uint8_t plan_alloc(pc_t target, FarAllocPlan &plan) const {
+    const uint32_t h = static_cast<uint32_t>((sv39_va_roundtrip(target) >> (FTB_S0_TGTB + SLOT_SHIFT)) & 0x3ffffu);
+    for (int i = 0; i < N; i++) {
+      if (valid[i] && hi18[i] == h) {
+        plan = FarAllocPlan{};
+        return static_cast<uint8_t>(i);
+      }
+    }
+    int slot = -1;
+    for (int i = 0; i < N; i++) if (!valid[i]) { slot = i; break; }
+    bool ev = false;
+    if (slot < 0) { slot = rr_ptr % N; ev = true; }
+    plan.valid = true;
+    plan.evicted = ev;
+    plan.idx = static_cast<uint8_t>(slot);
+    plan.hi18 = h;
+    return static_cast<uint8_t>(slot);
+  }
+  void apply_alloc(const FarAllocPlan &plan) {
+    if (!plan.valid) return;
+    valid[plan.idx] = true;
+    hi18[plan.idx] = plan.hi18;
+    if (plan.evicted) rr_ptr = static_cast<uint8_t>((plan.idx + 1) % N);
+  }
+  pc_t decode(pc_t base, uint8_t idx, uint32_t tgt20) const {
+    if (idx < N && valid[idx]) {
+      const pc_t raw = (static_cast<pc_t>(hi18[idx]) << (FTB_S0_TGTB + SLOT_SHIFT)) |
+                       (static_cast<pc_t>(tgt20) << SLOT_SHIFT);
+      return sv39_va_roundtrip(raw);
+    }
+    return btbx_tgt20_unpack(base, tgt20);
+  }
+};
+
 struct FtbSlot {
   bool valid = false;
   uint8_t offset = 0;       // 4b: halfword slot offset (0..15) from block base
-  bool carried = false;     // 1b: slot 0 is a 32-bit instruction carried from base - 2
-  bool is_rvc = false;      // 1b: 16-bit instruction (ilen = 2 else 4)
-  uint8_t type = BR_NONCTL; // 3b: branch type
+  bool carried = false;     // decoded-only (stored strictly at block level ent.carried; always false in arrays)
+  bool is_rvc = false;      // 1b: 16-bit instruction (slot 3 only)
+  uint8_t type = BR_NONCTL; // 3b: branch type (slots 0..2 implicitly BR_DIRECT)
   uint8_t ctr = 2;          // 2b: saturating taken counter (0..3, taken >= 2)
-  pc_t target = 0;          // 38-bit Sv39 sign-extended target address
+  pc_t target = 0;          // decoded-only 38-bit Sv39 sign-extended target address (0 in stored entries)
+  int16_t off12 = 0;        // 12-bit signed halfword relative offset from bpc (slots 0..2)
+  uint32_t tgt20 = 0;       // 20-bit target[20:1] (slot 3)
+  bool is_far = false;      // 1b: slot 3 uses FarHi-16 pool
+  uint8_t far_idx = 0;      // 4b: index into FarHi-16 pool
   bool operator==(const FtbSlot &o) const {
+    if (!valid && !o.valid) return true;
     return valid == o.valid && offset == o.offset && carried == o.carried &&
-           is_rvc == o.is_rvc && type == o.type && ctr == o.ctr && target == o.target;
+           is_rvc == o.is_rvc && type == o.type && ctr == o.ctr && target == o.target &&
+           off12 == o.off12 && tgt20 == o.tgt20 && is_far == o.is_far && far_idx == o.far_idx;
   }
 };
 
 struct FtbEnt {
   bool valid = false;
-  uint16_t tag = 0;         // 14b tag (Main FTB) / 12b tag (uFTB)
+  uint16_t tag = 0;         // 13b tag (Main FTB) / 12b tag (uFTB)
+  bool carried = false;     // 1b block-level carried flag (invariant: carried => offset == 0)
   FtbSlot s[FTB_SLOTS];
   bool payload_eq(const FtbEnt &o) const {
-    if (valid != o.valid || tag != o.tag) return false;
+    if (valid != o.valid || tag != o.tag || carried != o.carried) return false;
     for (int k = 0; k < FTB_SLOTS; k++) if (!(s[k] == o.s[k])) return false;
     return true;
   }
@@ -221,26 +309,6 @@ struct FtbTab {
 
   void touch_lru(uint32_t s, int hit_w) {
     plru.touch(s, static_cast<uint8_t>(hit_w));
-  }
-
-  void clear_slot(pc_t base, pc_t br_pc) {
-    const bool carried = (br_pc + SLOT_BYTES == base);
-    if (!carried && br_pc < base) return;
-    const uint32_t off = carried ? 0u : static_cast<uint32_t>((br_pc - base) >> SLOT_SHIFT);
-    const uint32_t s = index(base);
-    const uint16_t t = tag(base);
-    for (int w = 0; w < W; w++) {
-      FtbEnt &en = e[s * W + w];
-      if (!(en.valid && en.tag == t)) continue;
-      bool any_v = false;
-      for (int k = 0; k < FTB_SLOTS; k++) {
-        if (en.s[k].valid && en.s[k].offset == off) en.s[k] = FtbSlot{};
-        if (en.s[k].valid) any_v = true;
-      }
-      if (!any_v) en.valid = false;
-      wrb.insert(s, t, static_cast<uint8_t>(w), en);
-      return;
-    }
   }
 };
 
@@ -485,8 +553,9 @@ struct FtbWrBuf {
 };
 
 struct BpuFtb {
-  FtbTab ftb0_;            // S0 uFTB (256 = 64 x 4 FF, 20b compressed target)
-  FtbTab ftb1_;            // S1/S2 Main FTB (4096 x 4, 2-bank 1RW, 512-deep)
+  FtbTab ftb0_;            // S0 uFTB (64 x 4 = 256 FF, 106b + 1b valid, W0/C0 pre-decoded)
+  FtbTab ftb1_;            // S1/S2 Main FTB (2048 x 4 = 8192, 4-bank 1RW, 512x432b -> 24 x 512x72 macros)
+  FarHiPool far_hi_;       // BTB-X shared FarHi-16 FF pool (16 x 18b upper VA target[38:21])
   ExBlockTage ah_ex_tage_; // 2-Ahead 2-way 6-table ExBlockTage (base counter = FTB slot counter)
   BlockItt aitt_;          // 2-Ahead 4-table ITT (512 x 4)
 
@@ -503,11 +572,35 @@ struct BpuFtb {
   void reset() {
     ftb0_.init(FTB_S0_N, FTB_S0_W, FTB_S0_TAGB, FTB_S0_TGTB);
     ftb1_.init(FTB_S1_N, FTB_S1_W, FTB_S1_TAGB, 0);
+    far_hi_.init();
     constexpr int ah_w = 2;
     constexpr int ah_s = EX_TAGE_N / ah_w;
     constexpr int ah_b = (ah_s >= 4096) ? 8 : (ah_s >= 2048 ? 4 : 2);
     ah_ex_tage_.init(EX_TAGE_N, ah_b, 0x3fu, ah_w);
     aitt_.init();
+  }
+
+  // Decode compressed BTB-X entry slots strictly from block-level ent.carried + off12 / tgt20 / FarHi-16
+  pc_t btbx_decode_slot(pc_t base, bool ent_carried, const FtbSlot &sl, int k) const {
+    if (k < FTB_SLOTS - 1) {
+      const pc_t bpc = (sl.offset == 0 && ent_carried)
+                           ? (base - SLOT_BYTES)
+                           : (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES);
+      return btbx_decode_off12(bpc, sl.off12);
+    }
+    if (sl.is_far) return far_hi_.decode(base, sl.far_idx, sl.tgt20);
+    return btbx_tgt20_unpack(base, sl.tgt20);
+  }
+
+  void btbx_decode_ent(pc_t base, const FtbEnt &in, FtbEnt &out) const {
+    out = in;
+    for (int k = 0; k < FTB_SLOTS; k++) {
+      if (in.s[k].carried) std::abort(); // invariant: carried is stored strictly at block level (ent.carried)
+      if (!out.s[k].valid) continue;
+      if (k < FTB_SLOTS - 1) out.s[k].type = BR_DIRECT;
+      out.s[k].carried = (out.s[k].offset == 0) && in.carried;
+      out.s[k].target = btbx_decode_slot(base, in.carried, out.s[k], k);
+    }
   }
 
   // Index / tag builder for the 2-Ahead ITT (projects directly from unified ex_fh[3][6]); the tag also hashes the current
@@ -642,6 +735,7 @@ struct BpuFtb {
     for (int k = 0; k < FTB_SLOTS; k++) {
       const FtbSlot &sl = ent.s[k];
       if (!sl.valid) continue;
+      if (sl.carried && sl.offset != 0) std::abort();
       const pc_t bpc = (sl.offset == 0 && sl.carried)
                            ? (base - SLOT_BYTES)
                            : (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES);
@@ -682,13 +776,11 @@ struct BpuFtb {
     FtbEnt ent;
     if (!ftb0_.lookup(base, ent)) return g;
     g.hit = true;
-    // The uFTB keeps only target[20:1] (FTB_S0_TGTB bits, RTL bpu_uftb tgt20); the upper bits come from the lookup base
-    // (RTL: {rd_base[38:21], tgt20}, Sv39 sign-extended).  Matters when two blocks with equal low pc bits but different
-    // upper bits share an entry (M-mode firmware at 0x8000xxxx vs the kernel at 0xffffffff8000xxxx).
+    // BTB-X uFTB stores exact compressed 106b format (block carried + 3x19b off12 + 36b tgt20/FarHi-16)
     {
-      const pc_t lo_mask = (pc_t(1) << (FTB_S0_TGTB + SLOT_SHIFT)) - 1u;
-      for (int k = 0; k < FTB_SLOTS; k++)
-        ent.s[k].target = sv39_va_roundtrip((base & ~lo_mask) | (ent.s[k].target & lo_mask));
+      FtbEnt dec{};
+      btbx_decode_ent(base, ent, dec);
+      ent = dec;
     }
     bool dirs[FTB_SLOTS] = {};
     bool unused_alt = false, unused_ualt = false;
@@ -761,14 +853,16 @@ struct BpuFtb {
     const bool itt_hit = eff_ah_v && eff_di.itt_hit;
     const target_addr_t itt_tgt = eff_di.itt_tgt;
     bool slot_tk[FTB_SLOTS] = {};
-    eval_ent(base, bnd, r.ent, true, dirs, itt_hit, itt_tgt, rcnt, rtop, o, slot_tk);
+    FtbEnt dec_ent{};
+    btbx_decode_ent(base, r.ent, dec_ent);
+    eval_ent(base, bnd, dec_ent, true, dirs, itt_hit, itt_tgt, rcnt, rtop, o, slot_tk);
     if (o.taken) {
       for (int k = 0; k < FTB_SLOTS; k++) {
-        if (r.ent.s[k].valid && r.ent.s[k].offset == o.slot) { o.rvc = r.ent.s[k].is_rvc; break; }
+        if (dec_ent.s[k].valid && dec_ent.s[k].offset == o.slot) { o.rvc = dec_ent.s[k].is_rvc; break; }
       }
     }
     for (int k = 0; k < FTB_SLOTS; k++) {
-      const FtbSlot &sl = r.ent.s[k];
+      const FtbSlot &sl = dec_ent.s[k];
       if (!sl.valid || sl.offset >= FW) continue;
       if (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES >= bnd) continue;
       const int off = sl.offset;
@@ -779,16 +873,18 @@ struct BpuFtb {
     }
   }
 
+  // FastWarm direct uFTB mirror (cycle-accurate execution uses W0/C0 pre-decoded uftb_step in BPU_pipe.h)
   void mirror_ent_to_ftb0(pc_t base, const FtbEnt &main_ent, bool has_taken) {
     FtbEnt u{};
     u.tag = ftb0_.tag(base);
-    bool any_v = false;
+    bool any_v = false, has_off0 = false;
     for (int k = 0; k < FTB_SLOTS; k++) {
       if (!main_ent.s[k].valid) continue;
-      if (main_ent.s[k].type != BR_RET && !ftb0_.tgt_fits(base, main_ent.s[k].target)) continue;
       u.s[k] = main_ent.s[k];
+      if (u.s[k].offset == 0) has_off0 = true;
       any_v = true;
     }
+    u.carried = has_off0 && main_ent.carried;
     const uint32_t s = ftb0_.index(base);
     const uint16_t tg = u.tag;
     int hit = -1;
@@ -813,85 +909,163 @@ struct BpuFtb {
     }
   }
 
-  static int upsert_branch(FtbEnt &ent, const FtbTrkBr &b) {
+  // BTB-X heterogeneous slot upsert:
+  //   - slots 0..2: BR_DIRECT only (12-bit signed halfword relative offset from bpc)
+  //   - slot 3: tail slot (BR_DIRECT or unconditional jump; 20b + FarHi-16)
+  int upsert_branch(pc_t base, FtbEnt &ent, const FtbTrkBr &b, FarAllocPlan &far_plan) const {
+    if (b.carried && b.offset != 0) std::abort(); // invariant: carried => offset == 0
+    far_plan = FarAllocPlan{};
     const pc_t tgt38 = sv39_va_roundtrip(b.target);
-    for (int k = 0; k < FTB_SLOTS; k++) {
-      if (ent.s[k].valid && ent.s[k].offset == b.offset) {
-        ent.s[k].type = b.type;
-        ent.s[k].carried = b.carried;
-        ent.s[k].is_rvc = b.is_rvc;
-        if (b.actual_dir) ent.s[k].target = tgt38;
-        if (b.type == BR_DIRECT) {
+    const pc_t bpc = (b.offset == 0 && b.carried)
+                         ? (base - SLOT_BYTES)
+                         : (base + static_cast<pc_t>(b.offset) * SLOT_BYTES);
+
+    auto sync_ent_carried = [&]() {
+      if (b.offset == 0) {
+        ent.carried = b.carried;
+      } else {
+        bool has_off0 = false;
+        for (int k = 0; k < FTB_SLOTS; k++) if (ent.s[k].valid && ent.s[k].offset == 0) has_off0 = true;
+        if (!has_off0) ent.carried = false;
+      }
+    };
+
+    auto encode_cond_slot = [&](FtbSlot &sl, bool upd_tgt) {
+      sl.type = BR_DIRECT;
+      sl.carried = false;
+      sl.is_rvc = false;
+      sl.target = 0;
+      sl.tgt20 = 0;
+      sl.is_far = false;
+      sl.far_idx = 0;
+      if (upd_tgt) {
+        sl.off12 = btbx_off12_fits(bpc, tgt38) ? btbx_encode_off12(bpc, tgt38) : 0;
+      }
+    };
+
+    auto encode_tail_slot = [&](FtbSlot &sl, bool upd_tgt) {
+      sl.type = b.type;
+      sl.carried = false;
+      sl.is_rvc = b.is_rvc;
+      sl.off12 = 0;
+      sl.target = 0;
+      if (!upd_tgt) return;
+      const bool is_far = b.actual_dir && (b.type != BR_RET) && !btbx_tgt20_fits(base, tgt38);
+      if (is_far) {
+        sl.is_far = true;
+        sl.far_idx = far_hi_.plan_alloc(tgt38, far_plan);
+        sl.tgt20 = btbx_tgt20_pack(tgt38);
+      } else {
+        sl.is_far = false;
+        sl.far_idx = 0;
+        sl.tgt20 = btbx_tgt20_pack(tgt38);
+      }
+    };
+
+    if (b.type == BR_DIRECT) {
+      for (int k = 0; k < FTB_SLOTS; k++) {
+        if (ent.s[k].valid && ent.s[k].offset == b.offset) {
+          if (k < FTB_SLOTS - 1) encode_cond_slot(ent.s[k], b.actual_dir);
+          else encode_tail_slot(ent.s[k], b.actual_dir);
           ent.s[k].ctr = b.actual_dir ? (ent.s[k].ctr < 3 ? ent.s[k].ctr + 1 : 3)
                                       : (ent.s[k].ctr > 0 ? ent.s[k].ctr - 1 : 0);
-        } else {
-          ent.s[k].ctr = 3;
+          sync_ent_carried();
+          return k;
         }
-        return k;
       }
+      int pos = -1;
+      for (int k = 0; k < FTB_SLOTS; k++) if (!ent.s[k].valid) { pos = k; break; }
+      if (pos < 0) {
+        if (!b.actual_dir) return -1;
+        int min_c = 99;
+        for (int k = 0; k < FTB_SLOTS; k++) {
+          if (ent.s[k].type == BR_DIRECT && int(ent.s[k].ctr) < min_c) { min_c = ent.s[k].ctr; pos = k; }
+        }
+        if (pos < 0) pos = 0;
+      }
+      FtbSlot ns{};
+      ns.valid = true;
+      ns.offset = b.offset;
+      ns.ctr = b.actual_dir ? 2 : 1;
+      if (pos < FTB_SLOTS - 1) encode_cond_slot(ns, true);
+      else encode_tail_slot(ns, true);
+      ent.s[pos] = ns;
+      sync_ent_carried();
+      return pos;
     }
-    int pos = -1;
-    for (int k = 0; k < FTB_SLOTS; k++) if (!ent.s[k].valid) { pos = k; break; }
-    if (pos < 0) {
-      if (!b.actual_dir && b.type == BR_DIRECT) return -1;
-      pos = FTB_SLOTS - 1;
-      int min_c = 99;
-      for (int k = 0; k < FTB_SLOTS; k++) {
-        if (ent.s[k].type == BR_DIRECT && int(ent.s[k].ctr) < min_c) { min_c = ent.s[k].ctr; pos = k; }
+
+    // Unconditional jump -> tail slot 3 (clear stale alias in slots 0..2; rescue slot-3 BR_DIRECT if free slot exists)
+    for (int k = 0; k < FTB_SLOTS - 1; k++) {
+      if (ent.s[k].valid && ent.s[k].offset == b.offset) ent.s[k] = FtbSlot{};
+    }
+    constexpr int TAIL = FTB_SLOTS - 1;
+    if (ent.s[TAIL].valid && ent.s[TAIL].offset == b.offset) {
+      encode_tail_slot(ent.s[TAIL], b.actual_dir);
+      ent.s[TAIL].ctr = 3;
+      sync_ent_carried();
+      return TAIL;
+    }
+    if (ent.s[TAIL].valid && ent.s[TAIL].type == BR_DIRECT) {
+      int free_c = -1;
+      for (int k = 0; k < TAIL; k++) if (!ent.s[k].valid) { free_c = k; break; }
+      if (free_c >= 0) {
+        const FtbSlot &old_t = ent.s[TAIL];
+        const pc_t old_bpc = (old_t.offset == 0 && ent.carried)
+                                 ? (base - SLOT_BYTES)
+                                 : (base + static_cast<pc_t>(old_t.offset) * SLOT_BYTES);
+        const pc_t old_tgt = btbx_decode_slot(base, ent.carried, old_t, TAIL);
+        if (btbx_off12_fits(old_bpc, old_tgt)) {
+          FtbSlot rescued{};
+          rescued.valid = true;
+          rescued.offset = old_t.offset;
+          rescued.carried = false;
+          rescued.is_rvc = false;
+          rescued.type = BR_DIRECT;
+          rescued.ctr = old_t.ctr;
+          rescued.off12 = btbx_encode_off12(old_bpc, old_tgt);
+          ent.s[free_c] = rescued;
+        }
       }
     }
     FtbSlot ns{};
     ns.valid = true;
     ns.offset = b.offset;
-    ns.carried = b.carried;
-    ns.is_rvc = b.is_rvc;
-    ns.type = b.type;
-    ns.ctr = (b.type == BR_DIRECT) ? (b.actual_dir ? 2 : 1) : 3;
-    ns.target = tgt38;
-    ent.s[pos] = ns;
-    return pos;
-  }
-
-  static FtbEnt *update_tab(FtbTab &tab, const FtbTrainEv &ev, bool alloc_only_taken) {
-    if (ev.nbr == 0) return nullptr;
-    bool has_taken = false, any_fits = false;
-    for (int i = 0; i < ev.nbr; i++) {
-      if (ev.br[i].actual_dir) has_taken = true;
-      if (!ev.br[i].actual_dir || ev.br[i].type == BR_RET || tab.tgt_fits(ev.start, ev.br[i].target)) any_fits = true;
-    }
-    if (!any_fits) return nullptr;
-    const uint32_t s = tab.index(ev.start);
-    const uint16_t t = tab.tag(ev.start);
-    int hit = -1;
-    for (int w = 0; w < tab.W; w++) if (tab.e[s * tab.W + w].valid && tab.e[s * tab.W + w].tag == t) { hit = w; break; }
-    if (hit < 0) {
-      if (alloc_only_taken && !has_taken) return nullptr;
-      int vic = -1;
-      for (int w = 0; w < tab.W; w++) if (!tab.e[s * tab.W + w].valid) { vic = w; break; }
-      if (vic < 0) vic = tab.plru.victim(s);
-      hit = vic;
-      FtbEnt &en = tab.e[s * tab.W + hit];
-      en = FtbEnt{};
-      en.valid = true;
-      en.tag = t;
-    }
-
-    FtbEnt &en = tab.e[s * tab.W + hit];
-    for (int i = 0; i < ev.nbr; i++) {
-      const FtbTrkBr &b = ev.br[i];
-      if (b.actual_dir && b.type != BR_RET && !tab.tgt_fits(ev.start, b.target)) continue;
-      upsert_branch(en, b);
-    }
-    bool any_v = false;
-    for (int k = 0; k < FTB_SLOTS; k++) if (en.s[k].valid) any_v = true;
-    if (!any_v) { en.valid = false; return nullptr; }
-    tab.touch_lru(s, hit);
-    return &en;
+    ns.ctr = 3;
+    encode_tail_slot(ns, true);
+    ent.s[TAIL] = ns;
+    sync_ent_carried();
+    return TAIL;
   }
 
   // Used only by FastWarm
   void apply_train_ev(const FtbTrainEv &ev) {
-    FtbEnt *main_ent = update_tab(ftb1_, ev, false);
+    FtbEnt *main_ent = nullptr;
+    if (ev.nbr > 0) {
+      const uint32_t s = ftb1_.index(ev.start);
+      const uint16_t t = ftb1_.tag(ev.start);
+      int hit = -1;
+      for (int w = 0; w < ftb1_.W; w++) if (ftb1_.e[s * ftb1_.W + w].valid && ftb1_.e[s * ftb1_.W + w].tag == t) { hit = w; break; }
+      if (hit < 0) {
+        int vic = -1;
+        for (int w = 0; w < ftb1_.W; w++) if (!ftb1_.e[s * ftb1_.W + w].valid) { vic = w; break; }
+        if (vic < 0) vic = ftb1_.plru.victim(s);
+        hit = vic;
+        FtbEnt &en = ftb1_.e[s * ftb1_.W + hit];
+        en = FtbEnt{};
+        en.valid = true;
+        en.tag = t;
+      }
+      FtbEnt &en = ftb1_.e[s * ftb1_.W + hit];
+      for (int i = 0; i < ev.nbr; i++) {
+        FarAllocPlan fp{};
+        upsert_branch(ev.start, en, ev.br[i], fp);
+        if (fp.valid) far_hi_.apply_alloc(fp);
+      }
+      bool any_v = false;
+      for (int k = 0; k < FTB_SLOTS; k++) if (en.s[k].valid) any_v = true;
+      if (!any_v) { en.valid = false; en.carried = false; }
+      else { ftb1_.touch_lru(s, hit); main_ent = &en; }
+    }
     bool any_taken = false;
     for (int i = 0; i < ev.nbr; i++) if (ev.br[i].actual_dir) any_taken = true;
     if (main_ent) mirror_ent_to_ftb0(ev.start, *main_ent, any_taken);
@@ -935,6 +1109,7 @@ struct BpuFtb {
     uint16_t ftb1_tag = 0;
     uint8_t ftb1_way = 0;
     FtbEnt ftb1_ent{};
+    FarAllocPlan far_alloc{};
     TageUpdPipe tage_upd{};
     IttUpdPipe itt_upd{};
   };
@@ -967,24 +1142,15 @@ struct BpuFtb {
       en.valid = true;
       en.tag = tg;
     }
-    const int sl = upsert_branch(en, b);
+    const int sl = upsert_branch(rc.base, en, b, p.far_alloc);
     bool any_v = false;
     for (int k = 0; k < FTB_SLOTS; k++) if (en.s[k].valid) any_v = true;
-    if (!any_v) en.valid = false;
+    if (!any_v) { en.valid = false; en.carried = false; }
     p.ftb1_s = s;
     p.ftb1_tag = tg;
     p.ftb1_way = way;
     p.ftb1_ent = en;
-    bool dirty = !had_hit;
-    if (had_hit && sl >= 0) {
-      const auto &old = old_ent.s[sl];
-      dirty = !old.valid || old.offset != b.offset || old.type != b.type ||
-              old.is_rvc != b.is_rvc || old.carried != b.carried ||
-              (b.actual_dir && old.target != sv39_va_roundtrip(b.target)) ||
-              ((b.type != BR_DIRECT || b.actual_dir) ? old.ctr != 3 : old.ctr != 0);
-    }
-    p.ftb1_wr = dirty;
-    if (p.ftb1_wr != (any_v && (!had_hit || !en.payload_eq(old_ent)))) std::abort();
+    p.ftb1_wr = any_v && (!had_hit || !en.payload_eq(old_ent));
 
     const bool slot_meta_ok = rc.ftb1_meta.hit && (sl >= 0) && rc.ftb1_meta.ent.s[sl].valid &&
                               (rc.ftb1_meta.ent.s[sl].offset == b.offset);
@@ -1062,6 +1228,7 @@ struct BpuFtb {
   }
   void apply_commit_ftb_meta(const CommitPlan &p) {
     if (!p.valid) return;
+    if (p.far_alloc.valid) far_hi_.apply_alloc(p.far_alloc);
     if (p.ftb1_wr) {
       ftb1_.wrb.insert(p.ftb1_s, p.ftb1_tag, p.ftb1_way, p.ftb1_ent);
       ftb1_.plru.touch(p.ftb1_s, p.ftb1_way);
@@ -1072,9 +1239,6 @@ struct BpuFtb {
     if (itt_wp.wr_mask != 0) aitt_.apply_plan(itt_wp);
   }
 
-  void clear_false_branch_ftb0(pc_t base, pc_t nb_pc) {
-    ftb0_.clear_slot(base, nb_pc);
-  }
   void apply_ftb1_clr_write(uint32_t s, uint16_t tg, uint8_t way, const FtbEnt &ent) {
     ftb1_.e[s * ftb1_.W + way] = ent;
     ftb1_.wrb.insert(s, tg, way, ent);
