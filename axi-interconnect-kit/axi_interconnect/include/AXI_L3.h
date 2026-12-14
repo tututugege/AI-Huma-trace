@@ -227,7 +227,7 @@ private:
   };
 
   enum class VqdState : uint8_t { FREE = 0, WAIT_AW, WAIT_B, WAIT_DATA };
-  enum class EvState  : uint8_t { IDLE = 0, WAIT_RD, DO_WR };
+  enum class EvState  : uint8_t { IDLE = 0, WAIT_RD, DO_WR, RMW_RD, RMW_HOLD, RMW_CAP, RMW_WR };
 
   struct VqdEnt {
     VqdState state = VqdState::FREE;
@@ -258,6 +258,8 @@ private:
     std::deque<SliceWrReq> wr_q;
     std::deque<uint32_t> pf_q;
     std::deque<UpREnt> r_out_q;
+    bool rout_reg_v = false;
+    UpREnt rout_reg{};
 
     std::vector<PipeEnt> tag_pipe;
     std::vector<PipeEnt> data_pipe;
@@ -270,8 +272,10 @@ private:
     bool data_rd_hold_q = false;
     EvState ev_st_q = EvState::IDLE;
     uint8_t ev_vqd_slot_q = 0;
-    bool ev_cap_v_q = false;
-    uint8_t ev_cap_vqd_slot_q = 0;
+    bool ev_cap1_v_q = false;
+    uint8_t ev_cap1_vqd_slot_q = 0;
+    bool ev_cap2_v_q = false;
+    uint8_t ev_cap2_vqd_slot_q = 0;
 
     // Start-of-cycle snapshots for decoupled Steps 2-5 (Wave 1c)
     std::vector<MshrEnt> snap_mshr;

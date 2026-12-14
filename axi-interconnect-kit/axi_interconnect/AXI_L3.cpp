@@ -72,6 +72,8 @@ void AXI_L3::Slice::reset(uint32_t slice_id, const AXI_L3Config &cfg) {
   wr_q.clear();
   pf_q.clear();
   r_out_q.clear();
+  rout_reg_v = false;
+  rout_reg = {};
   tag_pipe.clear();
   data_pipe.clear();
   mshr.assign(cfg.mshr_per_slice, MshrEnt{});
@@ -81,8 +83,10 @@ void AXI_L3::Slice::reset(uint32_t slice_id, const AXI_L3Config &cfg) {
   data_rd_hold_q = false;
   ev_st_q = EvState::IDLE;
   ev_vqd_slot_q = 0;
-  ev_cap_v_q = false;
-  ev_cap_vqd_slot_q = 0;
+  ev_cap1_v_q = false;
+  ev_cap1_vqd_slot_q = 0;
+  ev_cap2_v_q = false;
+  ev_cap2_vqd_slot_q = 0;
   snap_mshr.clear();
   snap_vqd.clear();
   snap_tp.clear();
@@ -723,7 +727,9 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op, bool &next_tag_wr_busy, bo
       stats_.rd_access++;
       if (hit_way >= 0) {
         stats_.rd_hit++;
-        next_tag_wr_busy = true;
+        if ((sl.rrpv[base + hit_way] != 0u) || (sl.pf_bit[base + hit_way] != 0u)) {
+          next_tag_wr_busy = true;
+        }
         if (cfg_.enforce_1rw_data) next_data_rd_hold = true;
         sl.rrpv[base + hit_way] = 0u;
         if (sl.pf_bit[base + hit_way]) {
@@ -866,14 +872,27 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op, bool &next_tag_wr_busy, bo
     case OpKind::BYPASS_WR: {
       stats_.bypass_wr++;
       if (hit_way >= 0) {
-        if (cfg_.track_data) {
-          if (op.len == 0u && ((op.addr & 32u) != 0u)) {
-            LineData shifted{};
-            for (uint32_t w = 0; w < 8u; ++w) shifted[w + 8u] = op.data[w];
-            const uint64_t s64 = (op.strb & 0xffffffffull) << 32u;
-            merge_line_bytes(sl.data[base + hit_way], shifted, s64);
-          } else {
-            merge_line_bytes(sl.data[base + hit_way], op.data, op.strb);
+        if (!sl.dirty[base + hit_way]) {
+          // P0-3c: Clean bypass write hit -> invalidate Tag entry (0 Data SRAM access, MASK_W=1)
+          sl.valid[base + hit_way] = 0u;
+          sl.dirty[base + hit_way] = 0u;
+          sl.pf_bit[base + hit_way] = 0u;
+          sl.rrpv[base + hit_way] = 3u;
+          next_tag_wr_busy = true;
+        } else {
+          // P0-3c: Dirty bypass write hit -> 4-cycle full-line RMW via ev_st_q (MASK_W=1)
+          if (cfg_.track_data) {
+            if (op.len == 0u && ((op.addr & 32u) != 0u)) {
+              LineData shifted{};
+              for (uint32_t w = 0; w < 8u; ++w) shifted[w + 8u] = op.data[w];
+              const uint64_t s64 = (op.strb & 0xffffffffull) << 32u;
+              merge_line_bytes(sl.data[base + hit_way], shifted, s64);
+            } else {
+              merge_line_bytes(sl.data[base + hit_way], op.data, op.strb);
+            }
+          }
+          if (cfg_.enforce_1rw_data) {
+            next_ev_st = EvState::RMW_RD;
           }
         }
       }
@@ -964,16 +983,26 @@ void AXI_L3::step_slice_pipes(Slice &sl) {
   EvState next_ev_st = EvState::IDLE;
   uint8_t next_ev_vqd_slot = sl.ev_vqd_slot_q;
 
-  bool next_ev_cap_v = false;
-  uint8_t next_ev_cap_vqd_slot = sl.ev_vqd_slot_q;
+  bool next_ev_cap1_v = false;
+  uint8_t next_ev_cap1_vqd_slot = sl.ev_vqd_slot_q;
+  bool next_ev_cap2_v = sl.ev_cap1_v_q;
+  uint8_t next_ev_cap2_vqd_slot = sl.ev_cap1_vqd_slot_q;
 
-  if (sl.ev_cap_v_q) {
-    sl.vqd[sl.ev_cap_vqd_slot_q].state = VqdState::WAIT_AW;
+  if (sl.ev_cap2_v_q) {
+    sl.vqd[sl.ev_cap2_vqd_slot_q].state = VqdState::WAIT_AW;
   }
   if (sl.ev_st_q == EvState::WAIT_RD) {
     next_ev_st = EvState::DO_WR;
   } else if (sl.ev_st_q == EvState::DO_WR) {
-    next_ev_cap_v = true;
+    next_ev_cap1_v = true;
+    next_ev_st = EvState::IDLE;
+  } else if (sl.ev_st_q == EvState::RMW_RD) {
+    next_ev_st = EvState::RMW_HOLD;
+  } else if (sl.ev_st_q == EvState::RMW_HOLD) {
+    next_ev_st = EvState::RMW_CAP;
+  } else if (sl.ev_st_q == EvState::RMW_CAP) {
+    next_ev_st = EvState::RMW_WR;
+  } else if (sl.ev_st_q == EvState::RMW_WR) {
     next_ev_st = EvState::IDLE;
   }
 
@@ -1038,8 +1067,10 @@ void AXI_L3::step_slice_pipes(Slice &sl) {
   sl.data_rd_hold_q = next_data_rd_hold;
   sl.ev_st_q = next_ev_st;
   sl.ev_vqd_slot_q = next_ev_vqd_slot;
-  sl.ev_cap_v_q = next_ev_cap_v;
-  sl.ev_cap_vqd_slot_q = next_ev_cap_vqd_slot;
+  sl.ev_cap1_v_q = next_ev_cap1_v;
+  sl.ev_cap1_vqd_slot_q = next_ev_cap1_vqd_slot;
+  sl.ev_cap2_v_q = next_ev_cap2_v;
+  sl.ev_cap2_vqd_slot_q = next_ev_cap2_vqd_slot;
 }
 
 void AXI_L3::step_slice_s0(Slice &sl) {
@@ -1216,34 +1247,7 @@ void AXI_L3::step_upstream_ingress() {
   const bool aw_hs = up_io.aw.awvalid && (up_aw_q_.size() < kUpAwQDepth);
   const bool w_hs  = up_io.w.wvalid   && (up_w_q_.size()  < kUpWQDepth);
 
-  if (ar_hs) {
-    UpArEnt e{};
-    e.id = uint8_t(up_io.ar.arid);
-    e.addr = uint32_t(up_io.ar.araddr);
-    e.len = uint8_t(up_io.ar.arlen);
-    e.size = uint8_t(up_io.ar.arsize);
-    const bool cacheable = (e.len == 1u) && ((e.addr & 63u) == 0u) && is_ram_line_ok(e.addr);
-    e.is_bypass = !cacheable;
-    up_ar_q_.push_back(e);
-  }
-  if (aw_hs) {
-    UpAwEnt e{};
-    const uint8_t raw_id = uint8_t(up_io.aw.awid);
-    e.id = raw_id; // preserve full ID for upstream B response (L2 strips bit 6)
-    e.is_clean_victim = ((raw_id & kAxiCleanVictimIdBit) != 0u);
-    e.addr = uint32_t(up_io.aw.awaddr);
-    e.len = uint8_t(up_io.aw.awlen);
-    e.size = uint8_t(up_io.aw.awsize);
-    up_aw_q_.push_back(e);
-  }
-  if (w_hs) {
-    UpWBeat wb{};
-    if (cfg_.track_data) unpack_beat_256(up_io.w.wdata, wb.data);
-    wb.strb = unpack_strb_32(up_io.w.wstrb);
-    wb.last = bool(up_io.w.wlast);
-    up_w_q_.push_back(wb);
-  }
-
+  // P0-3b: Strictly registered l3_cache -> l3_slice ingress (dispatch previously queued entries first)
   if (!up_aw_q_.empty()) {
     const UpAwEnt &aw = up_aw_q_.front();
     const uint32_t need_beats = uint32_t(aw.len) + 1u;
@@ -1294,6 +1298,35 @@ void AXI_L3::step_upstream_ingress() {
     }
   }
 
+  // Enqueue newly accepted AR/AW/W beats after dispatch (available next cycle, no empty-queue bypass)
+  if (ar_hs) {
+    UpArEnt e{};
+    e.id = uint8_t(up_io.ar.arid);
+    e.addr = uint32_t(up_io.ar.araddr);
+    e.len = uint8_t(up_io.ar.arlen);
+    e.size = uint8_t(up_io.ar.arsize);
+    const bool cacheable = (e.len == 1u) && ((e.addr & 63u) == 0u) && is_ram_line_ok(e.addr);
+    e.is_bypass = !cacheable;
+    up_ar_q_.push_back(e);
+  }
+  if (aw_hs) {
+    UpAwEnt e{};
+    const uint8_t raw_id = uint8_t(up_io.aw.awid);
+    e.id = raw_id; // preserve full ID for upstream B response (L2 strips bit 6)
+    e.is_clean_victim = ((raw_id & kAxiCleanVictimIdBit) != 0u);
+    e.addr = uint32_t(up_io.aw.awaddr);
+    e.len = uint8_t(up_io.aw.awlen);
+    e.size = uint8_t(up_io.aw.awsize);
+    up_aw_q_.push_back(e);
+  }
+  if (w_hs) {
+    UpWBeat wb{};
+    if (cfg_.track_data) unpack_beat_256(up_io.w.wdata, wb.data);
+    wb.strb = unpack_strb_32(up_io.w.wstrb);
+    wb.last = bool(up_io.w.wlast);
+    up_w_q_.push_back(wb);
+  }
+
   uint32_t pf_addr = 0;
   if (pf_.tick(pf_ev_v_, pf_ev_addr_, pf_ev_miss_, pf_addr)) {
     Slice &sl = slices_[slice_of(pf_addr)];
@@ -1318,15 +1351,24 @@ void AXI_L3::step_upstream_egress() {
     up_b_q_.pop_front();
   }
 
+  // P0-3b: 1-cycle Register Slice on l3_slice -> l3_cache response path:
+  // Drain from per-slice rout_reg -> up_r_q_, then refill empty rout_reg from slice r_out_q.
   if (up_r_q_.size() < kUpRQDepth) {
     for (uint32_t k = 0; k < cfg_.slices; ++k) {
       const uint32_t s = (up_r_rr_ + k) % cfg_.slices;
-      if (!slices_[s].r_out_q.empty()) {
-        up_r_q_.push_back(slices_[s].r_out_q.front());
-        slices_[s].r_out_q.pop_front();
+      if (slices_[s].rout_reg_v) {
+        up_r_q_.push_back(slices_[s].rout_reg);
+        slices_[s].rout_reg_v = false;
         up_r_rr_ = (s + 1u) % cfg_.slices;
         break;
       }
+    }
+  }
+  for (uint32_t s = 0; s < cfg_.slices; ++s) {
+    if (!slices_[s].rout_reg_v && !slices_[s].r_out_q.empty()) {
+      slices_[s].rout_reg = slices_[s].r_out_q.front();
+      slices_[s].rout_reg_v = true;
+      slices_[s].r_out_q.pop_front();
     }
   }
 }
