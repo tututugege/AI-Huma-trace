@@ -221,7 +221,7 @@ bool fast_warm_replay(SimCpu &cpu, bool skip_until_mret, uint64_t steps, FastWar
         const bool wr = is_st || (is_amo && bits(inst, 31, 27) != 2);
         wr ? ++st.stores : ++st.loads;
         uint32_t wb;
-        if (cpu.mem_subsystem.dcache_warm_access(pa, wr, &wb)) {
+        if (cpu.mem_subsystem.dcache_warm_access(pa, wr, &wb, va_x)) {
           ++st.l1d_miss;
           if (cpu.axi.l2.enabled()) {
             const bool vmode = cpu.axi.l3.enabled() && cpu.axi.l3.get_config().victim_mode;

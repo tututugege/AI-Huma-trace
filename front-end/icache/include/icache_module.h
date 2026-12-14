@@ -124,6 +124,7 @@ struct ICacheRegs {
   reg<1> dcache_probe_done_r = false;
   reg<1> dcache_probe_hit_r = false;
   reg<5> dcache_probe_word_r = 0;
+  reg<1> stale_reissue_r = false;
 
   // Lookup in-flight state (resource state, not SRAM implementation timing).
   reg<1> lookup_pending_r = false;
@@ -183,6 +184,7 @@ struct ICacheModuleIn {
   wire<1> dcache_resp_retry = false;
   wire<1> dcache_resp_miss = true;
   wire<1> dcache_probe_busy = false;
+  wire<1> dcache_resp_l2_stale = false;
 };
 
 struct ICacheModuleOut {
