@@ -1,7 +1,7 @@
 #include "trap.h"
 #include <stdint.h>
 
-#define M_SOFTWARE_CAUSE 0x80000003u
+#define M_SOFTWARE_CAUSE 0x80000001u
 #define S_SOFTWARE_CAUSE 0x80000001u
 
 extern void run_software_interrupt_test(void);
@@ -26,7 +26,7 @@ int main(void) {
   check(machine_software_count == 1u);
   check(machine_software_mcause == M_SOFTWARE_CAUSE);
   check(machine_software_mepc != 0u);
-  check(machine_software_slot == 3u);
+  check(machine_software_slot == 1u);
   check(supervisor_software_count == 1u);
   check(supervisor_software_scause == S_SOFTWARE_CAUSE);
   check(supervisor_software_sepc != 0u);

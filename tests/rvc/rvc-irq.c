@@ -8,7 +8,7 @@ static void report(void) {   /* the simulator does not look at the result of mai
   while (*m) *uart = (uint8_t)*m++;
 }
 
-/* A machine software interrupt (mip.MSIP written by the program) taken at different points of a stream of 32-bit instructions that all start at
+/* An undelegated supervisor software interrupt (legal SW-writable mip.SSIP, taken in M-mode) taken at different points of a stream of 32-bit instructions that all start at
  * 2 mod 4 (every one straddles a 4-byte boundary).  Each of the 16 segments raises the interrupt after a different number of instructions; the
  * handler clears it and returns to mepc.  No instruction may be lost or executed twice: the sum must come out exactly. */
 extern uint32_t run_irq_segments(void);

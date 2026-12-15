@@ -15,14 +15,16 @@ run_software_interrupt_test:
     la t0, software_saved_ra
     REG_S ra, 0(t0)
 
-    # Phase 1: M-mode software interrupt, vectored slot 3.
+    # Phase 1: M-mode software interrupt via legal undelegated SSIP (mideleg=0, vectored slot 1, D11/D16).
+    .word 0x30301073       # csrw mideleg, zero
     la t0, machine_software_vectors
     ori t0, t0, 1
     .word 0x30529073       # csrw mtvec, t0
-    li t0, 1 << 3
-    .word 0x3042a073       # csrs mie, t0 (MSIE)
-    .word 0x3002a073       # csrs mstatus, t0 (MIE)
-    .word 0x3442a073       # csrs mip, t0 (MSIP)
+    li t0, 1 << 1
+    .word 0x3042a073       # csrs mie, t0 (SSIE)
+    li t1, 1 << 3
+    .word 0x30032073       # csrs mstatus, t1 (MIE)
+    .word 0x3442a073       # csrs mip, t0 (SSIP)
 
 1:
     la t0, machine_software_count
@@ -65,9 +67,9 @@ machine_software_vectors:
     .option push
     .option norvc   # a vector table of 4-byte slots
     j software_unexpected_vector
-    j software_unexpected_vector
-    j software_unexpected_vector
     j machine_software_vector
+    j software_unexpected_vector
+    j software_unexpected_vector
     .option pop
 
 machine_software_vector:
@@ -84,16 +86,16 @@ machine_software_vector:
     la t2, machine_software_mepc
     sw t1, 0(t2)
     la t2, machine_software_slot
-    li t3, 3
+    li t3, 1
     sw t3, 0(t2)
     la t2, machine_software_count
     lw t3, 0(t2)
     addi t3, t3, 1
     sw t3, 0(t2)
 
-    li t0, 1 << 3
-    .word 0x3442b073       # csrc mip, t0 (clear MSIP)
-    .word 0x3042b073       # csrc mie, t0 (disable MSIE)
+    li t0, 1 << 1
+    .word 0x3442b073       # csrc mip, t0 (clear SSIP)
+    .word 0x3042b073       # csrc mie, t0 (disable SSIE)
 
     lw t0, 0(sp)
     lw t1, 4(sp)

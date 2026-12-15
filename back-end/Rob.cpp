@@ -30,6 +30,25 @@ inline bool is_semihost_marker(xlen_t pc) {
 inline bool rob_is_complete(const Uop &u) { return u.cplt_mask == u->expect_mask; }
 inline InstType rob_type(const Uop &u) { return decode_inst_type(u->type); }
 inline bool rob_is_exception(const Uop &u) { return rob_is_page_fault(u) || u.illegal_inst || rob_type(u) == ECALL; }
+// D01/D02/D05/D07: ROB-head commit-time privilege/RO/TVM/TSR check against committed CSR status (mirrors RTL rob_pkg::rob_is_priv_illegal).
+inline bool rob_is_priv_illegal(const Uop &u, uint8_t priv, xlen_t mstatus) {
+  const InstType t = rob_type(u);
+  const bool tvm = ((mstatus >> 20) & 1u) != 0;
+  const bool tsr = ((mstatus >> 22) & 1u) != 0;
+  if (t == CSR) {
+    const uint32_t csr_addr = static_cast<uint32_t>(u->csr_idx);
+    const uint32_t min_priv = (csr_addr >> 8) & 3u;
+    const bool rw_family = (u->func3 == 0b001) || (u->func3 == 0b101);
+    const bool csr_we = rw_family || (u->imm != 0);
+    const bool ro_we = (((csr_addr >> 10) & 3u) == 3u) && csr_we;
+    const bool tvm_satp = (csr_addr == number_satp) && (priv == 1u) && tvm;
+    return (priv < min_priv) || ro_we || tvm_satp;
+  }
+  if (t == MRET) return priv != 3u;
+  if (t == SRET) return (priv == 0u) || (priv == 1u && tsr);
+  if (t == SFENCE_VMA) return (priv == 0u) || (priv == 1u && tvm);
+  return false;
+}
 inline bool rob_is_wfi(const Uop &u) { return rob_type(u) == WFI; }
 inline bool rob_is_fence(const Uop &u) {
   const InstType t = rob_type(u);
@@ -144,16 +163,20 @@ void Rob::commit() {
   const bool mispred = in.dec_bcast->mispred;
   const bool ren_walking = static_cast<bool>(in.ren2rob->walking);
   const bool intr = csr_state().interrupt_req();
+  const uint8_t cur_priv = static_cast<uint8_t>(csr_state().status.privilege);
+  const xlen_t cur_mstatus = csr_state().status.mstatus;
   int n = 0;
   bool single = false;
+  bool h_priv_ill = false;
   if (q.c_count > 0 && !mispred && !ren_walking) {
     const Uop &h = q.cent(q.c_head).uop;
     const bool h_alone = rob_is_flush_inst(h) || rob_is_fence(h) || rob_is_wfi(h);
+    h_priv_ill = rob_is_priv_illegal(h, cur_priv, cur_mstatus);
     if (intr) {
       single = true;  // the interrupt is taken on the head instruction (it retires with it)
     } else if (h_alone) {
       single = (h.flush_self || rob_is_complete(h)) && !(rob_is_fence(h) && in.lsu2rob->committed_store_pending) &&
-               !(h.illegal_inst && !q.head_inst_valid);
+               !((h.illegal_inst || h_priv_ill) && !q.head_inst_valid);
     } else {
       const uint32_t ftq_head = ftq->ftq_head();
       for (int k = 0; k < COMMIT_WIDTH && k < q.c_count; k++) {
@@ -175,10 +198,11 @@ void Rob::commit() {
     if (!intr && !u.flush_self) check_load_alignment(u, "DUT: Load address misaligned at commit!");
     out.rob_commit.commit_entry[k].valid = true;
     out.rob_commit.commit_entry[k].uop = u;
+    if (k == 0 && single && !intr && h_priv_ill) out.rob_commit.commit_entry[k].uop.illegal_inst = true;
     out.rob_commit.commit_extra[k].src1_areg = u->src1_areg;
     out.rob_commit.commit_extra[k].imm = u->imm;
   }
-  if (single) single_actions(q.cent(q.c_head).uop);
+  if (single) single_actions(q.cent(q.c_head).uop, h_priv_ill);
 
 
   // the dispatch stage allocates from the tail of the registered state (entries freed this cycle are reused next cycle)
@@ -202,7 +226,7 @@ void Rob::commit() {
 }
 
 // What a single-retired instruction triggers: flush / trap / CSR / fence side effects.
-void Rob::single_actions(const Uop &u) {
+void Rob::single_actions(const Uop &u, bool priv_illegal) {
   auto &bc = out.rob_bcast;
   const bool flush_inst = rob_is_flush_inst(u), wfi = rob_is_wfi(u), intr = out.rob2csr.interrupt_resp;
   if (flush_inst || intr || wfi) {
@@ -212,19 +236,19 @@ void Rob::single_actions(const Uop &u) {
       pc = head_pc_.pc;
       bc.is_rvc = head_pc_.is_rvc;
       bc.flush = true;
-      bc.exception = rob_is_exception(u) || intr || (!intr && rob_type(u) == EBREAK && is_semihost_marker(pc));
+      bc.exception = rob_is_exception(u) || priv_illegal || intr || (!intr && rob_type(u) == EBREAK && is_semihost_marker(pc));
       bc.pc = pc;
     }
     const InstType t = rob_type(u);
     if (intr) {
       // an interrupt takes priority over whatever instruction retires with it
     } else if (t == ECALL) { bc.ecall = true; bc.pc = pc; }
-    else if (t == MRET) bc.mret = true;
-    else if (t == SRET) bc.sret = true;
+    else if (t == MRET && !priv_illegal) bc.mret = true;
+    else if (t == SRET && !priv_illegal) bc.sret = true;
     else if (u.page_fault_store) { bc.page_fault_store = true; bc.trap_val = u.diag_val; }
     else if (u.page_fault_load) { bc.page_fault_load = true; bc.trap_val = u.diag_val; }
     else if (u.page_fault_inst) { bc.page_fault_inst = true; bc.trap_val = pc + (u.pf_inst_hi ? 2u : 0u); }
-    else if (u.illegal_inst) { bc.illegal_inst = true; bc.trap_val = u.diag_val; }
+    else if (u.illegal_inst || priv_illegal) { bc.illegal_inst = true; bc.trap_val = u.diag_val; }
     else if (t == EBREAK && is_semihost_marker(pc)) { bc.breakpoint = true; bc.trap_val = pc; }  // breakpoint exception, cause 3, tval = pc
     else if (t == EBREAK) ctx->exit_reason = ExitReason::EBREAK;
     else if (wfi) { /* retires without leaving the simulator */ }

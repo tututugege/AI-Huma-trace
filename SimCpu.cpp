@@ -12,7 +12,7 @@
 void SimContext::run_interrupt_hook() {
   Assert(cpu != nullptr && "SimContext::run_interrupt_hook: cpu is null");
   const Csr::TrapOut t = cpu->csr.trap_out();   // the trap of this cycle
-  tbhook::on_interrupt(t.cause, t.privilege, cpu->csr.q().CSR_RegFile[csr_mip]);
+  tbhook::on_interrupt(t.cause, t.privilege, cpu->csr.effective_mip());
 }
 
 // reset

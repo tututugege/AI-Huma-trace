@@ -20,8 +20,8 @@ irq_handler:
     sw t5, 0(t3)
     addi t4, t4, 1
     sw t4, 0(t6)
-    li t5, 8
-    csrc mip, t5
+    li t5, 2
+    csrc mip, t5             # clear legal SW bit SSIP (1<<1, D11/D16)
     mret
 
     .macro SEG pre
@@ -33,7 +33,7 @@ irq_handler:
     .rept \pre
     addi a0, a0, 1
     .endr
-    csrs mip, a3             # raise MSIP
+    csrs mip, a3             # raise undelegated SSIP (a3=2, legal SW bit)
     .rept 40
     addi a0, a0, 1
     .endr
@@ -47,14 +47,16 @@ irq_handler:
 run_irq_segments:
     addi sp, sp, -16
     REG_S ra, 8(sp)
+    csrw mideleg, zero       # ensure SSIP traps to M-mode (D16)
     la t0, irq_handler
     csrw mtvec, t0
+    li t0, 2
+    csrs mie, t0             # SSIE (undelegated -> M-mode)
     li t0, 8
-    csrs mie, t0             # MSIE
     csrs mstatus, t0         # MIE
     li a0, 0
     li a2, 0
-    li a3, 8
+    li a3, 2                 # SSIP (legal SW-writable mip bit, D11)
     .irp pre, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
     SEG \pre
     .endr

@@ -7,34 +7,45 @@
 
 namespace {
 // TB_TRACE_TRAP=1 prints every trap the CSR model takes (cause, epc, tval, target)
-// mstatus bits visible through sstatus / writable (as in the function model: rv64 has no SD tracking, UXL = SXL = 2 are read-only)
-constexpr xlen_t kSstatusMask = 0x80000003000DE133ull;   // SD included (FS = Dirty)
-constexpr xlen_t kSstatusWriteMask = 0x00000000000DE133ull;
-constexpr xlen_t kMstatusWriteMask = 0x00000000007FF9BBull;
+// mstatus / sstatus masks aligned with native Spike RV64GC+Sv39 (D13: strip XS[16:15], UPIE, UIE; SD follows FS)
+constexpr xlen_t kSstatusMask = 0x80000003000c6122ull;       // SD + UXL + MXR|SUM|FS|SPP|SPIE|SIE
+constexpr xlen_t kSstatusWriteMask = 0x00000000000c6122ull;  // MXR|SUM|FS|SPP|SPIE|SIE
+constexpr xlen_t kMstatusWriteMask = 0x00000000007e79aaull;  // TSR|TW|TVM|MXR|SUM|MPRV|FS|MPP|SPP|MPIE|SPIE|MIE|SIE
 constexpr xlen_t kMstatusReset = 0x0000000A00000000ull;
-// Interrupt CSRs per the privileged spec (no N extension, same as the function model): mie holds SSIE/MSIE/STIE/MTIE/SEIE/MEIE;
-// the supervisor views sie / sip show only the bits delegated by mideleg (mideleg holds SSI/STI/SEI), and sip can only write SSIP.
-constexpr uint32_t kMipMask = 0x00000aaa, kMieMask = 0x00000aaa, kDelegBits = 0x00000222;
+constexpr xlen_t kMedelegWriteMask = 0x000000000000b3feull;  // D10: Spike RV64GC+Sv39 WARL mask
+// Interrupt CSRs per the privileged spec (no N extension, same as the function model):
+// mie holds SSIE/MSIE/STIE/MTIE/SEIE/MEIE (0xaaa); mip SW-writable bits are SSIP/STIP/SEIP (0x222, D11);
+// mideleg holds SSI/STI/SEI (0x222); sip can only write SSIP (0x2).
+constexpr uint32_t kMipWriteMask = 0x00000222u, kMieMask = 0x00000aaau, kDelegBits = 0x00000222u;
 
-// Interrupts that can be taken now, split by the privilege level that handles them.
+inline xlen_t eff_mip(const Csr::Regs &q) {
+  return q.CSR_RegFile[csr_mip] | (q.seip_ext ? xlen_t(MIP_SEIP) : xlen_t(0));
+}
+
+// Interrupts that can be taken now, split by the privilege level that handles them (D16).
 struct IrqState {
-  bool m_sw, m_timer, m_ext;
-  bool s_sw, s_timer, s_ext;
-  bool to_m() const { return m_sw || m_timer || m_ext; }
-  bool to_s() const { return s_sw || s_timer || s_ext; }
+  bool m_ext, m_sw, m_timer;
+  bool m_s_ext, m_s_sw, m_s_timer;  // undelegated S-level IRQs handled in M-mode
+  bool s_ext, s_sw, s_timer;        // delegated S-level IRQs handled in S-mode
+  bool to_m() const { return m_ext || m_sw || m_timer || m_s_ext || m_s_sw || m_s_timer; }
+  bool to_s() const { return s_ext || s_sw || s_timer; }
 };
 
 IrqState eval_interrupts(xlen_t mstatus, xlen_t mie, xlen_t mip, xlen_t mideleg, uint32_t priv) {
-  const bool m_enable = priv < 3 || (mstatus & MSTATUS_MIE);
-  const bool s_enable = priv < 2 && (priv < 1 || (priv == 1 && (mstatus & MSTATUS_SIE)));
-  // pending and enabled, not delegated -> machine level
-  auto to_m = [&](uint32_t bit) { return (mip & bit) && (mie & bit) && !(mideleg & bit) && m_enable; };
-  // pending and enabled and delegated, or the supervisor's own pending bit -> supervisor level
-  auto to_s = [&](uint32_t m_bit, uint32_t s_bit) {
-    return (((mip & m_bit) && (mie & m_bit) && (mideleg & m_bit)) || ((mip & s_bit) && (mie & s_bit))) && s_enable;
+  const bool m_enable = priv < 3 || ((mstatus & MSTATUS_MIE) != 0);
+  const bool s_enable = priv == 0 || (priv == 1 && ((mstatus & MSTATUS_SIE) != 0));
+  const xlen_t pending = mip & mie;
+  return {
+      ((pending & MIP_MEIP) != 0) && m_enable,
+      ((pending & MIP_MSIP) != 0) && m_enable,
+      ((pending & MIP_MTIP) != 0) && m_enable,
+      ((pending & MIP_SEIP) != 0) && !(mideleg & MIP_SEIP) && m_enable,
+      ((pending & MIP_SSIP) != 0) && !(mideleg & MIP_SSIP) && m_enable,
+      ((pending & MIP_STIP) != 0) && !(mideleg & MIP_STIP) && m_enable,
+      ((pending & MIP_SEIP) != 0) && ((mideleg & MIP_SEIP) != 0) && s_enable,
+      ((pending & MIP_SSIP) != 0) && ((mideleg & MIP_SSIP) != 0) && s_enable,
+      ((pending & MIP_STIP) != 0) && ((mideleg & MIP_STIP) != 0) && s_enable,
   };
-  return {to_m(MIP_MSIP), to_m(MIP_MTIP), to_m(MIP_MEIP),
-          to_s(MIP_MSIP, MIP_SSIP), to_s(MIP_MTIP, MIP_STIP), to_s(MIP_MEIP, MIP_SEIP)};
 }
 }  // namespace
 
@@ -42,6 +53,7 @@ void Csr::init() {
   q_.CSR_RegFile[csr_misa] = (xlen_t(2) << 62) | (0x14112B | (kRvc ? 4 : 0));   // MXL = 2: U/S/M, RV64 I/A/M/B/F/D
   q_.CSR_RegFile[csr_mstatus] = kMstatusReset;
   q_.CSR_RegFile[csr_sstatus] = kMstatusReset & kSstatusMask;
+  q_.seip_ext = false;
   refresh();
 }
 
@@ -52,25 +64,32 @@ void Csr::refresh() {
   status.sstatus = q.CSR_RegFile[csr_sstatus];
   status.satp = q.CSR_RegFile[csr_satp];
   status.privilege = q.privilege;
-  const IrqState irq = eval_interrupts(q.CSR_RegFile[csr_mstatus], q.CSR_RegFile[csr_mie], q.CSR_RegFile[csr_mip],
+  const IrqState irq = eval_interrupts(q.CSR_RegFile[csr_mstatus], q.CSR_RegFile[csr_mie], eff_mip(q),
                                        q.CSR_RegFile[csr_mideleg], q.privilege);
   irq_req_ = irq.to_m() || irq.to_s();
 }
 
-// External interrupt lines set/clear their mip bit; sip mirrors the supervisor-visible bits (the clock edge, after the
-// commit's CSR updates).
+// External interrupt lines set/clear their mip bit; SEIP external line updates seip_ext separately from seip_sw (D12).
 void Csr::interrupt_inject() {
   Regs &d = q_;
   const CsrInterruptInjectIO &io = (*in.csr_interrupt_inject_io);
-  const struct { bool valid, pending; uint32_t bit; } lines[] = {
-      {io.external_irq_pending_valid, io.external_irq_pending, MIP_MEIP},
-      {io.supervisor_external_irq_pending_valid, io.supervisor_external_irq_pending, MIP_SEIP},
-      {io.timer_irq_pending_valid, io.timer_irq_pending, MIP_MTIP},
-  };
-  for (const auto &l : lines) {
-    if (!l.valid) continue;
-    d.CSR_RegFile[csr_mip] = l.pending ? (d.CSR_RegFile[csr_mip] | l.bit) : (d.CSR_RegFile[csr_mip] & ~l.bit);
-    d.CSR_RegFile[csr_sip] = d.CSR_RegFile[csr_mip] & (d.CSR_RegFile[csr_mideleg] & kDelegBits);
+  bool changed = false;
+  if (io.external_irq_pending_valid) {
+    d.CSR_RegFile[csr_mip] = io.external_irq_pending ? (d.CSR_RegFile[csr_mip] | MIP_MEIP)
+                                                     : (d.CSR_RegFile[csr_mip] & ~xlen_t(MIP_MEIP));
+    changed = true;
+  }
+  if (io.supervisor_external_irq_pending_valid) {
+    d.seip_ext = io.supervisor_external_irq_pending;
+    changed = true;
+  }
+  if (io.timer_irq_pending_valid) {
+    d.CSR_RegFile[csr_mip] = io.timer_irq_pending ? (d.CSR_RegFile[csr_mip] | MIP_MTIP)
+                                                  : (d.CSR_RegFile[csr_mip] & ~xlen_t(MIP_MTIP));
+    changed = true;
+  }
+  if (changed) {
+    d.CSR_RegFile[csr_sip] = eff_mip(d) & (d.CSR_RegFile[csr_mideleg] & kDelegBits);
   }
   // FS = Dirty, SD (an FP instruction committed: rob2csr.fs_dirty): on top of whatever else changed mstatus this cycle
   if (in.rob2csr->fs_dirty) {
@@ -93,12 +112,12 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
   const bool bp = rb.breakpoint, ecall = rb.ecall, pf_inst = rb.page_fault_inst, pf_load = rb.page_fault_load,
              pf_store = rb.page_fault_store, illegal = rb.illegal_inst;
   const bool pf = pf_inst || pf_load || pf_store;
-  auto deleg = [&](int bit) { return (medeleg >> bit) & 1; };
+  // D19: synchronous exceptions taken in M-mode are NEVER delegated to S-mode
+  auto deleg = [&](int bit) { return q.privilege != RISCV_MODE_M && (((medeleg >> bit) & 1) != 0); };
   const bool d_uecall = deleg(8), d_secall = deleg(9), d_pf_inst = deleg(12), d_pf_load = deleg(13),
-             d_pf_store = deleg(15), d_illegal = deleg(2),
-             d_bp = deleg(3) && q.privilege != 3;  // a trap taken in M mode is never delegated
+             d_pf_store = deleg(15), d_illegal = deleg(2), d_bp = deleg(3);
 
-  const IrqState irq = eval_interrupts(mstatus, q.CSR_RegFile[csr_mie], q.CSR_RegFile[csr_mip], q.CSR_RegFile[csr_mideleg], q.privilege);
+  const IrqState irq = eval_interrupts(mstatus, q.CSR_RegFile[csr_mie], eff_mip(q), q.CSR_RegFile[csr_mideleg], q.privilege);
   const bool resp = in.rob2csr->interrupt_resp;
   const bool m_irq = irq.to_m() && resp, s_irq = irq.to_s() && resp;
 
@@ -109,28 +128,34 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
   const bool s_trap = s_irq || (u_ecall && d_uecall) || (s_ecall && d_secall) || (pf_inst && d_pf_inst) ||
                       (pf_load && d_pf_load) || (pf_store && d_pf_store) || (illegal && d_illegal) || (bp && d_bp);
 
-  // Vectored mode: interrupts jump to base + 4 * cause.
+  // D15: Vectored mode interrupts jump to (tvec & ~3) + 4 * cause; non-vectored / sync traps jump to (tvec & ~3).
   auto trap_target = [&](xlen_t tvec, xlen_t cause) -> xlen_t {
     const xlen_t msb = xlen_t(1) << (XLEN - 1);   // interrupt flag of mcause / scause
-    if ((tvec & 1) && (cause & msb)) return (tvec & ~xlen_t(3)) + 4 * (cause & ~msb);
-    return tvec;
+    const xlen_t base = tvec & ~xlen_t(3);
+    if ((tvec & 1) && (cause & msb)) return base + 4 * (cause & ~msb);
+    return base;
   };
 
   if (m_trap) {
     if (d) d->CSR_RegFile[csr_mepc] = rb.pc;
-    const bool is_irq = irq.to_m();  // same selection as the hardware: the cause reports the raw interrupt state
-    xlen_t cause = is_irq ? xlen_t(1) << (XLEN - 1) : xlen_t(0);
-    cause += irq.m_sw ? 3
-             : irq.m_timer ? 7
-             : (irq.m_ext || (m_ecall && !d_uecall)) ? 11
+    const bool is_irq = m_irq;
+    xlen_t cause = is_irq ? (xlen_t(1) << (XLEN - 1)) : xlen_t(0);
+    // D16/D17/D18: strict priority MEI(11)>MSI(3)>MTI(7)>SEI_M(9)>SSI_M(1)>STI_M(5); m_ecall unconditionally 11
+    cause += (resp && irq.m_ext) ? 11
+             : (resp && irq.m_sw) ? 3
+             : (resp && irq.m_timer) ? 7
+             : (resp && irq.m_s_ext) ? 9
+             : (resp && irq.m_s_sw) ? 1
+             : (resp && irq.m_s_timer) ? 5
+             : m_ecall ? 11
              : (u_ecall && !d_uecall) ? 8
              : (s_ecall && !d_secall) ? 9
              : (pf_inst && !d_pf_inst) ? 12
              : (pf_load && !d_pf_load) ? 13
              : (pf_store && !d_pf_store) ? 15
              : (bp && !d_bp) ? 3
-             : illegal ? 2
-                       : 0;
+             : (illegal && !d_illegal) ? 2
+                                       : 0;
     if (d) d->CSR_RegFile[csr_mcause] = cause;
     t.privilege = RISCV_MODE_M; t.cause = cause;
     t.trap_pc = trap_target(mtvec, cause);
@@ -141,14 +166,17 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
     if (d) d->CSR_RegFile[csr_mstatus] = mstatus;
     if (d) d->CSR_RegFile[csr_sstatus] = mstatus & kSstatusMask;
     if (d) d->privilege = RISCV_MODE_M;
-    if (d) d->CSR_RegFile[csr_mtval] = (pf || illegal || bp) ? rb.trap_val : 0;
+    if (d) d->CSR_RegFile[csr_mtval] = (!is_irq && (pf || illegal || bp)) ? rb.trap_val : 0;
   } else if (s_trap) {
     if (d) d->CSR_RegFile[csr_sepc] = rb.pc;
-    xlen_t cause = irq.to_s() ? xlen_t(1) << (XLEN - 1) : xlen_t(0);
-    cause += (irq.s_ext || (s_ecall && d_secall)) ? 9
-             : irq.s_timer ? 5
+    const bool is_irq = s_irq;
+    xlen_t cause = is_irq ? (xlen_t(1) << (XLEN - 1)) : xlen_t(0);
+    // D17: strict S-mode interrupt priority SEI(9)>SSI(1)>STI(5)
+    cause += (resp && irq.s_ext) ? 9
+             : (resp && irq.s_sw) ? 1
+             : (resp && irq.s_timer) ? 5
+             : (s_ecall && d_secall) ? 9
              : (u_ecall && d_uecall) ? 8
-             : irq.s_sw ? 1
              : (pf_inst && d_pf_inst) ? 12
              : (pf_load && d_pf_load) ? 13
              : (pf_store && d_pf_store) ? 15
@@ -165,10 +193,13 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
     if (d) d->CSR_RegFile[csr_sstatus] = sstatus;
     if (d) d->CSR_RegFile[csr_mstatus] = (q.CSR_RegFile[csr_mstatus] & ~kSstatusWriteMask) | (sstatus & kSstatusWriteMask);
     if (d) d->privilege = 1;
-    if (d) d->CSR_RegFile[csr_stval] = (pf || illegal || bp) ? rb.trap_val : 0;
+    if (d) d->CSR_RegFile[csr_stval] = (!is_irq && (pf || illegal || bp)) ? rb.trap_val : 0;
   } else if (rb.mret) {
     mstatus = (mstatus & MSTATUS_MPIE) ? (mstatus | MSTATUS_MIE) : (mstatus & ~MSTATUS_MIE);  // MIE = MPIE
-    if (d) d->privilege = GET_MPP(mstatus);
+    const uint8_t target_priv = GET_MPP(mstatus);
+    if (d) d->privilege = target_priv;
+    // D06: MRET clears MPRV when returning to a privilege mode < M
+    if (target_priv != RISCV_MODE_M) mstatus &= ~xlen_t(MSTATUS_MPRV);
     mstatus |= MSTATUS_MPIE;
     mstatus &= ~MSTATUS_MPP;  // MPP = U
     if (d) d->CSR_RegFile[csr_mstatus] = mstatus;
@@ -180,7 +211,9 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
     sstatus |= MSTATUS_SPIE;
     sstatus &= ~MSTATUS_SPP;  // SPP = U
     if (d) d->CSR_RegFile[csr_sstatus] = sstatus;
-    if (d) d->CSR_RegFile[csr_mstatus] = (q.CSR_RegFile[csr_mstatus] & ~kSstatusWriteMask) | (sstatus & kSstatusWriteMask);
+    // D06: SRET unconditionally clears mstatus.MPRV (bit 17)
+    if (d) d->CSR_RegFile[csr_mstatus] =
+        ((q.CSR_RegFile[csr_mstatus] & ~kSstatusWriteMask) | (sstatus & kSstatusWriteMask)) & ~xlen_t(MSTATUS_MPRV);
     t.epc = q.CSR_RegFile[csr_sepc];
   }
   return t;
@@ -193,34 +226,56 @@ void Csr::csr_write(const Regs &q, Regs &d) {
   if (!(w.commit && w.we)) return;
 
   const int csr_idx = w.idx;
-  const xlen_t old_val = q.CSR_RegFile[cvt_number_to_csr(csr_idx)];
+  // D02/D03: mhartid and misa are hardwired read-only
+  if (csr_idx == number_mhartid || csr_idx == number_misa) return;
+
+  // D12: for mip/sip RMW, old_val reads stored software bits (seip_sw only, NOT seip_ext).
+  const xlen_t deleg = q.CSR_RegFile[csr_mideleg] & kDelegBits;
+  const xlen_t old_val = (csr_idx == number_sip)
+                             ? (q.CSR_RegFile[csr_mip] & deleg)
+                             : q.CSR_RegFile[cvt_number_to_csr(csr_idx)];
   xlen_t wdata = w.wdata;   // the value written (CSRRS / CSRRC: combined with the old value)
   if (w.wcmd == CSR_S) wdata = (wdata | old_val);
   else if (w.wcmd == CSR_C) wdata = (~wdata & old_val);
 
   // machine register `m`, written through its supervisor alias with `s_mask` or directly with `m_mask`
   auto write_pair = [&](int m, int s, bool via_s, xlen_t m_mask, xlen_t s_mask, xlen_t s_view) {
-    d.CSR_RegFile[m] = via_s ? (q.CSR_RegFile[m] & ~s_mask) | (wdata & s_mask) : (m == csr_mstatus ? (q.CSR_RegFile[m] & ~m_mask) | (wdata & m_mask) : wdata & m_mask);
+    d.CSR_RegFile[m] = via_s ? (q.CSR_RegFile[m] & ~s_mask) | (wdata & s_mask)
+                             : (m == csr_mstatus || m == csr_mip
+                                    ? (q.CSR_RegFile[m] & ~m_mask) | (wdata & m_mask)
+                                    : (wdata & m_mask));
     d.CSR_RegFile[s] = d.CSR_RegFile[m] & s_view;   // the supervisor view: sstatus shows UXL (read-only) that a write cannot change
   };
-  const xlen_t deleg = q.CSR_RegFile[csr_mideleg] & kDelegBits;
   if (csr_idx == number_mie || csr_idx == number_sie) {
     write_pair(csr_mie, csr_sie, csr_idx == number_sie, kMieMask, deleg, deleg);
   } else if (csr_idx == number_mip || csr_idx == number_sip) {
-    write_pair(csr_mip, csr_sip, csr_idx == number_sip, kMipMask, csr_idx == number_sip ? (MIP_SSIP & deleg) : deleg,
-               csr_idx == number_sip ? (MIP_SSIP & deleg) : deleg);
-    d.CSR_RegFile[csr_sip] = d.CSR_RegFile[csr_mip] & deleg;
+    // D11: mip software write mask is 0x222 (preserves RO HW bits MSIP/MTIP/MEIP in CSR_RegFile[csr_mip])
+    write_pair(csr_mip, csr_sip, csr_idx == number_sip, kMipWriteMask, MIP_SSIP & deleg, deleg);
+    d.CSR_RegFile[csr_sip] = eff_mip(d) & deleg;
   } else if (csr_idx == number_mideleg) {
     d.CSR_RegFile[csr_mideleg] = wdata & kDelegBits;
     d.CSR_RegFile[csr_sie] = q.CSR_RegFile[csr_mie] & d.CSR_RegFile[csr_mideleg];
-    d.CSR_RegFile[csr_sip] = q.CSR_RegFile[csr_mip] & d.CSR_RegFile[csr_mideleg];
+    d.CSR_RegFile[csr_sip] = eff_mip(q) & d.CSR_RegFile[csr_mideleg];
   } else if (csr_idx == number_mstatus || csr_idx == number_sstatus) {
     write_pair(csr_mstatus, csr_sstatus, csr_idx == number_sstatus, kMstatusWriteMask, kSstatusWriteMask, kSstatusMask);
+    // D14: mstatus.MPP == 2'b10 (reserved) always legalizes to 2'b00 (U)
+    if (csr_idx == number_mstatus && (((d.CSR_RegFile[csr_mstatus] >> MSTATUS_MPP_SHIFT) & 3u) == 2u)) {
+      d.CSR_RegFile[csr_mstatus] &= ~xlen_t(MSTATUS_MPP);
+    }
     {  // SD follows FS
       const xlen_t sd = xlen_t(1) << (XLEN - 1);
       if (((d.CSR_RegFile[csr_mstatus] >> 13) & 3) == 3) d.CSR_RegFile[csr_mstatus] |= sd; else d.CSR_RegFile[csr_mstatus] &= ~sd;
       d.CSR_RegFile[csr_sstatus] = d.CSR_RegFile[csr_mstatus] & kSstatusMask;
     }
+  } else if (csr_idx == number_medeleg) {
+    // D10: medeleg WARL write mask == 0xb3fe
+    d.CSR_RegFile[csr_medeleg] = wdata & kMedelegWriteMask;
+  } else if (csr_idx == number_mepc || csr_idx == number_sepc) {
+    // D04: RVC=1 clears bit 0; RVC=0 clears bits [1:0]
+    d.CSR_RegFile[cvt_number_to_csr(csr_idx)] = wdata & ~(kRvc ? xlen_t(1) : xlen_t(3));
+  } else if (csr_idx == number_mtvec || csr_idx == number_stvec) {
+    // D15: mtvec/stvec WARL: clear bit 1 (MODE 2->0, 3->1), preserve base [63:2]
+    d.CSR_RegFile[cvt_number_to_csr(csr_idx)] = wdata & ~xlen_t(2);
   } else if (csr_idx == number_satp) {
     // rv64: only Bare (0) and Sv39 (8) are implemented; any other mode leaves satp unchanged (as in the function model)
     if (!((wdata >> 60) != 0 && (wdata >> 60) != 8)) d.CSR_RegFile[csr_satp] = wdata;
