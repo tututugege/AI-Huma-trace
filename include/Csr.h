@@ -132,6 +132,7 @@ public:
   struct Regs {
     reg<XLEN> CSR_RegFile[CSR_NUM];
     reg<2> privilege  = 0b11;
+    bool seip_ext     = false;   // D12: external SEIP line (PLIC/XPS_INTC), OR'd with seip_sw in CSR_RegFile[csr_mip]
   };
   const Regs &q() const { return q_; }
   Regs &q_mut() { return q_; }   // checkpoint restore only (then refresh())
@@ -154,7 +155,15 @@ public:
 
   void refresh();   // the views after the registers changed (seq, checkpoint restore)
   void seq();
-  reg<XLEN> read(int idx) const { return q_.CSR_RegFile[cvt_number_to_csr(idx)]; }   // the read port (a combinational read of the register file)
+  // D12: effective mip/sip ORs seip_ext with software-written seip_sw (stored in CSR_RegFile[csr_mip] bit 9).
+  reg<XLEN> effective_mip() const {
+    return q_.CSR_RegFile[csr_mip] | (q_.seip_ext ? reg<XLEN>(1u << 9) : reg<XLEN>(0));
+  }
+  reg<XLEN> read(int idx) const {
+    if (idx == number_mip) return effective_mip();
+    if (idx == number_sip) return effective_mip() & (q_.CSR_RegFile[csr_mideleg] & reg<XLEN>(0x222u));
+    return q_.CSR_RegFile[cvt_number_to_csr(idx)];
+  }   // the read port (a combinational read of the register file)
 
 
 

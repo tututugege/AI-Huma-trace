@@ -44,7 +44,7 @@ recursion.bin,0,0,3565
 select-sort.bin,0,0,5281
 shift.bin,0,0,1902
 shuixianhua.bin,0,0,4180
-software-interrupt-vectored.bin,0,0,2532
+software-interrupt-vectored.bin,0,0,2558
 stlf-overlap-boundary.bin,0,0,1489
 sub-longlong.bin,0,0,1899
 sum.bin,0,0,1957

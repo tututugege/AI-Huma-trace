@@ -44,13 +44,13 @@ quick-sort.bin,0,0,4137
 recursion.bin,0,0,3165
 rvc-fencei.bin,0,0,126797
 rvc-flow.bin,0,0,139515
-rvc-irq.bin,0,0,3627
+rvc-irq.bin,0,0,3672
 rvc-straddle.bin,0,0,5681
 rvc-sv39.bin,0,0,3389
 select-sort.bin,0,0,4421
 shift.bin,0,0,1668
 shuixianhua.bin,0,0,4156
-software-interrupt-vectored.bin,0,0,1994
+software-interrupt-vectored.bin,0,0,2020
 stlf-overlap-boundary.bin,0,0,1395
 sub-longlong.bin,0,0,1521
 sum.bin,0,0,1958

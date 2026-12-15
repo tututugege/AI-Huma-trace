@@ -104,7 +104,8 @@ TlbMmu::Ctx TlbMmu::context(uint32_t type) {
   c.eff_priv = static_cast<int>(s.privilege) & 0x3;
   c.mxr = (mstatus & MSTATUS_MXR) != 0;
   c.sum = (mstatus & MSTATUS_SUM) != 0;
-  if (type != 0 && (mstatus & MSTATUS_MPRV)) c.eff_priv = (mstatus >> MSTATUS_MPP_SHIFT) & 0x3u;
+  // D06: mstatus.MPRV applies to data accesses ONLY when current privilege is M-mode.
+  if (type != 0 && c.eff_priv == RISCV_MODE_M && (mstatus & MSTATUS_MPRV)) c.eff_priv = (mstatus >> MSTATUS_MPP_SHIFT) & 0x3u;
   return c;
 }
 

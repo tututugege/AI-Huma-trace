@@ -69,7 +69,7 @@ public:
     const RobStoredEntry &cent(int idx) const { return entry[idx % ROB_BANK_NUM][idx / ROB_BANK_NUM]; }
   };
   const Regs &q() const { return q_; }
-  void single_actions(const Uop &u);  // what a single-retired instruction triggers (flush, trap, CSR, fence, ...)
+  void single_actions(const Uop &u, bool priv_illegal = false);  // what a single-retired instruction triggers (flush, trap, CSR, fence, ...)
 
 private:
   void ready();
