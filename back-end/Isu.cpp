@@ -220,8 +220,9 @@ void Isu::issue() {
       cn_port_mask |= static_cast<uint8_t>(1u << p);
     }
   const uint32_t rf_cn = in.exe2iss->rf_cancel_mask;
-  div_busy_eff_ = q_.div_busy && !(((q_.div_spec_mask & cn_port_mask) != 0) ||
-                                   (q_.div_rf_park && ((rf_cn & (1u << 1)) != 0)));
+  // Decouple div_busy_eff_ from RR-stage rf_cancel (breaks prf_bank_arb -> div_busy_eff -> IQ_INT0 select -> fast_wake);
+  // div_rf_park && rf_cancel[1] still clears div_busy at the clock edge in calc_latency_next() so DIV cannot deadlock.
+  div_busy_eff_ = q_.div_busy && ((q_.div_spec_mask & cn_port_mask) == 0);
   fdiv_cnt_eff_ = (q_.fdiv_cnt > 0 && (q_.fdiv_spec_mask & cn_port_mask) != 0) ? 0 : q_.fdiv_cnt;
   if (cn_port_mask != 0 || rf_cn != 0) {
     for (int a = 0; a < ALU_NUM; a++) {
@@ -236,11 +237,10 @@ void Isu::issue() {
       out.iss_awake.cancel[a].valid = true;
       out.iss_awake.cancel[a].preg = fs.dest_preg;
     }
-    if (!in.rob_bcast->flush) {
+    if (!in.rob_bcast->flush && cn_port_mask != 0) {
       for (int p = 0; p < ISSUE_WIDTH; p++) {
         const auto &w = q_.wb_spec_q[p];
-        const bool hit = ((w.spec_mask & cn_port_mask) != 0) || (w.rf_park && ((rf_cn & (1u << p)) != 0));
-        if (!w.valid || !hit) continue;
+        if (!w.valid || ((w.spec_mask & cn_port_mask) == 0)) continue;
         if (w.has_wb) wb_busy_.busy[p][w.wb_slot] = 0;
         if (w.has_fpwb) {
           Assert(fp_wb_busy_.busy[w.wb_slot] > 0);
@@ -304,7 +304,7 @@ void Isu::calc_latency_next(const Regs &q) {
     d.div_rob_flag = g1.uop->rob_flag;
     d.div_spec_mask = g1.spec_mask;
     d.div_rf_park = g1.rf_park;
-  } else if (div_busy_eff_ && !in.exe2iss->div_wb_in2) {
+  } else if (div_busy_eff_ && !(q.div_rf_park && ((rf_cn & (1u << 1)) != 0)) && !in.exe2iss->div_wb_in2) {
     d.div_busy = 1;
     d.div_rob_idx = q.div_rob_idx;
     d.div_rob_flag = q.div_rob_flag;
@@ -376,12 +376,11 @@ void Isu::calc_latency_next(const Regs &q) {
     if (!inst.valid) continue;
     const UopType op = decode_uop_type(inst.uop.op);
     const int lat = get_latency(op, inst.uop->func7, inst.uop->is_word);
-    if (inst.spec_mask != 0 || inst.rf_park) {
+    if (inst.spec_mask != 0) {
       const int off = (op == UOP_FDIV) ? lat + 1 : lat;
       auto &w = d.wb_spec_q[i];
       w.valid = true;
       w.spec_mask = inst.spec_mask;
-      w.rf_park = inst.rf_park;
       w.wb_slot = static_cast<uint8_t>((sim_time + off) & (WbBusy::kRing - 1));
       w.has_wb = (op != UOP_DIV);
       w.has_fpwb = inst.uop.dest_en && inst.uop->dest_fp &&
