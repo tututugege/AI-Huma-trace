@@ -299,8 +299,6 @@ struct PCycle {
   uint8_t spec_ldq[LD] = {};
   uint16_t spec_preg[LD] = {};
   bool l2b_w[LD] = {};           // L2b confirmed STLF wake-up this cycle
-  stq_mask_t st_fullwake = 0;      // stores woken by an MSHR-full fill this cycle (bit = STQ index); cut G
-  uint8_t st_rwpre[STQ_SIZE] = {};     // their replay wait before the wake
   stq_mask_t ev_sta = 0, ev_data = 0, ev_ret = 0, ev_sc = 0;  // STQ events of this cycle (bit = STQ index)
   bool fill = false;
   uint32_t fill_addr = 0;
