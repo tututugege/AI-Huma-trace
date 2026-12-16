@@ -336,6 +336,13 @@ private:
     bool trn_v_q = false;
     uint32_t trn_line_q = 0;
     bool trn_miss_q = false;
+    // P0-4: S1 -> S2 pipeline registers (splits Step B CAM lookup from entry/PLRU update)
+    bool s2_v_q = false;
+    bool s2_hit_any_q = false;
+    uint8_t s2_hit_idx_q = 0;
+    bool s2_hit_pos_q = false;
+    uint8_t s2_step_m_q = 0;
+    uint32_t s2_line_q = 0;
     Ent ent[kMaxEntries]{};
 
     void init(const AXI_L3Config &cfg);

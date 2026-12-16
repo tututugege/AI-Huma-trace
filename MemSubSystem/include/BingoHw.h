@@ -64,13 +64,15 @@ class BingoHw {
     win_useful_ = 0;
     throttled_ = false;
     probe_cnt_ = 0;
+    evict_v_q_ = false;
+    evict_reg_q_ = 0;
   }
 
   // Combinational queue head inspection (before tick)
   bool q_empty() const { return q_cnt_ == 0; }
   uint32_t q_head_line() const { return q_line_[0]; }
   bool is_idle() const {
-    return q_cnt_ == 0 && !emit_v_ && fsm_ == Fsm::IDLE && !pred_pend_.v && cmt_cnt_ == 0;
+    return q_cnt_ == 0 && !emit_v_ && fsm_ == Fsm::IDLE && !pred_pend_.v && cmt_cnt_ == 0 && !evict_v_q_;
   }
 
   // Advance one cycle (exact 1:1 mirror of axi_llc_bingo.sv always_comb -> always_ff)
@@ -307,9 +309,17 @@ class BingoHw {
       }
     };
 
-    // 4. FT & AGT updates on evict_v and trig_v
-    if (evict_v) {
-      const uint32_t ereg = (evict_line >> 6) & 0xFFFFFu;
+    // 4. FT & AGT updates on registered evict_v_q_ (P0-2: 1-cycle eviction FF) and trig_v.
+    //    Priority: evict_v_q_ > a_match (same-region collision evicts first; RTL computes a_match
+    //    in parallel via !(evict_v_q && treg == evict_reg_q) without serializing through u_ev_fs).
+    //    Promotion victim selection reads pre-evict agt_v_pre[] (pure FF ~agt_v_q in RTL) so
+    //    u_ainv_fs is decoupled from ev_match; post-evict agt_[vict].v guards pr_cmt_v against
+    //    double-commit when vict == ev_idx.
+    bool agt_v_pre[AGT_N];
+    for (int i = 0; i < AGT_N; i++) agt_v_pre[i] = agt_[i].v;
+
+    if (evict_v_q_) {
+      const uint32_t ereg = evict_reg_q_;
       for (int i = 0; i < AGT_N; i++) {
         if (agt_[i].v && agt_[i].reg == ereg) {
           push_cmt(agt_[i].key, agt_[i].trig_off, agt_[i].mask);
@@ -338,7 +348,7 @@ class BingoHw {
         if (fi >= 0) {
           if (ft_[fi].trig_off != off) {
             int vict = -1;
-            for (int i = 0; i < AGT_N; i++) if (!agt_[i].v) { vict = i; break; }
+            for (int i = 0; i < AGT_N; i++) if (!agt_v_pre[i]) { vict = i; break; }
             if (vict < 0) vict = int(plru32_victim(agt_plru_));
             if (agt_[vict].v) push_cmt(agt_[vict].key, agt_[vict].trig_off, agt_[vict].mask);
             agt_[vict] = {true, reg, ft_[fi].key, ft_[fi].trig_off,
@@ -367,6 +377,8 @@ class BingoHw {
     cmt_cur_ = cmt_cur_d;
     for (int i = 0; i < CMTQ_N; i++) cmt_q_[i] = cmt_q_d[i];
     cmt_cnt_ = cmt_cnt_d;
+    evict_v_q_ = evict_v;
+    evict_reg_q_ = (evict_line >> 6) & 0xFFFFFu;
   }
 
   uint64_t stats_issued = 0, stats_sent = 0, stats_useful = 0;
@@ -462,6 +474,9 @@ class BingoHw {
   uint32_t win_useful_ = 0;
   bool throttled_ = false;
   uint8_t probe_cnt_ = 0;
+  // P0-2: 1-cycle eviction input FF (severs l2_bank -> l2_bingo_agt cross-boundary path)
+  bool evict_v_q_ = false;
+  uint32_t evict_reg_q_ = 0;
 };
 
 inline BingoHw *g_bingo_llc = nullptr;
