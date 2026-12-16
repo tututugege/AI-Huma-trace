@@ -27,7 +27,7 @@ interrupt-vectored.bin,0,0,3770
 itt-dispatch.bin,0,0,137355
 leap-year.bin,0,0,2294
 load-store-aligned.bin,0,0,2120
-matrix-mul.bin,0,0,3656
+matrix-mul.bin,0,0,3622
 max.bin,0,0,2320
 memory-boundary.bin,0,0,1683
 memory-stress-small.bin,0,0,234971
@@ -37,13 +37,13 @@ mov-c.bin,0,0,1445
 movsx.bin,0,0,1568
 mul-longlong.bin,0,0,2093
 pascal.bin,0,0,2454
-pf-stress.bin,0,0,442513
+pf-stress.bin,0,0,443082
 prime.bin,0,0,6688
 quick-sort.bin,0,0,4666
 recursion.bin,0,0,3689
 select-sort.bin,0,0,5266
 shift.bin,0,0,1904
-shuixianhua.bin,0,0,4180
+shuixianhua.bin,0,0,4151
 software-interrupt-vectored.bin,0,0,2500
 stlf-overlap-boundary.bin,0,0,1498
 sub-longlong.bin,0,0,1898
