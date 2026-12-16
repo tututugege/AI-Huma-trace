@@ -303,6 +303,24 @@ void RealLsu::l3_register() {
 
 void RealLsu::dcache2lsu_stq() {
   const DcacheLsuIO &dc = in.top_in->dcache2lsu;
+  const lp::LsuPipeState &pcur = pcur_;
+  // MSHR fill wake of waiting stores uses registered cycle-start STQ state only (matches load cut F and decouples
+  // same-cycle DCache store_resps from the 64-entry STQ full_ok pick tree -> rwait).
+  if (pw.fill || (dc.mshr_fill && LSU_WAIT_MSHR_FILL)) {
+    uint32_t full = 0;
+    const uint32_t n = std::min<uint32_t>(pcur.stq_ccount, pcur.stq_count);
+    for (uint32_t k = 0; k < n; k++) {
+      const uint32_t idx = (pcur.stq_head + k) % STQ_SIZE;
+      const PStq &sc = pcur.stq[idx];
+      if (!sc.cmt || sc.done || sc.iss || sc.mmw || sc.rwait == 0) continue;
+      if (sc.rtype == (uint8_t)ReplayType::MSHR_HIT && cache_line_match(sc.paddr, dc.mshr_fill_addr)) {
+        pnxt.stq[idx].rwait = 0;
+      } else if (sc.rtype == (uint8_t)ReplayType::MSHR_FULL && full < (uint32_t)LSU_STA_COUNT) {
+        pnxt.stq[idx].rwait = 0;
+        full++;
+      }
+    }
+  }
   for (int i = 0; i < LSU_STA_COUNT; i++) {
     const auto &r = dc.resp_ports.store_resps[i];
     if (!r.valid || r.req_id >= STQ_SIZE) continue;
@@ -334,22 +352,6 @@ void RealLsu::dcache2lsu_stq() {
         } else {
           f.rwait = replay_wait(r.replay);
         }
-      }
-    }
-  }
-  if (pw.fill || (dc.mshr_fill && LSU_WAIT_MSHR_FILL)) {
-    uint32_t full = 0;
-    const uint32_t n = std::min<uint32_t>(pnxt.stq_ccount, pnxt.stq_count);
-    for (uint32_t k = 0; k < n; k++) {  // MSHR fill wake of waiting stores
-      PStq &s = pnxt.stq[(pnxt.stq_head + k) % STQ_SIZE];
-      if (!s.cmt || s.done || s.iss || s.rwait == 0) continue;
-      if (s.rtype == (uint8_t)ReplayType::MSHR_HIT && cache_line_match(s.paddr, dc.mshr_fill_addr)) {
-        s.rwait = 0;
-      } else if (s.rtype == (uint8_t)ReplayType::MSHR_FULL && full < (uint32_t)LSU_STA_COUNT) {
-        pw.st_fullwake |= (stq_mask_t)1 << ((pnxt.stq_head + k) % STQ_SIZE);
-        pw.st_rwpre[(pnxt.stq_head + k) % STQ_SIZE] = s.rwait;
-        s.rwait = 0;
-        full++;
       }
     }
   }
