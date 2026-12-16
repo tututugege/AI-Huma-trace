@@ -179,6 +179,7 @@ struct DisIssIO {
   struct DisIssReq {
     wire<1> valid = {};
     Uop uop = {};
+    uint8_t sub_iq = 0;  // IQ_MEM target sub-queue: 0 = LD0, 1 = LD1, 2 = STA
   };
 
   DisIssReq req[IQ_NUM][MAX_IQ_DISPATCH_WIDTH] = {};
@@ -187,6 +188,9 @@ struct DisIssIO {
 struct IssDisIO {
 
   wire<IQ_READY_NUM_WIDTH> ready_num[IQ_NUM];
+  wire<IQ_LD_READY_NUM_WIDTH> ready_num_ld0 = 0;
+  wire<IQ_LD_READY_NUM_WIDTH> ready_num_ld1 = 0;
+  wire<IQ_STA_READY_NUM_WIDTH> ready_num_sta = 0;
 
   IssDisIO() {
     for (auto &v : ready_num)

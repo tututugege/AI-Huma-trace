@@ -45,6 +45,7 @@ public:
     int disbuf_cnt = 0;       // 0..DISBUF_SIZE occupancy
     reg<1> busy_table[TAG_NUM];
     reg<1> br_tog = 0;   // alternating cluster toggle for balanced BR / steerable-INT dispatch
+    reg<1> ld_tog = 0;   // alternating tie-break toggle for balanced LD0 / LD1 dispatch when free slots match
   };
   const Regs &q() const { return q_; }
   Regs &q_mut() { return q_; }   // checkpoint restore only

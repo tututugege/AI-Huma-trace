@@ -14,7 +14,7 @@ struct DseCaps {
   int stq = STQ_SIZE;             // STQ entries
   int mshr = DCACHE_MSHR_ENTRIES; // L1D MSHR entries
   int iq_int = IQ_INT_SIZE;       // each INT queue (IQ_INT and IQ_INT1)
-  int iq_mem = CFG_MEM_IQ_SIZE;
+  int iq_mem = IQ_MEM_SIZE;
   int iq_std = CFG_STD_IQ_SIZE;
   int iq_fp = CFG_FP_IQ_SIZE;
 };
@@ -24,7 +24,7 @@ inline DseCaps g_dse;
 inline int dse_iq_cap(int id, int size) {
   switch (id) {
   case IQ_INT: case IQ_INT1: return g_dse.iq_int < size ? g_dse.iq_int : size;
-  case IQ_MEM: return g_dse.iq_mem < size ? g_dse.iq_mem : size;
+  case IQ_MEM: return IQ_MEM_SIZE;  // split IQ_MEM (2x20 LD + 1x24 STA) does not support runtime iq_mem cap override
   case IQ_STD: return g_dse.iq_std < size ? g_dse.iq_std : size;
   case IQ_FP:  return g_dse.iq_fp < size ? g_dse.iq_fp : size;
   default: return size;

@@ -78,6 +78,7 @@ public:
     wire<ROB_IDX_WIDTH> fdiv_rob_idx = 0;
     wire<1> fdiv_rob_flag = 0;
     uint8_t fdiv_spec_mask = 0;
+    reg<1> ld_bgt_tog = 0;  // 1-bit free-running toggle for odd ReplayQueue ld_budget (1 or 3) across IQ_LD0 / IQ_LD1
   };
   const Regs &q() const { return q_; }
   Regs &q_mut() { return q_; }   // checkpoint restore only

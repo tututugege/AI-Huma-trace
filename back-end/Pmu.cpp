@@ -156,7 +156,7 @@ void Pmu::report(uint64_t instructions) {
 
   {
     static const char *const nm[IQ_PMU_NUM] = {"INT", "MEM", "STD", "BR", "FP"};
-    static constexpr int cap[IQ_PMU_NUM] = {IQ_INT_SIZE * 2, CFG_MEM_IQ_SIZE, CFG_STD_IQ_SIZE, 0, CFG_FP_IQ_SIZE};
+    static constexpr int cap[IQ_PMU_NUM] = {IQ_INT_SIZE * 2, IQ_MEM_SIZE, CFG_STD_IQ_SIZE, 0, CFG_FP_IQ_SIZE};
     std::printf("  IQ stall (%% of slots, no-room/width): ");
     for (int q = 0; q < IQ_PMU_NUM; q++)
       std::printf(" %s %.2f/%.2f", nm[q], pct(T(static_cast<PmuEvent>(PMU_SLOT_BE_IQ_SPACE_INT + q))),

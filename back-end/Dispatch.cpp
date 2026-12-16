@@ -40,6 +40,7 @@ void Dispatch::init() {
   for (int &o : ldq_port_owner) o = -1;
   std::memset(q_.busy_table, 0, sizeof(q_.busy_table));
   q_.br_tog = 0;
+  q_.ld_tog = 0;
 }
 
 // The instructions of the stage go to the ROB's input (out.dis2rob.uop, also this cycle's working copy of each slot) with
@@ -125,17 +126,34 @@ void Dispatch::comb_dispatch() {
     for (int k = 0; k < MAX_IQ_DISPATCH_WIDTH; k++) out.dis2iss.req[i][k].valid = false;
   const bool global_flush = in.rob_bcast->flush || in.dec_bcast->mispred || in.rob2dis->stall;
   int usage[IQ_NUM] = {0};
+  int ld0_use = 0, ld1_use = 0, sta_use = 0;
+  const int rdy_ld0 = in.iss2dis->ready_num_ld0;
+  const int rdy_ld1 = in.iss2dis->ready_num_ld1;
+  const int rdy_sta = in.iss2dis->ready_num_sta;
+  // O(1) parallel exact occupancy-balanced LD steering across LD0/LD1 (ZERO cross-lane serial chain):
+  //   - `ld_rank[i]` is the parallel 1-bit popcount of older valid loads (already computed in dispatch_lsu_alloc for LDQ).
+  //   - `rdy_ld1 - rdy_ld0` is a single 5-bit subtractor shared across all 8 lanes.
+  //   - The bank with strictly more free slots absorbs the first min(gap, IQ_LD_ENQ_WIDTH) loads to close bank imbalance
+  //     in 1 cycle; remaining loads alternate across banks (or spill to the other bank once gap >= IQ_LD_ENQ_WIDTH).
+  const bool ld1_more = (rdy_ld1 > rdy_ld0);
+  const bool ld0_more = (rdy_ld0 > rdy_ld1);
+  const int ld_gap = ld1_more ? (rdy_ld1 - rdy_ld0) : (rdy_ld0 - rdy_ld1);
+  const int ld_gap_c = std::min(ld_gap, IQ_LD_ENQ_WIDTH);
   int rob_used = 0;  // ROB entries taken by the older slots of this group
   bool br_par[DECODE_WIDTH] = {};
   bool int_par[DECODE_WIDTH] = {};
+  int ld_rank[DECODE_WIDTH] = {};
   {
     bool bp = false, ip = false;
+    int lr = 0;
     for (int i = 0; i < DECODE_WIDTH; i++) {
       br_par[i] = bp;
       int_par[i] = ip;
+      ld_rank[i] = lr;
       if (q.inst_valid[i]) {
         bp ^= is_br_inst(q.inst_r[i]);
         ip ^= is_int_steer_inst(q.inst_r[i]);
+        lr += static_cast<int>(is_load(q.inst_r[i]));
       }
     }
   }
@@ -159,9 +177,45 @@ void Dispatch::comb_dispatch() {
                                                : ((!static_cast<bool>(q.br_tog)) ^ int_par[i]);
       return route_iq(pkt.kind, pkt.uop.op, to_int1);
     };
-    int lane_use[IQ_NUM] = {0};   // uops of this instruction already counted for each queue (a memory queue can take two: LD + STA of an AMO)
+    int lane_use[IQ_NUM] = {0};   // uops of this instruction already counted for each queue
+    int lane_ld0 = 0, lane_ld1 = 0, lane_sta = 0;
+    uint8_t uop_sub_iq[MAX_UOPS_PER_INST] = {0};
     for (int k = 0; k < cnt && fit_[i]; k++) {
       const int iq = steer_iq(uops[k]);
+      if (iq == IQ_MEM) {
+        if (uops[k].kind == UK_LD) {
+          const int rk = ld_rank[i];
+          int tgt = 0;
+          if (ld1_more) {
+            if (rk < ld_gap_c) tgt = 1;
+            else if (ld_gap_c == IQ_LD_ENQ_WIDTH) tgt = 0;
+            else tgt = ((rk - ld_gap_c) & 1);
+          } else if (ld0_more) {
+            if (rk < ld_gap_c) tgt = 0;
+            else if (ld_gap_c == IQ_LD_ENQ_WIDTH) tgt = 1;
+            else tgt = 1 - ((rk - ld_gap_c) & 1);
+          } else {
+            tgt = static_cast<int>(static_cast<bool>(q.ld_tog) ^ ((rk & 1) != 0));
+          }
+          const int u_sub = (tgt == 0) ? (ld0_use + lane_ld0++) : (ld1_use + lane_ld1++);
+          const int rdy_sub = (tgt == 0) ? rdy_ld0 : rdy_ld1;
+          fit_[i] = (u_sub < IQ_LD_ENQ_WIDTH) && (u_sub < rdy_sub);
+          uop_sub_iq[k] = static_cast<uint8_t>(tgt);
+          if (!fit_[i]) {
+            iq_blk[i] = IQ_MEM;
+            iq_blk_width[i] = (tgt == 0 ? ld0_use : ld1_use) < rdy_sub;
+          }
+        } else {
+          const int u_sta = sta_use + lane_sta++;
+          fit_[i] = (u_sta < IQ_STA_ENQ_WIDTH) && (u_sta < rdy_sta);
+          uop_sub_iq[k] = 2;
+          if (!fit_[i]) {
+            iq_blk[i] = IQ_MEM;
+            iq_blk_width[i] = sta_use < rdy_sta;
+          }
+        }
+        continue;
+      }
       const int u_iq = usage[iq] + lane_use[iq]++;
       fit_[i] = u_iq < GLOBAL_IQ_CONFIG[iq].dispatch_width && u_iq < in.iss2dis->ready_num[iq];
       if (!fit_[i]) {
@@ -180,10 +234,19 @@ void Dispatch::comb_dispatch() {
     u->expect_mask = expect;
     for (int k = 0; k < cnt; k++) {
       const int iq = steer_iq(uops[k]);
+      Assert(usage[iq] < MAX_IQ_DISPATCH_WIDTH && "dis2iss req port overflow");
       out.dis2iss.req[iq][usage[iq]].valid = true;
       out.dis2iss.req[iq][usage[iq]].uop = uops[k].uop;
+      out.dis2iss.req[iq][usage[iq]].sub_iq = (iq == IQ_MEM) ? uop_sub_iq[k] : 0;
       usage[iq]++;
+      if (iq == IQ_MEM) {
+        if (uop_sub_iq[k] == 0) ld0_use++;
+        else if (uop_sub_iq[k] == 1) ld1_use++;
+        else sta_use++;
+      }
     }
+    Assert(ld0_use <= IQ_LD_ENQ_WIDTH && ld1_use <= IQ_LD_ENQ_WIDTH && sta_use <= IQ_STA_ENQ_WIDTH &&
+           "split IQ_MEM enqueue width exceeded");
     if (type == AMO || type == WFI) stalled = true;  // exclusive issue slot
   }
   out.dis2ren.ready = (DISBUF_SIZE - q.disbuf_cnt) >= DECODE_WIDTH;
@@ -222,11 +285,12 @@ void Dispatch::seq() {
     if (in.iss_awake->wake[k].valid) d.busy_table[in.iss_awake->wake[k].preg] = false;
     if (distr_on() && in.iss_awake->wake[k].valid && in.iss_awake->wake[k].preg == 123) std::fprintf(stderr, "DISTR %llu WAKE123 ch=%d\n", (unsigned long long)g_dbg_cycle, k);
   }
-  bool fired_br_par = false, fired_int_par = false;
+  bool fired_br_par = false, fired_int_par = false, fired_ld_par = false;
   for (int i = 0; i < DECODE_WIDTH; i++) {
     if (out.dis2rob.dis_fire[i]) {
       fired_br_par ^= is_br_inst(d.inst_r[i]);
       fired_int_par ^= is_int_steer_inst(d.inst_r[i]);
+      fired_ld_par ^= is_load(d.inst_r[i]);
     }
     if (out.dis2rob.dis_fire[i] && d.inst_r[i].dest_en && !is_eliminated_move(d.inst_r[i]))
       d.busy_table[d.inst_r[i]->dest_preg] = true;
@@ -234,6 +298,7 @@ void Dispatch::seq() {
       std::fprintf(stderr, "DISTR %llu SET123 lane=%d rob=%d pc=%llx elim=%d\n", (unsigned long long)g_dbg_cycle, i, (int)d.inst_r[i]->rob_idx, (unsigned long long)d.inst_r[i]->dbg.pc, (int)is_eliminated_move(d.inst_r[i]));
   }
   d.br_tog = static_cast<bool>(d.br_tog) ^ (fired_br_par || fired_int_par);
+  d.ld_tog = static_cast<bool>(d.ld_tog) ^ fired_ld_par;
   const bool kill = in.rob_bcast->flush || in.dec_bcast->mispred;
   // 16-entry ring DisBuf (head_q/tail_q/cnt_q): 0 extra latency, pure FF dis2ren.ready, hole-free head window.
   // Every entry in DisBuf is strictly younger than any branch in ROB/EXU, so kill (flush_all || flush_br) clears all.
