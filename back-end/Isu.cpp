@@ -39,6 +39,7 @@ void Isu::clear_wake_state() {
   q_.fdiv_rob_idx = 0;
   q_.fdiv_rob_flag = 0;
   q_.fdiv_spec_mask = 0;
+  q_.ld_bgt_tog = 0;
 }
 
 extern uint64_t g_dbg_cycle;
@@ -116,18 +117,27 @@ int Isu::get_latency(UopType uop, wire<7> func7, bool word) {
 void Isu::ready() {
   begin_cycle();   // the first phase of the cycle: default outputs
   for (int i = 0; i < IQ_NUM; i++) out.iss2dis.ready_num[i] = iqs[i].out.free_slots;
+  out.iss2dis.ready_num_ld0 = iqs[IQ_MEM].out.ld0_free_slots;
+  out.iss2dis.ready_num_ld1 = iqs[IQ_MEM].out.ld1_free_slots;
+  out.iss2dis.ready_num_sta = iqs[IQ_MEM].out.sta_free_slots;
 }
 
 // Dispatch requests enter their queue, with this cycle's wakeups applied first (a readable source must not enter busy).
 void Isu::enq() {
   for (int i = 0; i < IQ_NUM; i++) {
     auto &q = iqs[i];
-    const int width = configs[i].dispatch_width;
+    const int width = (i == IQ_MEM) ? MAX_IQ_DISPATCH_WIDTH : configs[i].dispatch_width;
+    int mem_sub_cnt[3] = {0, 0, 0};
     for (int w = 0; w < width; w++) {
       auto &slot = q.in.enq_reqs[w];
       slot.valid = false;  // the payload is only read when valid
       if (!in.dis2iss->req[i][w].valid) continue;
       slot.uop = in.dis2iss->req[i][w].uop;
+      slot.sub_iq = in.dis2iss->req[i][w].sub_iq;
+      if (i == IQ_MEM) {
+        Assert(slot.sub_iq < 3 && "invalid IQ_MEM sub_iq");
+        mem_sub_cnt[slot.sub_iq]++;
+      }
       apply_wakeup_to_uop(slot.uop);
       slot.spec_t1 = 0;
       slot.src_byp = 0;
@@ -162,6 +172,10 @@ void Isu::enq() {
       }
       if (isutr_on() && slot.uop->rob_idx == 14) std::fprintf(stderr, "ISUTR %llu ENQ q=%d op=%d rob=%d src1=%d(en%d busy%d) src2=%d(en%d busy%d) dest=%d\n", (unsigned long long)g_dbg_cycle, i, (int)slot.uop.op, (int)slot.uop->rob_idx, (int)slot.uop->src1_preg, (int)slot.uop->src1_en, (int)slot.uop.src1_busy, (int)slot.uop->src2_preg, (int)slot.uop->src2_en, (int)slot.uop.src2_busy, (int)slot.uop->dest_preg);
       slot.valid = true;
+    }
+    if (i == IQ_MEM) {
+      Assert(mem_sub_cnt[0] <= IQ_LD_ENQ_WIDTH && mem_sub_cnt[1] <= IQ_LD_ENQ_WIDTH &&
+             mem_sub_cnt[2] <= IQ_STA_ENQ_WIDTH && "IQ_MEM sub-queue enqueue width exceeded");
     }
   }
 }
@@ -240,8 +254,16 @@ void Isu::issue() {
     q.set_cancel(cn_pregs, n_cn, cn_port_mask, rf_cn);
     if (qi == IQ_MEM) {
       const int demand = in.lsu_awake->rq_active + in.exe2iss->inflight_loads;
-      q.in.ld_budget = std::max(0, std::min(LSU_LDU_COUNT, (LSU_RQ_SIZE - 1) - demand));
-      q.in.ld_head_bypass = (demand < LSU_RQ_SIZE) && static_cast<bool>(in.rob_bcast->head_incomplete_valid);
+      const int ld_bgt = std::max(0, std::min(LSU_LDU_COUNT, (LSU_RQ_SIZE - 1) - demand));
+      // Pre-select static per-bank split purely from registered ld_budget + 1-bit registered toggle
+      // (ZERO cross-bank combinational dependency after select):
+      //   4 -> (2,2), 3 -> (2,1)/(1,2), 2 -> (1,1), 1 -> (1,0)/(0,1), 0 -> (0,0) + ld_head_bypass.
+      const int hi_bgt = (ld_bgt + 1) >> 1;
+      const int lo_bgt = ld_bgt >> 1;
+      q.in.ld_budget = ld_bgt;
+      q.in.ld0_budget = q_.ld_bgt_tog ? lo_bgt : hi_bgt;
+      q.in.ld1_budget = q_.ld_bgt_tog ? hi_bgt : lo_bgt;
+      q.in.ld_head_bypass = (ld_bgt == 0) && (demand < LSU_RQ_SIZE) && static_cast<bool>(in.rob_bcast->head_incomplete_valid);
       q.in.ld_head_rob_idx = in.rob_bcast->head_incomplete_rob_idx;
     }
     q.in.issue_block = in.rob_bcast->flush || in.dec_bcast->mispred;
@@ -267,6 +289,7 @@ void Isu::issue() {
 // and uops issued this cycle with a multi-cycle latency or unverified L1-spec wakeup enter tracking (q: the registers of this cycle).
 void Isu::calc_latency_next(const Regs &q) {
   Regs &d = q_;   // updated in place
+  d.ld_bgt_tog = !static_cast<bool>(q.ld_bgt_tog);
   uint8_t cn_port_mask = 0;
   for (int p = 0; p < LSU_LOAD_WB_WIDTH; p++)
     if (in.lsu_awake->cancel[p].valid) cn_port_mask |= static_cast<uint8_t>(1u << p);

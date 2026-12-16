@@ -384,16 +384,27 @@ constexpr uint64_t OP_MASK_FPQ = OP_MASK_FMA | OP_MASK_FMISC | OP_MASK_FDIV;   /
 #ifndef CFG_STD_PORTS
 #define CFG_STD_PORTS 2
 #endif
-// One memory issue queue for the loads and the store addresses: one slot array of CFG_MEM_IQ_SIZE entries shared by both, served by the
-// load and the STA issue ports (the load ports pick the oldest ready load, the STA ports the oldest ready store address, each port its own).
-#ifndef CFG_MEM_IQ_SIZE
-#define CFG_MEM_IQ_SIZE 64
-#endif
-constexpr int IQ_MEM_ENQ_WIDTH = 6;
+// Split memory issue queue: IQ_LD_BANKS x IQ_LD_SIZE load banks + 1 x IQ_STA_SIZE store-address queue (64 slots total).
+//   IQ_LD0 [0 .. IQ_LD_SIZE-1]                            -> AGU 0 (LD-only), AGU 2 (shared LD>STA)
+//   IQ_LD1 [IQ_LD_SIZE .. 2*IQ_LD_SIZE-1]                 -> AGU 1 (LD-only), AGU 3 (shared LD>STA)
+//   IQ_STA [2*IQ_LD_SIZE .. 2*IQ_LD_SIZE+IQ_STA_SIZE-1]   -> AGU 4 (STA-only), AGU 3 / AGU 2 (shared when free)
+constexpr int IQ_LD_BANKS = 2;
+constexpr int IQ_LD_SIZE = 20;
+constexpr int IQ_STA_SIZE = 24;
+constexpr int IQ_LD_ENQ_WIDTH = 4;
+constexpr int IQ_STA_ENQ_WIDTH = 4;
+constexpr int IQ_MEM_ENQ_WIDTH = 6;   // total load dispatch width per cycle (matches LDQ_ACTIVE = 6)
+constexpr int IQ_MEM_SIZE = IQ_LD_BANKS * IQ_LD_SIZE + IQ_STA_SIZE;
+static_assert(IQ_LD_BANKS == 2, "split IQ_MEM expects 2 load banks");
+static_assert(IQ_LD_SIZE > 0 && IQ_STA_SIZE > 0, "split IQ_MEM sizes must be positive");
+static_assert(IQ_LD_ENQ_WIDTH > 0 && IQ_LD_ENQ_WIDTH <= DECODE_WIDTH, "IQ_LD_ENQ_WIDTH must be in 1..DECODE_WIDTH");
+static_assert(IQ_STA_ENQ_WIDTH > 0 && IQ_STA_ENQ_WIDTH <= DECODE_WIDTH, "IQ_STA_ENQ_WIDTH must be in 1..DECODE_WIDTH");
 #ifndef CFG_LSU_AGU_SHARED
 #define CFG_LSU_AGU_SHARED 2
 #endif
 constexpr int LSU_AGU_SHARED = CFG_LSU_AGU_SHARED;
+static_assert(CFG_LD_PORTS == 4 && CFG_STA_PORTS == 3 && LSU_AGU_SHARED == 2,
+              "split IQ_MEM AGU port wiring expects 4 LD + 3 STA with 2 shared AGUs");
 #ifndef CFG_STD_IQ_SIZE
 #define CFG_STD_IQ_SIZE 24
 #endif
@@ -673,7 +684,7 @@ constexpr int TOTAL_FU_COUNT = calculate_total_fu_count();
 constexpr IQStaticConfig GLOBAL_IQ_CONFIG[] = {
     {IQ_INT, IQ_INT_SIZE, IQ_INT_ENQ_WIDTH,
      OP_MASK_ALU | OP_MASK_MUL | OP_MASK_DIV | OP_MASK_CSR | OP_MASK_BR, IQ_ALU_PORT_BASE, 3, 0x13},   // ports 0, 1, 4
-    {IQ_MEM, CFG_MEM_IQ_SIZE, IQ_MEM_ENQ_WIDTH, OP_MASK_LD | OP_MASK_STA, IQ_AGU_PORT_BASE,
+    {IQ_MEM, IQ_MEM_SIZE, IQ_MEM_ENQ_WIDTH, OP_MASK_LD | OP_MASK_STA, IQ_AGU_PORT_BASE,
      LSU_AGU_COUNT},
     {IQ_STD, CFG_STD_IQ_SIZE, CFG_STD_IQ_ENQ_WIDTH, OP_MASK_STD, IQ_STD_PORT_BASE,
      count_ports_with_mask(OP_MASK_STD)},
@@ -701,6 +712,8 @@ constexpr int calculate_max_iq_size() {
 
 constexpr int MAX_IQ_SIZE = calculate_max_iq_size();
 constexpr int IQ_READY_NUM_WIDTH = bit_width_for_count(MAX_IQ_SIZE + 1);
+constexpr int IQ_LD_READY_NUM_WIDTH = bit_width_for_count(IQ_LD_SIZE + 1);
+constexpr int IQ_STA_READY_NUM_WIDTH = bit_width_for_count(IQ_STA_SIZE + 1);
 
 
 constexpr int LSU_REPLAY_WAIT_CYCLES = 4;
@@ -833,7 +846,6 @@ constexpr uint32_t SIM_CACHE_ADDR_2_MIN = 0x80000000;  // up to the end of the 3
 // ---- RTL-only parameters --------------------------------------------------------------------------------------------
 // Exported to the RTL by rtl/harness/tools/gen_cfg_pkg.py (rtl/common/ttg_cfg_pkg.sv); the model does not read them.
 constexpr int XLEN_BITS = XLEN;
-constexpr int IQ_MEM_SIZE = CFG_MEM_IQ_SIZE;
 constexpr int IQ_STD_SIZE = CFG_STD_IQ_SIZE;
 constexpr int LSU_LOAD_WINDOW_WIDTH = LSU_LDU_COUNT * 5;
 constexpr int LSU_STORE_WINDOW_WIDTH = LSU_STA_COUNT * 5;

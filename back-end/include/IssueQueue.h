@@ -42,6 +42,7 @@ struct IqStoredEntry {
   uint8_t spec_t1 = 0;  // 4-bit L1-spec load port mask for uops woken this cycle / eligible to enter RR next cycle
   uint8_t src_byp = 0;  // bit0: s1_exu, bit1: s2_exu, bit2: s1_lsu, bit3: s2_lsu (1-cycle auto-clear, matches RTL)
   bool rf_park = false; // set on grant: true if uop may perform an INT PRF bank read in RR
+  uint8_t sub_iq = 0;   // IQ_MEM target sub-queue: 0 = LD0, 1 = LD1, 2 = STA
 };
 
 struct IssueQueueIn {
@@ -62,12 +63,17 @@ struct IssueQueueIn {
   std::function<bool(const Uop &, int)> presel_ok;
   std::function<void(int why, bool lost)> on_refuse;   // statistics: a selected grant was refused (why: GateRefuse)
   int ld_budget = LSU_LDU_COUNT;       // max normal loads IQ_MEM may issue this cycle (ReplayQueue credit)
+  int ld0_budget = 2;                  // pre-select ReplayQueue credit slice for IQ_LD0 (0..2)
+  int ld1_budget = 2;                  // pre-select ReplayQueue credit slice for IQ_LD1 (0..2)
   bool ld_head_bypass = false;         // allow 1 emergency load matching head_incomplete_rob_idx
   uint32_t ld_head_rob_idx = 0;
 };
 
 struct IssueQueueOut {
   wire<IQ_READY_NUM_WIDTH> free_slots = 0;
+  wire<IQ_LD_READY_NUM_WIDTH> ld0_free_slots = 0;
+  wire<IQ_LD_READY_NUM_WIDTH> ld1_free_slots = 0;
+  wire<IQ_STA_READY_NUM_WIDTH> sta_free_slots = 0;
   IqStoredEntry issue_grants[ISSUE_WIDTH];
 };
 
@@ -99,6 +105,9 @@ private:
     std::vector<uint8_t> src_byp;  // bit0: s1_exu, bit1: s2_exu, bit2: s1_lsu, bit3: s2_lsu
     std::vector<uint8_t> rf_rr;    // 0 = none, (phys_port + 1) = parked awaiting RR-stage PRF bank arb verdict
     int count = 0;
+    int ld0_count = 0;             // IQ_MEM physical sub-queue IQ_LD0 [0..IQ_LD_SIZE-1] occupancy
+    int ld1_count = 0;             // IQ_MEM physical sub-queue IQ_LD1 [IQ_LD_SIZE..2*IQ_LD_SIZE-1] occupancy
+    int sta_count = 0;             // IQ_MEM physical sub-queue IQ_STA [2*IQ_LD_SIZE..IQ_MEM_SIZE-1] occupancy
     // Wakeup Matrix: [Physical Register] -> Bitmask of IQ slots
     std::vector<uint64_t> wake_matrix_src1;
     std::vector<uint64_t> wake_matrix_src2;
@@ -157,6 +166,9 @@ public:
     ready_bits.assign((size + 63) / 64, 0);
     d_vmask.assign((size + 63) / 64, 0);
     q_.count = 0;
+    q_.ld0_count = 0;
+    q_.ld1_count = 0;
+    q_.sta_count = 0;
     wake_words_per_row = (size + 63) / 64;
 
     // Initialize segmented wakeup matrices:
@@ -167,13 +179,39 @@ public:
       q_.wake_matrix_src3.resize(TAG_NUM * wake_words_per_row, 0);
     }
 
-    in.enq_reqs.resize(dispatch_width);
+    in.enq_reqs.resize(std::max(dispatch_width, MAX_IQ_DISPATCH_WIDTH));
   }
+
+  static constexpr int kSplitLd0Base = 0;
+  static constexpr int kSplitLd0Size = IQ_LD_SIZE;
+  static constexpr int kSplitLd1Base = IQ_LD_SIZE;
+  static constexpr int kSplitLd1Size = IQ_LD_SIZE;
+  static constexpr int kSplitStaBase = IQ_LD_BANKS * IQ_LD_SIZE;
+  static constexpr int kSplitStaSize = IQ_STA_SIZE;
+  static_assert(kSplitStaBase + kSplitStaSize == IQ_MEM_SIZE, "IQ_MEM split sub-queue layout mismatch");
 
   void comb_begin() {
     const Regs &q = q_;
-    const int eff_cnt = std::min(size, q.count + grant_free_prev_);
-    out.free_slots = dse_free(dse_iq_cap(id_, size), eff_cnt);
+    if (id_ == IQ_MEM) {
+      Assert(g_dse.iq_mem == IQ_MEM_SIZE && "runtime iq_mem DSE cap unsupported on split IQ_MEM");
+      Assert(q.ld0_count >= 0 && q.ld0_count <= kSplitLd0Size && "IQ_LD0 count out of range");
+      Assert(q.ld1_count >= 0 && q.ld1_count <= kSplitLd1Size && "IQ_LD1 count out of range");
+      Assert(q.sta_count >= 0 && q.sta_count <= kSplitStaSize && "IQ_STA count out of range");
+      Assert(q.ld0_count + q.ld1_count + q.sta_count == q.count && "IQ_MEM split count mismatch");
+      const int eff_ld0 = std::min(kSplitLd0Size, q.ld0_count + ld0_grant_free_prev_);
+      const int eff_ld1 = std::min(kSplitLd1Size, q.ld1_count + ld1_grant_free_prev_);
+      const int eff_sta = std::min(kSplitStaSize, q.sta_count + sta_grant_free_prev_);
+      out.ld0_free_slots = dse_free(kSplitLd0Size, eff_ld0);
+      out.ld1_free_slots = dse_free(kSplitLd1Size, eff_ld1);
+      out.sta_free_slots = dse_free(kSplitStaSize, eff_sta);
+      out.free_slots = out.ld0_free_slots + out.ld1_free_slots + out.sta_free_slots;
+    } else {
+      const int eff_cnt = std::min(size, q.count + grant_free_prev_);
+      out.free_slots = dse_free(dse_iq_cap(id_, size), eff_cnt);
+      out.ld0_free_slots = 0;
+      out.ld1_free_slots = 0;
+      out.sta_free_slots = 0;
+    }
     // (the wake-up inputs, the enqueue requests and the FU ready masks are written by the Isu phases every cycle before they are read)
     in.issue_block = 0;
     in.flush_all = 0;
@@ -324,8 +362,68 @@ public:
   }
 
 private:
+  void dec_split_count(int idx, bool grant_free) {
+    if (id_ != IQ_MEM) return;
+    if (idx < kSplitLd1Base) {
+      q_.ld0_count--;
+      Assert(q_.ld0_count >= 0 && "IQ_LD0 count underflow");
+      if (grant_free) ld0_grant_free_prev_++;
+    } else if (idx < kSplitStaBase) {
+      q_.ld1_count--;
+      Assert(q_.ld1_count >= 0 && "IQ_LD1 count underflow");
+      if (grant_free) ld1_grant_free_prev_++;
+    } else {
+      q_.sta_count--;
+      Assert(q_.sta_count >= 0 && "IQ_STA count underflow");
+      if (grant_free) sta_grant_free_prev_++;
+    }
+  }
+
   // enqueue (returns the number enqueued)
   int enqueue(const IqStoredEntry &inst) {
+    if (id_ == IQ_MEM) {
+      int lo = 0, hi = 0;
+      if (inst.sub_iq == 0) {
+        Assert(inst.uop.op == UOP_LOAD && "non-LOAD routed to IQ_LD0");
+        lo = kSplitLd0Base;
+        hi = kSplitLd0Base + kSplitLd0Size;
+        if (q_.ld0_count >= kSplitLd0Size) return 0;
+      } else if (inst.sub_iq == 1) {
+        Assert(inst.uop.op == UOP_LOAD && "non-LOAD routed to IQ_LD1");
+        lo = kSplitLd1Base;
+        hi = kSplitLd1Base + kSplitLd1Size;
+        if (q_.ld1_count >= kSplitLd1Size) return 0;
+      } else {
+        Assert(inst.sub_iq == 2 && inst.uop.op == UOP_STA && "non-STA routed to IQ_STA");
+        lo = kSplitStaBase;
+        hi = kSplitStaBase + kSplitStaSize;
+        if (q_.sta_count >= kSplitStaSize) return 0;
+      }
+      for (int i = lo; i < hi; i++) {
+        const size_t w = static_cast<size_t>(i >> 6);
+        const uint64_t bit = 1ull << (i & 63);
+        if ((alloc_mask_[w] | d_vmask[w]) & bit) continue;
+#ifndef IQ_NEG_CONTROL
+        mark_slot(i);
+#endif
+        q_.entry[i] = inst;
+        q_.entry[i].valid = true;
+        q_.spec_t1[i] = inst.spec_t1;
+        q_.spec_rr[i] = 0;
+        q_.src_byp[i] = inst.src_byp;
+        q_.rf_rr[i] = 0;
+        if (inst.spec_t1) has_spec_t1_ = true;
+        if (inst.src_byp) has_src_byp_ = true;
+        d_vmask[w] |= bit;
+        set_dep_bits_for_slot(q_.entry[i], i);
+        q_.count++;
+        if (inst.sub_iq == 0) q_.ld0_count++;
+        else if (inst.sub_iq == 1) q_.ld1_count++;
+        else q_.sta_count++;
+        return 1;
+      }
+      return 0;
+    }
     const int cap = dse_iq_cap(id_, size);
     if (q_.count >= cap)
       return 0;
@@ -369,6 +467,7 @@ private:
         d_vmask[w] &= ~(1ull << (i & 63));
         mark_slot(i);
         q_.count--;
+        dec_split_count(i, false);
       }
   }
 
@@ -387,6 +486,9 @@ private:
     entry_dirty = true;
     entry_all_dirty = true;
     q_.count = 0;
+    q_.ld0_count = 0;
+    q_.ld1_count = 0;
+    q_.sta_count = 0;
     
     // Clear Wakeup Matrices
     std::fill(q_.wake_matrix_src1.begin(), q_.wake_matrix_src1.end(), 0);
@@ -400,10 +502,16 @@ private:
     bool rf_park;
   };
   int grant_free_prev_ = 0;
+  int ld0_grant_free_prev_ = 0;
+  int ld1_grant_free_prev_ = 0;
+  int sta_grant_free_prev_ = 0;
 
   // apply the issue selection (remove non-parked picks; park L1-spec and/or RF-bank-read picks in RR for 1-cycle cancel confirmation)
   void commit_issue(const std::vector<CommittedPick> &picks) {
     grant_free_prev_ = 0;
+    ld0_grant_free_prev_ = 0;
+    ld1_grant_free_prev_ = 0;
+    sta_grant_free_prev_ = 0;
     for (const auto &pk : picks) {
       const int idx = pk.idx;
       if (!q_.entry[idx].valid) continue;
@@ -426,6 +534,7 @@ private:
         mark_slot(idx);
         q_.count--;
         grant_free_prev_++;
+        dec_split_count(idx, true);
       }
     }
   }
@@ -454,6 +563,7 @@ public:
             d_vmask[w] &= ~(1ull << (idx & 63));
             mark_slot(idx);
             q_.count--;
+            dec_split_count(idx, false);
           } else {
             q_.spec_rr[idx] = 0;
             q_.rf_rr[idx] = 0;
@@ -485,8 +595,19 @@ public:
       const int success = enqueue(req);
       Assert(success && "issue queue overflow: dispatch logic error");
     }
-    if (in.flush_all) { flush_all(); grant_free_prev_ = 0; }
-    else if (in.flush_br) { flush_br(); grant_free_prev_ = 0; }
+    if (in.flush_all) {
+      flush_all();
+      grant_free_prev_ = ld0_grant_free_prev_ = ld1_grant_free_prev_ = sta_grant_free_prev_ = 0;
+    } else if (in.flush_br) {
+      flush_br();
+      grant_free_prev_ = ld0_grant_free_prev_ = ld1_grant_free_prev_ = sta_grant_free_prev_ = 0;
+    }
+    if (id_ == IQ_MEM) {
+      Assert(q_.ld0_count >= 0 && q_.ld0_count <= kSplitLd0Size && "IQ_LD0 count out of range");
+      Assert(q_.ld1_count >= 0 && q_.ld1_count <= kSplitLd1Size && "IQ_LD1 count out of range");
+      Assert(q_.sta_count >= 0 && q_.sta_count <= kSplitStaSize && "IQ_STA count out of range");
+      Assert(q_.ld0_count + q_.ld1_count + q_.sta_count == q_.count && "IQ_MEM split count mismatch");
+    }
     if (entry_dirty) {
       if (entry_all_dirty) {
         for (int i = 0; i < size; i++) refresh_ready(i);
@@ -548,9 +669,9 @@ private:
     // 2. Port-centric scheduling: ready_indices is already sorted by slot index (lowest first).
     inst_issued.assign(size, 0);
     if (id_ == IQ_MEM) {
-      // IQ_MEM (5 physical AGUs: NL load-only, NM shared load>STA, NS STA-only): pick oldest + remaining lowest-slot Loads and STAs.
-      std::vector<int> by_age = ready_indices;
-      std::sort(by_age.begin(), by_age.end(), [&](int lhs, int rhs) {
+      // Physical split: IQ_LD0(20) [0..19] + IQ_LD1(20) [20..39] + IQ_STA(24) [40..63].
+      // Each sub-IQ runs 100% parallel O = oldest, L = first_low, H = first_high, p1 = (O == L) ? H : L (0% collision for >=2 ready).
+      auto is_older_slot = [&](int lhs, int rhs) -> bool {
         const auto &a = q_.entry[lhs].uop;
         const auto &b = q_.entry[rhs].uop;
         if (a->rob_flag == b->rob_flag) {
@@ -559,56 +680,117 @@ private:
           if (a->rob_idx != b->rob_idx) return a->rob_idx > b->rob_idx;
         }
         return lhs < rhs;
-      });
-      auto pick_kind = [&](UopType target, int cap) {
-        std::vector<int> picks;
-        int oldest = -1;
-        for (int idx : by_age)
-          if (q_.entry[idx].uop.op == target) { oldest = idx; picks.push_back(idx); break; }
-        for (int idx : ready_indices) {
-          if ((int)picks.size() >= cap) break;
-          if (idx != oldest && q_.entry[idx].uop.op == target) picks.push_back(idx);
-        }
-        return picks;
       };
-      std::vector<int> ld_picks;
-      if (in.ld_budget > 0) {
-        ld_picks = pick_kind(UOP_LOAD, std::min(LSU_LDU_COUNT, in.ld_budget));
-      } else if (in.ld_head_bypass) {
+      auto pick_2p = [&](int lo, int hi, UopType kind, int &p0, int &p1) {
+        int o = -1, l = -1, h = -1;
         for (int idx : ready_indices) {
-          if (q_.entry[idx].uop.op == UOP_LOAD && q_.entry[idx].uop->rob_idx == in.ld_head_rob_idx) {
-            ld_picks.push_back(idx);
-            break;
-          }
+          if (idx < lo || idx >= hi) continue;
+          Assert(q_.entry[idx].uop.op == kind && "unexpected uop kind in split IQ_MEM sub-queue");
+          if (l < 0) l = idx;
+          h = idx;
+          if (o < 0 || is_older_slot(idx, o)) o = idx;
         }
-      }
-      const std::vector<int> sta_picks = pick_kind(UOP_STA, LSU_STA_COUNT);
+        p0 = o;
+        p1 = (o >= 0 && o == l) ? ((h >= 0 && h != o) ? h : -1) : l;
+        Assert(!(p0 >= 0 && p1 >= 0 && p0 == p1) && "split IQ_MEM p0/p1 collision");
+      };
+      int ld0_a = -1, ld0_b = -1, ld1_a = -1, ld1_b = -1, sta0 = -1, sta1 = -1;
+      pick_2p(kSplitLd0Base, kSplitLd0Base + kSplitLd0Size, UOP_LOAD, ld0_a, ld0_b);
+      pick_2p(kSplitLd1Base, kSplitLd1Base + kSplitLd1Size, UOP_LOAD, ld1_a, ld1_b);
+      pick_2p(kSplitStaBase, kSplitStaBase + kSplitStaSize, UOP_STA, sta0, sta1);
+
       uint32_t agu_used = 0;
-      for (size_t k = 0; k < ld_picks.size(); k++) {
-        const int ap = agu::ld_port(static_cast<int>(k));
+      int ld_issued_n = 0;
+      auto emit_agu = [&](int idx, int ap) -> bool {
+        if (idx < 0) return false;
+        Assert(ap >= 0 && ap < LSU_AGU_COUNT && "AGU port out of range");
+        Assert(!(agu_used & (1u << ap)) && "AGU physical port collision");
+        Assert(!inst_issued[idx] && "duplicate IQ_MEM slot issue");
         const int phys = IQ_AGU_PORT_BASE + ap;
-        if (!in.presel_ok || in.presel_ok(q_.entry[ld_picks[k]].uop, phys)) {
-          result.push_back({ld_picks[k], phys});
-          inst_issued[ld_picks[k]] = 1;
-          agu_used |= 1u << ap;
+        if (in.presel_ok && !in.presel_ok(q_.entry[idx].uop, phys)) return false;
+        result.push_back({idx, phys});
+        inst_issued[idx] = 1;
+        agu_used |= 1u << ap;
+        return true;
+      };
+
+      // ReplayQueue admission control: purely pre-select per-bank budgets (ld0_budget + ld1_budget == ld_budget),
+      // ZERO cross-bank combinational serial dependency!
+      // Direct fixed port wiring: LD0 -> AGU 0 (LD-only) & AGU 2 (shared); LD1 -> AGU 1 (LD-only) & AGU 3 (shared).
+      Assert(in.ld0_budget + in.ld1_budget == in.ld_budget && "ld0_budget + ld1_budget != ld_budget");
+      if (in.ld_budget > 0) {
+        if (in.ld0_budget >= 1 && emit_agu(ld0_a, agu::ld_port(0))) ld_issued_n++;
+        if (in.ld1_budget >= 1 && emit_agu(ld1_a, agu::ld_port(1))) ld_issued_n++;
+        if (in.ld0_budget >= 2 && emit_agu(ld0_b, agu::ld_port(2))) ld_issued_n++;
+        if (in.ld1_budget >= 2 && emit_agu(ld1_b, agu::ld_port(3))) ld_issued_n++;
+        Assert(ld_issued_n <= in.ld_budget && "IQ_MEM load budget exceeded");
+      } else if (in.ld_head_bypass) {
+        // Emergency bypass when ReplayQueue has 1 reserved slot left: each bank checks its own 20 entries locally
+        // and issues directly on its own dedicated LD-only AGU (LD0 -> AGU 0, LD1 -> AGU 1; zero cross-bank payload mux).
+        int bp0 = -1, bp1 = -1;
+        for (int idx : ready_indices) {
+          if (idx >= kSplitStaBase) break;
+          if (q_.entry[idx].uop->rob_idx != in.ld_head_rob_idx) continue;
+          if (idx < kSplitLd1Base) { if (bp0 < 0) bp0 = idx; }
+          else { if (bp1 < 0) bp1 = idx; }
         }
+        Assert(!(bp0 >= 0 && bp1 >= 0) && "duplicate head_incomplete load across IQ_LD0 and IQ_LD1");
+        if (bp0 >= 0 && emit_agu(bp0, agu::ld_port(0))) ld_issued_n++;
+        if (bp1 >= 0 && emit_agu(bp1, agu::ld_port(1))) ld_issued_n++;
+        Assert(ld_issued_n <= 1 && "ld_head_bypass issued >1 load");
       }
-      for (size_t k = 0; k < sta_picks.size(); k++) {
-        const int ap = agu::st_port(static_cast<int>(k));
-        if (agu_used >> ap & 1) continue;
-        const int phys = IQ_AGU_PORT_BASE + ap;
-        if (!in.presel_ok || in.presel_ok(q_.entry[sta_picks[k]].uop, phys)) {
-          result.push_back({sta_picks[k], phys});
-          inst_issued[sta_picks[k]] = 1;
-          agu_used |= 1u << ap;
-        }
+
+      // IQ_STA -> AGU 4 (STA-only) for sta0, and free shared AGU (AGU 3 preferred, else AGU 2) for sta1.
+      emit_agu(sta0, agu::st_port(0));
+      if (sta1 >= 0) {
+        const int sh3 = agu::st_port(1);  // AGU 3 (shared with LD1.p1)
+        const int sh2 = agu::st_port(2);  // AGU 2 (shared with LD0.p1)
+        if (!(agu_used & (1u << sh3))) emit_agu(sta1, sh3);
+        else if (!(agu_used & (1u << sh2))) emit_agu(sta1, sh2);
       }
       return result;
     }
 
-    bool std0_amo_s1 = false;
+    if (id_ == IQ_STD) {
+      // IQ_STD(24): pure parallel dual-ended select (p0 = low->high, p1 = high->low, 1-gate collision/AMO-src1 kill).
+      // Preserves PORT_NO_AMO on STD1 (via port_uop_allowed) and 19R PRF budget (STD0 AMO src1 borrows STD1's INT read port).
+      int p0 = -1, p1 = -1;
+      if (num_ports >= 1) {
+        for (int idx : ready_indices) {
+          const uint64_t op_bit = 1ULL << static_cast<uint32_t>(q_.entry[idx].uop.op);
+          if (!(ports[0].capability_mask & op_bit)) continue;
+          if (!port_uop_allowed(ports[0].port_idx, q_.entry[idx].uop)) continue;
+          if (in.presel_ok && !in.presel_ok(q_.entry[idx].uop, ports[0].port_idx)) continue;
+          p0 = idx;
+          break;
+        }
+      }
+      if (num_ports >= 2) {
+        for (auto it = ready_indices.rbegin(); it != ready_indices.rend(); ++it) {
+          const int idx = *it;
+          const uint64_t op_bit = 1ULL << static_cast<uint32_t>(q_.entry[idx].uop.op);
+          if (!(ports[1].capability_mask & op_bit)) continue;
+          if (!port_uop_allowed(ports[1].port_idx, q_.entry[idx].uop)) continue;
+          if (in.presel_ok && !in.presel_ok(q_.entry[idx].uop, ports[1].port_idx)) continue;
+          p1 = idx;
+          break;
+        }
+      }
+      if (p1 >= 0 && (p1 == p0 || (p0 >= 0 && q_.entry[p0].uop->src1_en))) p1 = -1;
+      Assert(!(p0 >= 0 && p1 >= 0 && p0 == p1) && "IQ_STD dual-ended collision");
+      Assert(!(p0 >= 0 && p1 >= 0 && q_.entry[p0].uop->src1_en) && "IQ_STD AMO src1 port violation");
+      if (p0 >= 0) {
+        result.push_back({p0, ports[0].port_idx});
+        inst_issued[p0] = 1;
+      }
+      if (p1 >= 0) {
+        result.push_back({p1, ports[1].port_idx});
+        inst_issued[p1] = 1;
+      }
+      return result;
+    }
+
     for (int p = 0; p < num_ports; p++) {
-      if (id_ == IQ_STD && p > 0 && std0_amo_s1) continue;  // STD0 AMO src1 borrows STD1's INT read port
       const bool port_has_br = (ports[p].capability_mask & OP_MASK_BR) != 0;
       if (port_has_br) {
         // BR-capable INT ports (Port 4/5): oldest ready branch/jump first (matches 32-entry age matrix), fallback to lowest-slot ALU.
@@ -655,7 +837,6 @@ private:
             (!in.presel_ok || in.presel_ok(q_.entry[idx].uop, ports[p].port_idx))) {
           result.push_back({idx, ports[p].port_idx});
           inst_issued[idx] = 1;
-          if (id_ == IQ_STD && p == 0 && q_.entry[idx].uop->src1_en) std0_amo_s1 = true;
           break; // Move to the next port
         }
       }
