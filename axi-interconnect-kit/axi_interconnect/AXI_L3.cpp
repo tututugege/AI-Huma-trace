@@ -277,6 +277,12 @@ void AXI_L3::StreamPrefetcher::init(const AXI_L3Config &cfg) {
   trn_v_q = false;
   trn_line_q = 0;
   trn_miss_q = false;
+  s2_v_q = false;
+  s2_hit_any_q = false;
+  s2_hit_idx_q = 0;
+  s2_hit_pos_q = false;
+  s2_step_m_q = 0;
+  s2_line_q = 0;
   for (auto &e : ent) e = Ent{};
 }
 
@@ -314,6 +320,12 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
     trn_v_q = false;
     trn_line_q = 0;
     trn_miss_q = false;
+    s2_v_q = false;
+    s2_hit_any_q = false;
+    s2_hit_idx_q = 0;
+    s2_hit_pos_q = false;
+    s2_step_m_q = 0;
+    s2_line_q = 0;
     return false;
   }
 
@@ -353,17 +365,74 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
     a_ahead = (we.ahead < 31u) ? uint8_t(we.ahead + 1u) : 31u;
   }
 
-  // Step B: Parallel train using 1-cycle registered trn_*_q (reads pre-step ent[] only)
-  int hit_idx = -1;
-  bool hit_pos = false;
-  uint32_t hit_step_m = 0;
+  // Step B — Stage S2 (Update): consumes registered s2_*_q, reads pre-step ent[] & plru_bits only
   int inv_idx = -1;
   for (uint32_t i = 0; i < kMaxEntries; ++i) {
     if (!ent[i].valid) {
-      if (inv_idx < 0) inv_idx = int(i);
-      continue;
+      inv_idx = int(i);
+      break;
     }
-    if (hit_idx >= 0) continue;
+  }
+  const uint32_t vic_idx = (inv_idx >= 0) ? uint32_t(inv_idx) : pick_plru();
+  const uint32_t s2_wr_idx = s2_hit_any_q ? uint32_t(s2_hit_idx_q) : vic_idx;
+
+  Ent trn_hit_ent{};
+  Ent trn_alloc_ent{};
+  uint32_t plru_d = plru_bits;
+
+  if (s2_v_q) {
+    if (s2_hit_any_q) {
+      assert(ent[s2_hit_idx_q].valid && "StreamPrefetcher: S2 hit entry must remain valid");
+      Ent e = ent[s2_hit_idx_q];
+      const uint32_t old_pf_ahead = (e.ahead > 0u) ? uint32_t(e.ahead - 1u) : 0u;
+      uint32_t cur_ahead = 0;
+      if (e.dir == 0) {
+        e.dir = s2_hit_pos_q ? 1 : -1;
+        e.conf = 1;
+        e.last_line = s2_line_q;
+        cur_ahead = 0;
+        const int64_t nxt_s = int64_t(s2_line_q) + int64_t(e.dir);
+        const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
+        e.next_line = uint32_t(nxt_s) & 0x03ffffffu;
+        e.next_ok = check_next_ok(in_rng, e.next_line, s2_line_q, 1u);
+        e.ahead = 1u;
+      } else {
+        if (e.conf < 3u) e.conf++;
+        e.last_line = s2_line_q;
+        if (old_pf_ahead > uint32_t(s2_step_m_q)) {
+          cur_ahead = old_pf_ahead - uint32_t(s2_step_m_q);
+          e.ahead = uint8_t(cur_ahead + 1u);
+          e.next_ok = check_next_ok(true, e.next_line, s2_line_q, e.conf) &&
+                      ((e.dir > 0) ? (e.next_line > s2_line_q) : (e.next_line < s2_line_q));
+        } else {
+          cur_ahead = 0;
+          const int64_t nxt_s = int64_t(s2_line_q) + int64_t(e.dir);
+          const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
+          e.next_line = uint32_t(nxt_s) & 0x03ffffffu;
+          e.next_ok = check_next_ok(in_rng, e.next_line, s2_line_q, e.conf);
+          e.ahead = 1u;
+        }
+      }
+      const uint32_t tdist = target_dist_of(e.conf);
+      if (cur_ahead < tdist) {
+        const uint32_t room = tdist - cur_ahead;
+        const uint32_t add = std::min<uint32_t>(degree, room);
+        e.pend_cnt = uint8_t(std::min<uint32_t>(uint32_t(e.pend_cnt) + add, room));
+      }
+      trn_hit_ent = e;
+      plru_d = touch_plru_bits(plru_bits, uint32_t(s2_hit_idx_q));
+    } else {
+      trn_alloc_ent = Ent{true, 0, 0, s2_line_q, s2_line_q, 0, false, 0};
+      plru_d = touch_plru_bits(plru_bits, vic_idx);
+    }
+  }
+
+  // Step B — Stage S1 (Lookup): parallel narrow-delta CAM on registered trn_*_q vs pre-step ent[]
+  int s1_hit_idx = -1;
+  bool s1_hit_pos = false;
+  uint32_t s1_hit_step_m = 0;
+  for (uint32_t i = 0; i < kMaxEntries; ++i) {
+    if (!ent[i].valid) continue;
     const int64_t diff = int64_t(trn_line_q) - int64_t(ent[i].last_line);
     const bool pos_ok = (diff >= 1) && (diff <= int64_t(max_dist) + 4);
     const bool neg_ok = (diff <= -1) && (-diff <= int64_t(max_dist) + 4);
@@ -377,64 +446,24 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
       match = neg_ok;
     }
     if (match) {
-      hit_idx = int(i);
-      hit_pos = pos_ok;
-      hit_step_m = uint32_t(pos_ok ? diff : -diff);
+      s1_hit_idx = int(i);
+      s1_hit_pos = pos_ok;
+      s1_hit_step_m = uint32_t(pos_ok ? diff : -diff);
+      break;
     }
   }
+  const bool s1_hit_any = (s1_hit_idx >= 0);
+  // S1 -> S2 hazard guard: squash S1 packet if S2 is modifying the matched entry or same line
+  const bool s1_haz_same_ent = s2_v_q && s1_hit_any && (uint32_t(s1_hit_idx) == s2_wr_idx);
+  const bool s1_haz_same_line = s2_v_q && (trn_line_q == s2_line_q);
+  const bool s2_v_d = trn_v_q && (s1_hit_any || trn_miss_q) && !(s1_haz_same_ent || s1_haz_same_line);
+  const bool s2_hit_any_d = s1_hit_any;
+  const uint8_t s2_hit_idx_d = s1_hit_any ? uint8_t(s1_hit_idx) : 0u;
+  const bool s2_hit_pos_d = s1_hit_pos;
+  const uint8_t s2_step_m_d = uint8_t(s1_hit_step_m);
+  const uint32_t s2_line_d = trn_line_q;
 
-  Ent trn_hit_ent{};
-  Ent trn_alloc_ent{};
-  uint32_t vic_idx = (inv_idx >= 0) ? uint32_t(inv_idx) : pick_plru();
-  uint32_t plru_d = plru_bits;
-
-  if (trn_v_q) {
-    if (hit_idx >= 0) {
-      Ent e = ent[hit_idx];
-      const uint32_t old_pf_ahead = (e.ahead > 0u) ? uint32_t(e.ahead - 1u) : 0u;
-      uint32_t cur_ahead = 0;
-      if (e.dir == 0) {
-        e.dir = hit_pos ? 1 : -1;
-        e.conf = 1;
-        e.last_line = trn_line_q;
-        cur_ahead = 0;
-        const int64_t nxt_s = int64_t(trn_line_q) + int64_t(e.dir);
-        const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
-        e.next_line = uint32_t(nxt_s) & 0x03ffffffu;
-        e.next_ok = check_next_ok(in_rng, e.next_line, trn_line_q, 1u);
-        e.ahead = 1u;
-      } else {
-        if (e.conf < 3u) e.conf++;
-        e.last_line = trn_line_q;
-        if (old_pf_ahead > hit_step_m) {
-          cur_ahead = old_pf_ahead - hit_step_m;
-          e.ahead = uint8_t(cur_ahead + 1u);
-          e.next_ok = check_next_ok(true, e.next_line, trn_line_q, e.conf) &&
-                      ((e.dir > 0) ? (e.next_line > trn_line_q) : (e.next_line < trn_line_q));
-        } else {
-          cur_ahead = 0;
-          const int64_t nxt_s = int64_t(trn_line_q) + int64_t(e.dir);
-          const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
-          e.next_line = uint32_t(nxt_s) & 0x03ffffffu;
-          e.next_ok = check_next_ok(in_rng, e.next_line, trn_line_q, e.conf);
-          e.ahead = 1u;
-        }
-      }
-      const uint32_t tdist = target_dist_of(e.conf);
-      if (cur_ahead < tdist) {
-        const uint32_t room = tdist - cur_ahead;
-        const uint32_t add = std::min<uint32_t>(degree, room);
-        e.pend_cnt = uint8_t(std::min<uint32_t>(uint32_t(e.pend_cnt) + add, room));
-      }
-      trn_hit_ent = e;
-      plru_d = touch_plru_bits(plru_bits, uint32_t(hit_idx));
-    } else if (trn_miss_q) {
-      trn_alloc_ent = Ent{true, 0, 0, trn_line_q, trn_line_q, 0, false, 0};
-      plru_d = touch_plru_bits(plru_bits, vic_idx);
-    }
-  }
-
-  // Merge Step A and Step B into ent[] (Step B wins on collision)
+  // Merge Step A and Step B-S2 into ent[] (Step B-S2 wins on collision)
   for (uint32_t i = 0; i < kMaxEntries; ++i) {
     if (pop_elig[i] && !pop_good[i]) {
       ent[i].pend_cnt = 0;
@@ -445,10 +474,10 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
       ent[i].ahead = a_ahead;
       ent[i].pend_cnt--;
     }
-    if (trn_v_q) {
-      if (hit_idx >= 0 && int(i) == hit_idx) {
+    if (s2_v_q) {
+      if (s2_hit_any_q && i == uint32_t(s2_hit_idx_q)) {
         ent[i] = trn_hit_ent;
-      } else if (hit_idx < 0 && trn_miss_q && i == vic_idx) {
+      } else if (!s2_hit_any_q && i == vic_idx) {
         ent[i] = trn_alloc_ent;
       }
     }
@@ -456,6 +485,12 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
 
   plru_bits = plru_d;
   emit_rr = emit_rr_d;
+  s2_v_q = s2_v_d;
+  s2_hit_any_q = s2_hit_any_d;
+  s2_hit_idx_q = s2_hit_idx_d;
+  s2_hit_pos_q = s2_hit_pos_d;
+  s2_step_m_q = s2_step_m_d;
+  s2_line_q = s2_line_d;
   trn_v_q = train_v;
   trn_line_q = train_addr >> 6;
   trn_miss_q = train_miss;
