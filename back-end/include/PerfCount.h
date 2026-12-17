@@ -22,8 +22,14 @@ public:
     uint64_t bt_wb_enq = 0, bt_wb_drop = 0, bt_wb_wr = 0;
     uint64_t s0_idle = 0, s0_busy = 0;
     uint64_t pd_hold = 0, ic_hold = 0;
+    uint64_t s0_issued = 0, s0_ah_v = 0, s0_ah_cold = 0;
+    uint64_t s0_uftb_hit = 0, s0_aftb_hit = 0, s0_aftb_only = 0, s0_both_miss = 0;
+    uint64_t s0_aftb_false_hit = 0;
+    uint64_t s1_ovr = 0, s2_ovr_miss = 0, s2_ovr_hit = 0;
+    uint64_t aftb_wr_enq = 0, aftb_wr_done = 0, aftb_wr_conflict = 0, aftb_wr_drop = 0;
+    uint64_t aftb_ff_enq = 0, aftb_cm_enq = 0;
     bool any() const {
-      return eval_blks || s3_ovr || rmw_enq || bt_wb_enq || s0_idle || s0_busy;
+      return eval_blks || s3_ovr || rmw_enq || bt_wb_enq || s0_idle || s0_busy || s0_issued;
     }
   } bpu_s3_stats;
   Pmu pmu;  // event counters + analysis (PMU=1)
@@ -59,6 +65,22 @@ public:
              (unsigned long long)s.bt_wb_enq, (unsigned long long)s.bt_wb_drop, (unsigned long long)s.bt_wb_wr,
              (unsigned long long)s.s0_idle, (unsigned long long)s.s0_busy,
              (unsigned long long)s.pd_hold, (unsigned long long)s.ic_hold);
+      if (s.s0_issued) {
+        printf("BPU_AFTB_STATS s0_issued=%llu s0_ah_v=%llu s0_ah_cold=%llu "
+               "s0_uftb_hit=%llu s0_aftb_hit=%llu s0_aftb_only=%llu s0_both_miss=%llu "
+               "s0_aftb_false_hit=%llu s1_ovr=%llu s2_ovr_miss=%llu s2_ovr_hit=%llu s3_ovr=%llu "
+               "aftb_wr_enq=%llu aftb_wr_done=%llu aftb_wr_conflict=%llu aftb_wr_drop=%llu "
+               "aftb_ff_enq=%llu aftb_cm_enq=%llu\n",
+               (unsigned long long)s.s0_issued, (unsigned long long)s.s0_ah_v, (unsigned long long)s.s0_ah_cold,
+               (unsigned long long)s.s0_uftb_hit, (unsigned long long)s.s0_aftb_hit,
+               (unsigned long long)s.s0_aftb_only, (unsigned long long)s.s0_both_miss,
+               (unsigned long long)s.s0_aftb_false_hit,
+               (unsigned long long)s.s1_ovr, (unsigned long long)s.s2_ovr_miss,
+               (unsigned long long)s.s2_ovr_hit, (unsigned long long)s.s3_ovr,
+               (unsigned long long)s.aftb_wr_enq, (unsigned long long)s.aftb_wr_done,
+               (unsigned long long)s.aftb_wr_conflict, (unsigned long long)s.aftb_wr_drop,
+               (unsigned long long)s.aftb_ff_enq, (unsigned long long)s.aftb_cm_enq);
+      }
     }
     pmu.report(commit_num);
   }

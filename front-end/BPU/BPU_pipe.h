@@ -156,6 +156,10 @@ struct MainOut {
 struct Blk {
   bool valid = false, sq = false;
   bool ah_v = false, ah_hit = false;
+  bool s0_uftb_hit = false, s0_aftb_hit = false, s0_aftb_used = false, s0_g_hit = false;
+  uint8_t s0_aftb_way = 0;
+  bool s0_aftb_inv_v = false;
+  uint8_t s0_aftb_inv_way = 0;
   pc_t ah_key_base = 0;
   pc_t prev_base = 0;
   uint16_t ah_key_ex_fh[EX_FH_K][EX_TN] = {};
@@ -250,6 +254,27 @@ class BpuPipe {
     RasC aras;
     // 1-entry pending Main FTB write buffer (prediction reads always win the 1RW banks)
     FtbWrBuf ftb1_wb{};
+    // 1RW AFTB write buffer FIFO (prediction A0 reads always win the 1RW 1-bank SRAM)
+    struct AftbWrReq {
+      bool valid = false;
+      uint32_t set = 0;
+      uint16_t tag = 0;
+      uint8_t way = 0;
+      FtbEnt ent{};
+    };
+    struct AftbEnqPipe {
+      bool valid = false;
+      uint32_t set = 0;
+      uint16_t tag = 0;
+      bool hit = false;
+      uint8_t way = 0;
+      bool inv_v = false;
+      uint8_t inv_way = 0;
+      FtbEnt ent{};
+    };
+    AftbEnqPipe aftb_enq_q{};
+    AftbWrReq aftb_wrbuf[AFTB_WRBUF]{};
+    uint8_t aftb_wb_n = 0;
     // 2-cycle 1RW predecode false-branch clear FSM for u_ftb1 (matches bpu_ftb_tab.sv g_clr_sram)
     bool clr_pend_v = false;
     pc_t clr_pend_base = 0, clr_pend_pc = 0;
@@ -318,6 +343,17 @@ class BpuPipe {
     LoopCmEv loop_cm_ev{};
     bool st_eval = false, st_s3_ovr = false, st_s2_ovr = false;
     bool st_bt_flip = false, st_sc_flip = false, st_loop_flip = false;
+    bool st_s0_issued = false, st_s0_ah_v = false, st_s0_ah_cold = false;
+    bool st_s0_uftb_hit = false, st_s0_aftb_hit = false, st_s0_aftb_only = false, st_s0_both_miss = false;
+    bool st_s0_aftb_false_hit = false;
+    bool st_s1_ovr = false, st_s2_ovr_miss = false, st_s2_ovr_hit = false;
+    bool st_aftb_wr_done = false, st_aftb_wr_conflict = false;
+    bool cp_rc_ah_v = false;
+    bool do_aftb_wr = false;
+    uint32_t aftb_wr_set = 0;
+    uint8_t aftb_wr_way = 0;
+    FtbEnt aftb_wr_ent{};
+    State::AftbEnqPipe aftb_ff_req{};
     bool do_ftb1_wr = false;
     FtbWrBuf ftb1_wr{};
     FtbWrBuf next_ftb1_wb{};
@@ -358,6 +394,14 @@ class BpuPipe {
       loop_cm_v = false;
       st_eval = st_s3_ovr = st_s2_ovr = false;
       st_bt_flip = st_sc_flip = st_loop_flip = false;
+      st_s0_issued = st_s0_ah_v = st_s0_ah_cold = false;
+      st_s0_uftb_hit = st_s0_aftb_hit = st_s0_aftb_only = st_s0_both_miss = false;
+      st_s0_aftb_false_hit = false;
+      st_s1_ovr = st_s2_ovr_miss = st_s2_ovr_hit = false;
+      st_aftb_wr_done = st_aftb_wr_conflict = false;
+      cp_rc_ah_v = false;
+      do_aftb_wr = false;
+      aftb_ff_req = State::AftbEnqPipe{};
       do_ftb1_wr = false;
       next_ftb1_wb = FtbWrBuf{};
       do_clr_ftb0 = do_fast_ftb0 = do_clr_wr = do_clr_rd = false;
@@ -555,6 +599,12 @@ class BpuPipe {
     uint64_t rmw_enq = 0, rmw_drop = 0, rmw_rd = 0, rmw_wr = 0;
     uint64_t bt_wb_enq = 0, bt_wb_drop = 0, bt_wb_wr = 0;
     uint64_t s0_idle = 0, s0_busy = 0;
+    uint64_t s0_issued = 0, s0_ah_v = 0, s0_ah_cold = 0;
+    uint64_t s0_uftb_hit = 0, s0_aftb_hit = 0, s0_aftb_only = 0, s0_both_miss = 0;
+    uint64_t s0_aftb_false_hit = 0;
+    uint64_t s1_ovr = 0, s2_ovr_miss = 0, s2_ovr_hit = 0;
+    uint64_t aftb_wr_enq = 0, aftb_wr_done = 0, aftb_wr_conflict = 0, aftb_wr_drop = 0;
+    uint64_t aftb_ff_enq = 0, aftb_cm_enq = 0;
   };
   S3StatDelta last_s3_delta_{};
 
@@ -675,8 +725,23 @@ class BpuPipe {
       if (ah_src.valid) {
         ftb_.ahead_dir_itt_select(b.base, n.spec.ex_fh, ah_src, b.ah_dir_itt, &b.ah_meta, b.prev_base, false);
       }
-      b.g = ftb_.s0_lookup_with_ah<S0Guess>(b.base, b.bnd, b.ah_dir_itt, n.sras.cnt, n.sras.top());
+      BpuFtb::S0AftbInfo ainfo{};
+      b.g = ftb_.s0_lookup_with_ah<S0Guess>(b.base, b.bnd, b.ah_dir_itt, n.sras.cnt, n.sras.top(), &ah_src, &ainfo);
+      b.s0_uftb_hit = ainfo.uftb_hit;
+      b.s0_aftb_hit = ainfo.aftb_hit;
+      b.s0_aftb_used = ainfo.aftb_used;
+      b.s0_g_hit = b.g.hit;
+      b.s0_aftb_way = ainfo.aftb_way;
+      b.s0_aftb_inv_v = ainfo.aftb_inv_v;
+      b.s0_aftb_inv_way = ainfo.aftb_inv_way;
       b.ah_hit = b.g.hit && b.ah_v;
+      t.st_s0_issued = true;
+      t.st_s0_ah_v = b.ah_v;
+      t.st_s0_ah_cold = !b.ah_v;
+      t.st_s0_uftb_hit = ainfo.uftb_hit;
+      t.st_s0_aftb_hit = ainfo.aftb_hit;
+      t.st_s0_aftb_only = !ainfo.uftb_hit && ainfo.aftb_hit;
+      t.st_s0_both_miss = !b.g.hit;
       const uint32_t bw = static_cast<uint32_t>(b.base >> SLOT_SHIFT);
       b.s0_blk_lht = n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(bw)];
       b.ck = take_ckpt(n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
@@ -719,10 +784,34 @@ class BpuPipe {
       out.predict_next_fetch_address = d.out.next;
       t.rec_v = true;
       t.rec.ck = d.blk->ck; t.rec.base = d.blk->base; t.rec.id = seq0; t.rec.epoch = epoch0; t.rec.valid = true;
-      if (d.s2_meta.ftb.hit && !d.blk->g.hit && d.out.taken) {
+      if (d.s2_meta.ftb.hit && !d.blk->s0_g_hit && d.out.taken) {
         t.do_fast_ftb0 = true;
         t.fast_ftb0_base = d.blk->base;
         t.fast_ftb0_ent = d.s2_meta.ftb.ent;
+      }
+      if (!in.refetch && !d.sc_ovr && d.blk->ah_v) {
+        if (d.blk->s0_aftb_used && (!d.s2_meta.ftb.hit || d.ovr)) {
+          t.st_s0_aftb_false_hit = true;
+        }
+        const bool miss_fill = !d.blk->s0_aftb_hit && d.s2_meta.ftb.hit && d.out.taken;
+        const bool stale_ref = d.blk->s0_aftb_hit && d.s2_meta.ftb.hit && d.blk->s0_aftb_used && d.ovr;
+        const bool alias_inv = d.blk->s0_aftb_hit && !d.s2_meta.ftb.hit;
+        if (miss_fill || stale_ref || alias_inv) {
+          t.aftb_ff_req.valid = true;
+          t.aftb_ff_req.set = ftb_.aftb_.index(d.blk->ah_key_base);
+          t.aftb_ff_req.tag = ftb_.aftb_.tag(d.blk->base);
+          t.aftb_ff_req.hit = d.blk->s0_aftb_hit;
+          t.aftb_ff_req.way = d.blk->s0_aftb_way;
+          t.aftb_ff_req.inv_v = d.blk->s0_aftb_inv_v;
+          t.aftb_ff_req.inv_way = d.blk->s0_aftb_inv_way;
+          if (alias_inv) {
+            t.aftb_ff_req.ent = FtbEnt{};
+          } else {
+            t.aftb_ff_req.ent = d.s2_meta.ftb.ent;
+            t.aftb_ff_req.ent.valid = true;
+            t.aftb_ff_req.ent.tag = t.aftb_ff_req.tag;
+          }
+        }
       }
       for (int i = 0; i < FW; i++) out.meta.blk_id[i] = seq0;
       n.blk_seq = seq0 + 1;
@@ -730,7 +819,11 @@ class BpuPipe {
 
     if (!in.refetch) {
       if (d.sc_ovr) t.st_s3_ovr = true;
-      else if (d.ovr) t.st_s2_ovr = true;
+      else if (d.ovr) {
+        t.st_s2_ovr = true;
+        if (d.blk && !d.blk->s0_g_hit) t.st_s2_ovr_miss = true;
+        else t.st_s2_ovr_hit = true;
+      }
     }
 
     // ---- S3 pure-FF LoopPredHw apply_s3 (graduating R_s3, decoupled from S2!) ----
@@ -825,7 +918,7 @@ class BpuPipe {
       n.replay_pending = true;
       n.ah_pipe.key_base = ob.base;
       std::memcpy(n.ah_pipe.key_ex_fh, ob.ck.ex_fh, sizeof n.ah_pipe.key_ex_fh);
-      if (d.sc_patch && s3_blk.ftb_hit && !ob.g.hit && d.ovr_out.taken && !s3_blk.s2_out_taken) {
+      if (d.sc_patch && s3_blk.ftb_hit && !ob.s0_g_hit && d.ovr_out.taken && !s3_blk.s2_out_taken) {
         t.do_fast_ftb0 = true;
         t.fast_ftb0_base = ob.base;
         t.fast_ftb0_ent = s3_blk.ftb_ent;
@@ -872,6 +965,7 @@ class BpuPipe {
     }
     if (n.train_pipe.valid) {
       const auto &e = n.train_pipe;
+      t.cp_rc_ah_v = e.rc.ah_v;
       ftb_.compute_commit_plan(e.rc, e.br, t.cp);
       t.next_tage_upd = t.cp.tage_upd;
       t.next_itt_upd = t.cp.itt_upd;
@@ -970,8 +1064,22 @@ class BpuPipe {
         else ah1_itt_busy[k] |= static_cast<uint8_t>(1u << bk);
       }
       ftb_.ahead_read_tage_itt_ways(s0_ah_base, s0_ah_ex_fh, n.ah_pipe.raw, ah1_t_sup0, ah1_t_sup1, ah1_i_sup);
+      ftb_.aftb_.read_set(s0_ah_base, n.ah_pipe.aftb_set);
     }
     for (int k = 0; k < EX_TN; k++) t.ah1_ex_tbl_busy[k] = ah1_ex_tage_busy[k];
+
+    // 1-bank 1RW AFTB write buffer arbitration (Prediction Always Wins: drain head when !s0_launched)
+    if (n.aftb_wb_n > 0) {
+      if (!s0_launched) {
+        t.do_aftb_wr = true;
+        t.aftb_wr_set = n.aftb_wrbuf[0].set;
+        t.aftb_wr_way = n.aftb_wrbuf[0].way;
+        t.aftb_wr_ent = n.aftb_wrbuf[0].ent;
+        t.st_aftb_wr_done = true;
+      } else {
+        t.st_aftb_wr_conflict = true;
+      }
+    }
 
     // ---- Step 3: Main FTB 1-entry write buffer & 2-cycle 1RW false-branch clear FSM ----
     auto arbitrate_ftb_wb = [](const FtbWrBuf &old_wb, bool new_v, uint32_t new_s, uint8_t new_w, const FtbEnt &new_e,
@@ -1108,6 +1216,19 @@ class BpuPipe {
     if (t.st_bt_flip) sd.bt_flip++;
     if (t.st_sc_flip) sd.sc_flip++;
     if (t.st_loop_flip) sd.loop_flip++;
+    if (t.st_s0_issued) sd.s0_issued++;
+    if (t.st_s0_ah_v) sd.s0_ah_v++;
+    if (t.st_s0_ah_cold) sd.s0_ah_cold++;
+    if (t.st_s0_uftb_hit) sd.s0_uftb_hit++;
+    if (t.st_s0_aftb_hit) sd.s0_aftb_hit++;
+    if (t.st_s0_aftb_only) sd.s0_aftb_only++;
+    if (t.st_s0_both_miss) sd.s0_both_miss++;
+    if (t.st_s0_aftb_false_hit) sd.s0_aftb_false_hit++;
+    if (t.st_s1_ovr) sd.s1_ovr++;
+    if (t.st_s2_ovr_miss) sd.s2_ovr_miss++;
+    if (t.st_s2_ovr_hit) sd.s2_ovr_hit++;
+    if (t.st_aftb_wr_done) sd.aftb_wr_done++;
+    if (t.st_aftb_wr_conflict) sd.aftb_wr_conflict++;
 
     // Snapshot T0 1RW SRAM read BEFORE T1/commit writes (read/write are bank-disjoint by construction)
     if (t.do_clr_rd) {
@@ -1217,6 +1338,50 @@ class BpuPipe {
 
     if (t.do_ftb1_wr) ftb_.apply_ftb1_write(t.ftb1_wr.set, t.ftb1_wr.way, t.ftb1_wr.ent);
     if (t.do_clr_wr) ftb_.apply_ftb1_clr_write(t.clr_wr_set, t.clr_wr_tg, t.clr_wr_way, t.clr_wr_ent);
+    // 1-bank 1RW AFTB write execution (when !s0_launched) + registered S2->S3 aftb_enq_q enqueue into WrBuf=4
+    {
+      if (t.do_aftb_wr && st_.aftb_wb_n > 0) {
+        ftb_.aftb_.write_way(t.aftb_wr_set, t.aftb_wr_way, t.aftb_wr_ent);
+        for (int i = 0; i + 1 < int(st_.aftb_wb_n); i++) {
+          st_.aftb_wrbuf[i] = st_.aftb_wrbuf[i + 1];
+        }
+        st_.aftb_wb_n--;
+        st_.aftb_wrbuf[st_.aftb_wb_n] = State::AftbWrReq{};
+      }
+      const State::AftbEnqPipe rq = st_.aftb_enq_q;
+      if (rq.valid) {
+        sd.aftb_wr_enq++;
+        sd.aftb_ff_enq++;
+        uint8_t w = 0;
+        if (!ftb_.aftb_.wrb.lookup(rq.set, rq.tag, w)) {
+          if (rq.hit) w = rq.way;
+          else if (rq.inv_v) w = rq.inv_way;
+          else w = ftb_.aftb_.plru.victim(rq.set);
+        }
+        if (rq.ent.valid) {
+          ftb_.aftb_.wrb.insert(rq.set, rq.tag, w);
+          ftb_.aftb_.plru.touch(rq.set, w);
+        }
+        bool coalesced = false;
+        for (int i = 0; i < int(st_.aftb_wb_n); i++) {
+          if (st_.aftb_wrbuf[i].set == rq.set && (st_.aftb_wrbuf[i].way == w || st_.aftb_wrbuf[i].tag == rq.tag)) {
+            st_.aftb_wrbuf[i].tag = rq.tag;
+            st_.aftb_wrbuf[i].way = w;
+            st_.aftb_wrbuf[i].ent = rq.ent;
+            coalesced = true;
+            break;
+          }
+        }
+        if (!coalesced) {
+          if (int(st_.aftb_wb_n) < AFTB_WRBUF) {
+            st_.aftb_wrbuf[st_.aftb_wb_n++] = State::AftbWrReq{true, rq.set, rq.tag, w, rq.ent};
+          } else {
+            sd.aftb_wr_drop++;
+          }
+        }
+      }
+      st_.aftb_enq_q = t.aftb_ff_req;
+    }
     ftb_.ah_ex_tage_.try_rst(t.ah1_ex_tbl_busy);
 
     st_.uftb_w1_q = w1_d;
@@ -1225,7 +1390,7 @@ class BpuPipe {
     if (t.cp.valid) {
       st_.uftb_wr_q.base = t.cp.ev.start;
       st_.uftb_wr_q.ent = t.cp.ftb1_ent;
-      st_.uftb_wr_q.has_taken = t.cp.ev_has_taken;
+      st_.uftb_wr_q.has_taken = t.cp.ev_has_taken && !t.cp_rc_ah_v;
     } else if (t.do_fast_ftb0) {
       st_.uftb_wr_q.base = t.fast_ftb0_base;
       st_.uftb_wr_q.ent = t.fast_ftb0_ent;

@@ -862,6 +862,14 @@ constexpr int BPU_FTB1_BANKS = 4;
 constexpr int BPU_FTB1_TAGB = 13;
 constexpr int BPU_FAR_HI_N = 16;
 
+// ---- BPU 3-Block Ahead FTB (AFTB-4K 8-Way 1-Bank 1RW: 512x8w -> 12x sm12_hsrf_512x72_wm, S2 FastFill only) ----
+constexpr int BPU_AFTB_SETS = 512;      // 512 sets x 8 ways = 4096 entries (PC-only index)
+constexpr int BPU_AFTB_WAYS = 8;        // 8-way associativity (8 x 108b = 864b = 12 x 72b)
+constexpr int BPU_AFTB_BANKS = 1;       // 1-bank 1RW (Prediction Always Wins + WrBuf=4)
+constexpr int BPU_AFTB_TAGB = 13;       // 13-bit folded cur_base tag (exact 108b/way BTB-X)
+constexpr int BPU_AFTB_WRBUF = 4;       // 4-entry 1RW write buffer FIFO
+constexpr int BPU_AFTB_WRB_N = 8;       // 8-entry tag-only WRBypass CAM
+
 // ---- BPU Unified S3 Late-Override (Skew-TAGE + BackTAGE 4t + Compact SC + LoopPredHw) ----
 constexpr int BPU_HR_BITS = 1024;       // Unified circular GHR ring (ExTAGE L<=178, SC L<=40, BackTAGE L<=700)
 constexpr int BPU_BT_TN = 4;            // BackTAGE tagged tables (L={80,180,360,700})
