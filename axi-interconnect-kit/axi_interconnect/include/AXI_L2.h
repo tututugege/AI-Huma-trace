@@ -112,6 +112,10 @@ public:
   void dump_debug() const;
 
   void init();
+  void set_ext_pf_in(bool valid, uint32_t line_addr) {
+    ext_pf_in_v_ = valid;
+    ext_pf_in_addr_ = line_addr;
+  }
   // Strictly Moore: drive upstream master ports (accepted/ready/resp) & downstream AXI4 master outputs
   void comb_outputs();
   void comb_inputs() {}
@@ -414,6 +418,9 @@ private:
   std::unique_ptr<Bop> bop_;
   BingoHw bingo_;
   std::deque<uint32_t> bop_q_;
+  std::deque<uint32_t> ext_pf_q_;
+  bool ext_pf_in_v_ = false;
+  uint32_t ext_pf_in_addr_ = 0;
   // Per-cycle prefetcher event accumulators (fed to BOP + BingoHw::tick once per cycle)
   bool pf_ev_trig_v_ = false;
   bool pf_ev_trig_pf_ = false;
