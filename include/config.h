@@ -862,4 +862,22 @@ constexpr int BPU_FTB1_BANKS = 4;
 constexpr int BPU_FTB1_TAGB = 13;
 constexpr int BPU_FAR_HI_N = 16;
 
+// ---- BPU Unified S3 Late-Override (Skew-TAGE + BackTAGE 4t + Compact SC + LoopPredHw) ----
+constexpr int BPU_HR_BITS = 1024;       // Unified circular GHR ring (ExTAGE L<=178, SC L<=40, BackTAGE L<=700)
+constexpr int BPU_BT_TN = 4;            // BackTAGE tagged tables (L={80,180,360,700})
+constexpr int BPU_BT_SETS = 512;        // BackTAGE sets/table (512 x 2w -> 8 x sm12_hsrf_512x72_wm)
+constexpr int BPU_BT_WAYS = 2;          // BackTAGE ways/table
+constexpr int BPU_BT_TAGB = 12;         // 12b tag + 3b cnt + 2b u = 17b/slot x 4 = 68b <= 72b
+constexpr int BPU_BT_WRB_N = 8;         // 8-entry FF WRBypass per BackTAGE table
+constexpr int BPU_BT_WRBUF_N = 4;       // 4-entry 1RW commit WrBuf FIFO (Predict-Always-Wins)
+constexpr int BPU_SC_CTR_BITS = 5;      // 5-bit static SC counters ([-16,15], 0 wt_*_q)
+constexpr int BPU_SC_BLKLHT_N = 64;     // 64 x 10b FF block-indexed LHT
+constexpr int BPU_SC_BLKLHT_B = 10;     // 10-bit local history per block
+constexpr int BPU_SC_RMW_Q = 4;         // Bounded 1RW RMW commit queue depth
+constexpr int BPU_LOOP_SETS = 16;       // LoopPredHw: 16 sets x 4 ways = 64 FF entries
+constexpr int BPU_LOOP_WAYS = 4;
+constexpr int BPU_LOOP_TAGB = 14;       // 14-bit loop tag
+constexpr int BPU_LOOP_ITERB = 14;      // 14-bit loop iteration counter
+constexpr int BPU_LOOP_OVL_N = 16;      // 16-entry unique-loop speculative CAM overlay (O(1) clear)
+
 #include "types.h"

@@ -95,6 +95,10 @@ struct FtqFrontS2Req {
   wire<1> pred_dir[FETCH_WIDTH] = {};
   fetch_addr_t next_pc = 0;
   PredMeta meta{};
+  // S3 late-override in-place FTQ patch (pure-FF from r_s3_q at S3)
+  wire<1> sc_patch_en = false;
+  wire<1> sc_pred_dir[FETCH_WIDTH] = {};
+  fetch_addr_t sc_next_pc = 0;
 };
 
 struct FtqFrontPdReq {

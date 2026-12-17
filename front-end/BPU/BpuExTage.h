@@ -1,7 +1,9 @@
 #pragma once
-// 6-table long-history block TAGE (ExBlockTage), used as the 2-way 2-Ahead direction predictor of the single-set BPU
+// 6-table long-history skewed 2-way block TAGE (ExBlockTage), used as the 2-Ahead direction predictor
 // (u_ah_ex_tage; rtl/docs/modules/bpu.md), and the shared 1RW bank geometry.
 //   - u_ftb1: 4-bank 1RW Main FTB (2048x4 BTB-X); u_ah_ex_tage / u_aitt: multi-bank 1RW, zero T0 read (meta + WRBypass)
+//   - Way-1 skewed indexing (0 extra macros, 0 extra u_rec bits: idx1 is a pure bijection of (wk, train_idx[t]))
+//   - Per-way 1RW bank_busy arbitration (each 512x128b bank = 2 x 512x72_wm macros, 1 per way)
 //   - Unified single folded-history engine ex_fh[3][6] (lengths {5, 11, 22, 44, 89, 178}).
 #include "config.h"
 #include <algorithm>
@@ -16,7 +18,7 @@ namespace bpuf {
 constexpr int BPU_S2_TAGE_BANKS = 8;  // ExBlockTage default bank count (the 2-Ahead instance passes its own)
 constexpr int BPU_AH1_BANKS     = 2;  // Ahead ITT: 2-bank 1RW
 
-inline uint32_t s2_bank_of_w(uint32_t w)  { return (w ^ (w >> clog2(BPU_FTB1_SETS))) & uint32_t(BPU_FTB1_BANKS - 1); }
+inline uint32_t s2_bank_of_w(uint32_t w) { return (w ^ (w >> clog2(BPU_FTB1_SETS))) & uint32_t(BPU_FTB1_BANKS - 1); }
 
 // 38-bit Sv39 VA target compression (stores pc[38:1], sign-extends bit 38 to [63:39], bit 0 = 0)
 inline uint64_t sv39_va_roundtrip(uint64_t pc) {
@@ -37,11 +39,25 @@ constexpr int AH_EX_MAP[4] = {0, 1, 3, 5};
 
 constexpr int BPU_WRB_N = 8;  // 8-entry fully-associative WRBypass CAM+Mem (tiny FF array)
 
+inline uint32_t rotl11(uint32_t x, int r) {
+  x &= 0x7ffu;
+  return ((x << r) | (x >> (11 - r))) & 0x7ffu;
+}
+
+// Pure bijection reconstructing skewed way-1 index solely from (key_base, way0_idx[t]) — 0 extra u_rec bits!
+inline uint32_t ex_tage_skew_idx1(uint32_t wk, uint32_t idx0, int t, uint32_t m) {
+  const uint32_t wk_skew = rotl11(wk & 0x7ffu, 4) ^ rotl11((wk >> 11) & 0x7ffu, 7) ^ ((wk >> 22) & 0x7ffu);
+  const uint32_t fh0_11 = (idx0 ^ wk ^ (wk >> 11)) & 0x7ffu;
+  return (wk_skew ^ rotl11(fh0_11, 5) ^ (0x35au + uint32_t(t) * 0x137u)) & m;
+}
+
 struct ExTageIdx {
   uint32_t w = 0;
   uint32_t base_idx = 0;
   uint32_t idx[EX_TN] = {};
+  uint32_t idx1[EX_TN] = {};  // Skewed way-1 index (derived from wk + idx[t], 0 extra u_rec bits)
   uint16_t tag[EX_TN] = {};
+  uint32_t idx_of(int t, int way) const { return (way == 1) ? idx1[t] : idx[t]; }
 };
 
 inline ExTageIdx make_ahead_ex_tage_index(uint64_t key_base, uint64_t cur_base,
@@ -62,7 +78,9 @@ inline ExTageIdx make_ahead_ex_tage_index(uint64_t key_base, uint64_t cur_base,
   ix.w = (wc != 0) ? wc : wk;
   ix.base_idx = (wk ^ (wk >> 12)) & uint32_t(EX_TAGE_BASE_N - 1);
   for (int t = 0; t < EX_TN; t++) {
-    ix.idx[t] = (wk ^ (wk >> 11) ^ uint32_t(ex_fh[0][t])) & m;
+    const uint32_t fh0 = uint32_t(ex_fh[0][t]);
+    ix.idx[t] = (wk ^ (wk >> 11) ^ fh0) & m;
+    ix.idx1[t] = ex_tage_skew_idx1(wk, ix.idx[t], t, m);
     ix.tag[t] = static_cast<uint16_t>((wc ^ (wc >> 11) ^ wk ^ uint32_t(tfh[1][t]) ^ (uint32_t(tfh[2][t]) << 1) ^ sec ^ self_xor) & EX_TAGE_TAG_MASK);
   }
   return ix;
@@ -107,7 +125,7 @@ struct TageWrBypass {
   }
 };
 
-// 6-table long-history Block-TAGE for S2 / Single-Pred Ahead (configurable entries & banks)
+// 6-table long-history skewed 2-way Block-TAGE for 2-Ahead prediction
 struct ExBlockTage {
   static constexpr int SLOTS = 4;
   static constexpr int MAXW = 2;
@@ -131,7 +149,7 @@ struct ExBlockTage {
 
   struct RawSlot {
     uint8_t base_cnt = 1;
-    uint8_t sup_mask = 0;
+    uint8_t sup_mask_w[MAXW] = {};
     uint16_t tag[EX_TN][MAXW] = {};
     uint8_t cnt[EX_TN][MAXW] = {};
     uint8_t useful[EX_TN][MAXW] = {};
@@ -213,21 +231,24 @@ struct ExBlockTage {
     wrb.reset();
   }
 
-  void read(const ExTageIdx &ix, Raw &r, uint8_t sup_mask = 0) const {
-    const uint8_t eff_sup = static_cast<uint8_t>(sup_mask | (~active_mask & 0x3fu));
+  void read_ways(const ExTageIdx &ix, Raw &r, uint8_t sup_mask0, uint8_t sup_mask1) const {
+    const uint8_t inact = static_cast<uint8_t>(~active_mask & 0x3fu);
+    const uint8_t eff_w[MAXW] = {
+        static_cast<uint8_t>(sup_mask0 | inact),
+        static_cast<uint8_t>(sup_mask1 | inact),
+    };
     for (int sl = 0; sl < SLOTS; sl++) {
       r.s[sl].base_cnt = base[sl][ix.base_idx];
-      r.s[sl].sup_mask = eff_sup;
+      r.s[sl].sup_mask_w[0] = eff_w[0];
+      r.s[sl].sup_mask_w[1] = eff_w[1];
       for (int t = 0; t < EX_TN; t++) {
-        if ((eff_sup >> t) & 1u) {
-          for (int w = 0; w < W; w++) {
+        for (int w = 0; w < W; w++) {
+          if ((eff_w[w] >> t) & 1u) {
             r.s[sl].tag[t][w] = 0;
             r.s[sl].cnt[t][w] = 0;
             r.s[sl].useful[t][w] = 1;
-          }
-        } else {
-          const uint32_t ti = ix.idx[t] & mask;
-          for (int w = 0; w < W; w++) {
+          } else {
+            const uint32_t ti = ix.idx_of(t, w) & mask;
             r.s[sl].tag[t][w] = tag[t][sl][w][ti];
             r.s[sl].cnt[t][w] = cnt[t][sl][w][ti];
             r.s[sl].useful[t][w] = useful[t][sl][w][ti];
@@ -242,8 +263,8 @@ struct ExBlockTage {
     int pcpn = EX_TN, altpcpn = EX_TN;
     int prov_w = 0, alt_w = 0;
     for (int t = 0; t < EX_TN; t++) {
-      if (((r.sup_mask >> t) & 1u) != 0) continue;
       for (int w = 0; w < W; w++) {
+        if (((r.sup_mask_w[w] >> t) & 1u) != 0) continue;
         if (r.tag[t][w] == ix.tag[t]) {
           altpcpn = pcpn;
           alt_w = prov_w;
@@ -278,31 +299,18 @@ struct ExBlockTage {
     }
   }
 
-  void predict_slot(const ExTageIdx &ix, int sl, Pred &o, int base_override = -1) const {
-    RawSlot r;
-    r.sup_mask = static_cast<uint8_t>(~active_mask & 0x3fu);
-    r.base_cnt = base[sl][ix.base_idx];
-    for (int t = 0; t < EX_TN; t++) {
-      const uint32_t ti = ix.idx[t] & mask;
-      for (int w = 0; w < W; w++) {
-        r.tag[t][w] = tag[t][sl][w][ti];
-        r.cnt[t][w] = cnt[t][sl][w][ti];
-        r.useful[t][w] = useful[t][sl][w][ti];
-      }
-    }
-    select_slot(ix, r, o, nullptr, base_override);
-  }
-
   // Used only by FastWarm
   void update_slot(const ExTageIdx &ix, int sl, bool real_dir, Pred *pred_out = nullptr, int base_override = -1) {
     if (sl < 0 || sl >= SLOTS) return;
     Pred p;
     RawSlot r;
-    r.sup_mask = static_cast<uint8_t>(~active_mask & 0x3fu);
+    const uint8_t inact = static_cast<uint8_t>(~active_mask & 0x3fu);
+    r.sup_mask_w[0] = inact;
+    r.sup_mask_w[1] = inact;
     r.base_cnt = base[sl][ix.base_idx];
     for (int t = 0; t < EX_TN; t++) {
-      const uint32_t ti = ix.idx[t] & mask;
       for (int w = 0; w < W; w++) {
+        const uint32_t ti = ix.idx_of(t, w) & mask;
         r.tag[t][w] = tag[t][sl][w][ti];
         r.cnt[t][w] = cnt[t][sl][w][ti];
         r.useful[t][w] = useful[t][sl][w][ti];
@@ -346,7 +354,7 @@ struct ExBlockTage {
     uint8_t c = meta_valid ? m.prov_cnt : bc;
     uint8_t u = meta_valid ? m.prov_u : 0;
     if (pcpn < EX_TN) {
-      const uint32_t pi = ix.idx[pcpn] & mask;
+      const uint32_t pi = ix.idx_of(pcpn, pw) & mask;
       wrb.lookup(static_cast<uint8_t>(pcpn), static_cast<uint8_t>(sl), wrb_key(pi, pw), c, u);
     }
 
@@ -367,7 +375,7 @@ struct ExBlockTage {
         }
       }
     } else {
-      const uint32_t pi = ix.idx[pcpn] & mask;
+      const uint32_t pi = ix.idx_of(pcpn, pw) & mask;
       const bool pdir = (c >= 4);
       const bool weak = (c == 3 || c == 4);
       wp.pdir = pdir;
@@ -395,10 +403,10 @@ struct ExBlockTage {
       uint8_t u_eff[EX_TN][MAXW] = {};
       for (int t = start_t; t < EX_TN; t++) {
         if (!((active_mask >> t) & 1u)) continue;
-        const uint32_t ti = ix.idx[t] & mask;
         int cand_w = -1;
         int nzero = 0;
         for (int w = 0; w < W; w++) {
+          const uint32_t ti = ix.idx_of(t, w) & mask;
           uint8_t ut = meta_valid ? m.useful[t][w] : 0;
           uint8_t ct_dummy = 0;
           wrb.lookup(static_cast<uint8_t>(t), static_cast<uint8_t>(sl), wrb_key(ti, static_cast<uint8_t>(w)), ct_dummy, ut);
@@ -420,7 +428,7 @@ struct ExBlockTage {
         if (nf > 1 && ((lsfr & 3u) == 0)) pick = 1;
         const int chosen = free_t[pick];
         const uint8_t cw = free_w[pick];
-        const uint32_t ci = ix.idx[chosen] & mask;
+        const uint32_t ci = ix.idx_of(chosen, cw) & mask;
         wp.tbl_wr_mask |= static_cast<uint8_t>(1u << chosen);
         wp.tbl_is_alloc[chosen] = true;
         wp.tbl_way[chosen] = cw;
@@ -437,7 +445,7 @@ struct ExBlockTage {
             if (u_eff[t][dw] == 0) dw = static_cast<uint8_t>(1u - dw);
           }
           if (u_eff[t][dw] > 0) {
-            const uint32_t ti = ix.idx[t] & mask;
+            const uint32_t ti = ix.idx_of(t, dw) & mask;
             wp.tbl_wr_mask |= static_cast<uint8_t>(1u << t);
             wp.tbl_is_alloc[t] = false;
             wp.tbl_way[t] = dw;

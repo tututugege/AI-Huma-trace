@@ -127,7 +127,12 @@ void FrontControl::control() {
   // BPU_PIPE (S2->S3 split): drop youngest squash_n (0..2) fetch addresses on S3 override;
   // ICache may pop ifu_ptr whenever fa_count() > bpu_pipe->hold_n() (0 extra refetch wait on post-refetch head!).
   bpu_pipe->decide(out.global_refetch, out.pipe_dec);
-  out.pipe_head_ok = ftq ? (ftq->fa_count() > bpu_pipe->hold_n()) : true;
+  const int eff_hold = static_cast<int>(bpu_pipe->eff_hold_n(out.pipe_dec));
+  out.pipe_head_ok = ftq ? (static_cast<int>(ftq->fa_count()) > eff_hold) : true;
+  if (ctx && ftq && !out.global_reset && !out.global_refetch &&
+      !out.pipe_head_ok && (static_cast<int>(ftq->fa_count()) > static_cast<int>(bpu_pipe->hold_n()))) {
+    ctx->perf.bpu_s3_stats.ic_hold++;
+  }
 }
 
 // The read enables of the Unified FTQ / inst_fifo and the S2 write enable (no ptab_bypass, no front2back_fifo).
@@ -147,8 +152,13 @@ void FrontControl::enables() {
     out.fetch_addr_head.fetch_address = e.fetch_addr;
   }
   out.f2b_read_enable = in.in->ctrl.fifo_read_enable;
+  const bool pd_hit_s3 = ftq && bpu_pipe->pd_must_wait(ftq->pd_idx(), ftq->s2_idx(), out.pipe_dec);
+  if (pd_hit_s3 && ctx && out.f2b_read_enable && !in.rd->q.fifo_empty &&
+      !ftq->s2_empty() && !out.global_reset && !out.global_refetch) {
+    ctx->perf.bpu_s3_stats.pd_hold++;
+  }
   out.fifo_read_enable = out.f2b_read_enable && !in.rd->q.fifo_empty && ftq && !ftq->s2_empty() &&
-                         !out.global_reset && !out.global_refetch;
+                         !out.global_reset && !out.global_refetch && !pd_hit_s3;
 }
 
 // The front end's registers of the next cycle, the Unified FTQ write requests, the output toward the back end, the PMU delivery split.
@@ -214,7 +224,14 @@ void FrontControl::finish() {
   }
   fo.ftq_s0.ifu_pop = out.fetch_addr_read_enable;
 
-  // Unified FTQ-64 S2 fill (prediction + ftq_meta written once at s2_ptr)
+  // Unified FTQ-64 S2 fill (prediction + ftq_meta written once at s2_ptr) & S3 pure-FF in-place patch
+  if (out.pipe_dec.sc_patch && !out.global_reset && !out.global_refetch) {
+    fo.ftq_s2.sc_patch_en = true;
+    fo.ftq_s2.sc_next_pc = out.pipe_dec.sc_out.next;
+    for (int i = 0; i < FETCH_WIDTH; i++) {
+      fo.ftq_s2.sc_pred_dir[i] = out.pipe_dec.sc_out.dir[i];
+    }
+  }
   if (out.s2_wr_en) {
     fo.ftq_s2.wr_en = true;
     fo.ftq_s2.next_pc = bpu_output.predict_next_fetch_address;
@@ -678,7 +695,28 @@ void FrontCore::seq(const FrontTopIn &inp, bool next_rf_valid) {
   icache.seq();   // first: the I-cache edge comes before everything below that reads the arrays / ITLB (FE_IPF)
   if (bpu_pipe.out.bpu_seq_txn.valid) {
     if (bpu_pipe.out.bpu_seq_txn.reset) bpu_pipe.reset();
-    else bpu_pipe.seq(next_rf_valid);
+    else {
+      bpu_pipe.seq(next_rf_valid);
+      if (ctx) {
+        const auto &sd = bpu_pipe.last_s3_delta();
+        auto &st = ctx->perf.bpu_s3_stats;
+        st.eval_blks  += sd.eval_blks;
+        st.s3_ovr     += sd.s3_ovr;
+        st.s2_ovr     += sd.s2_ovr;
+        st.bt_flip    += sd.bt_flip;
+        st.sc_flip    += sd.sc_flip;
+        st.loop_flip  += sd.loop_flip;
+        st.rmw_enq    += sd.rmw_enq;
+        st.rmw_drop   += sd.rmw_drop;
+        st.rmw_rd     += sd.rmw_rd;
+        st.rmw_wr     += sd.rmw_wr;
+        st.bt_wb_enq  += sd.bt_wb_enq;
+        st.bt_wb_drop += sd.bt_wb_drop;
+        st.bt_wb_wr   += sd.bt_wb_wr;
+        st.s0_idle    += sd.s0_idle;
+        st.s0_busy    += sd.s0_busy;
+      }
+    }
     if (fpr::on() && fpr::in_dump()) bpu_pipe.dump_hist(static_cast<uint32_t>(fpr::cycle()));
   }
   inst_fifo.seq(inst_port.out.fifo_req);
