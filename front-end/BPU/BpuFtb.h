@@ -29,6 +29,12 @@ constexpr int FTB_ITT_N     = 512;   // Ahead ITT: 4 tables x 512 (2-bank 1RW)
 constexpr int FTB_BRQ_N     = 16;
 constexpr int FTB_REC_N     = 512;
 constexpr uint16_t FTB_TAGE_TAG_MASK = 0x3ffu;
+constexpr int AFTB_SETS  = BPU_AFTB_SETS;
+constexpr int AFTB_WAYS  = BPU_AFTB_WAYS;
+constexpr int AFTB_BANKS = BPU_AFTB_BANKS;
+constexpr int AFTB_TAGB  = BPU_AFTB_TAGB;
+constexpr int AFTB_WRBUF = BPU_AFTB_WRBUF;
+constexpr int AFTB_WRB_N = BPU_AFTB_WRB_N;
 
 // RV64GC B-type / CB-type 12-bit signed halfword relative offset helpers (exact +-4 KB: [-4096, +4094] bytes, UB-free)
 inline bool btbx_off12_fits(pc_t bpc, pc_t target) {
@@ -315,6 +321,104 @@ struct FtbTab {
   }
 };
 
+// Tiny 8-entry tag-only CAM (valid, set, tag, way) preventing duplicate tags on back-to-back AFTB fills
+struct AftbWayWrb {
+  struct Ent {
+    bool valid = false;
+    uint32_t set = 0;
+    uint16_t tag = 0;
+    uint8_t way = 0;
+  };
+  Ent e[AFTB_WRB_N];
+  uint8_t ptr = 0;
+  void reset() {
+    for (int i = 0; i < AFTB_WRB_N; i++) e[i] = Ent{};
+    ptr = 0;
+  }
+  bool lookup(uint32_t set, uint16_t tag, uint8_t &way_out) const {
+    for (int i = 0; i < AFTB_WRB_N; i++) {
+      if (e[i].valid && e[i].set == set && e[i].tag == tag) {
+        way_out = e[i].way;
+        return true;
+      }
+    }
+    return false;
+  }
+  void insert(uint32_t set, uint16_t tag, uint8_t way) {
+    for (int i = 0; i < AFTB_WRB_N; i++) {
+      if (e[i].valid && e[i].set == set && e[i].tag == tag) {
+        e[i].way = way;
+        return;
+      }
+    }
+    e[ptr] = Ent{true, set, tag, way};
+    ptr = static_cast<uint8_t>((ptr + 1) % AFTB_WRB_N);
+  }
+};
+
+// 3-Block Ahead 1-Bank 1RW SRAM FTB (512x8w -> 12x sm12_hsrf_512x72_wm, PC-only index, S2 FastFill only)
+struct AftbTab {
+  int S = AFTB_SETS, W = AFTB_WAYS, B = AFTB_BANKS, set_bits = 9, tag_bits = AFTB_TAGB;
+  std::vector<FtbEnt> e;
+  PlruArray plru;
+  AftbWayWrb wrb;
+
+  void init() {
+    S = AFTB_SETS;
+    W = AFTB_WAYS;
+    B = AFTB_BANKS;
+    set_bits = ceil_log2_u32(static_cast<uint32_t>(S));
+    tag_bits = AFTB_TAGB;
+    e.assign(static_cast<size_t>(S) * W, FtbEnt{});
+    plru.init(S, W);
+    wrb.reset();
+  }
+
+  uint32_t index(pc_t key_base) const {
+    const uint32_t wk = static_cast<uint32_t>(key_base >> SLOT_SHIFT);
+    return (wk ^ (wk >> set_bits)) & static_cast<uint32_t>(S - 1);
+  }
+
+  // Folded tag of cur_base (A(n+2)): 13b distinguishes all blocks within 16KB with 0 alias
+  uint16_t tag(pc_t cur_base) const {
+    const uint32_t wc = static_cast<uint32_t>(cur_base >> SLOT_SHIFT);
+    const uint32_t t = wc ^ (wc >> tag_bits) ^ (wc >> (2 * tag_bits));
+    return static_cast<uint16_t>(t & ((1u << tag_bits) - 1u));
+  }
+
+  void read_set(pc_t key_base, FtbEnt out_set[AFTB_WAYS]) const {
+    const uint32_t s = index(key_base);
+    for (int w = 0; w < W; w++) out_set[w] = e[s * W + w];
+  }
+
+  bool match_set(pc_t cur_base, const FtbEnt in_set[AFTB_WAYS], FtbEnt &out_ent,
+                 uint8_t &hit_way, bool &inv_v, uint8_t &inv_way) const {
+    const uint16_t tg = tag(cur_base);
+    inv_v = false;
+    inv_way = 0;
+    hit_way = 0;
+    bool hit = false;
+    for (int w = 0; w < W; w++) {
+      if (!in_set[w].valid && !inv_v) {
+        inv_v = true;
+        inv_way = static_cast<uint8_t>(w);
+      }
+      if (!hit && in_set[w].valid && in_set[w].tag == tg) {
+        out_ent = in_set[w];
+        hit_way = static_cast<uint8_t>(w);
+        hit = true;
+      }
+    }
+    return hit;
+  }
+
+  // Single-port PLRU is touched at enqueue time; write_way only writes the 1RW SRAM entry.
+  void write_way(uint32_t s, uint8_t w, const FtbEnt &ent) {
+    if (w >= W) return;
+    e[s * W + w] = ent;
+  }
+};
+
 // Block-level 4-table Indirect Target Table (Ahead ITT; 2-bank 1RW, zero T0 read via meta)
 struct BlockItt {
   struct Ent {
@@ -475,6 +579,7 @@ struct FtbAhPipe {
   pc_t key_base = 0;
   uint16_t key_ex_fh[EX_FH_K][EX_TN] = {};
   FtbAhRaw raw{};
+  FtbEnt aftb_set[AFTB_WAYS]{};
 };
 
 struct FtbRaw {
@@ -568,8 +673,9 @@ struct FtbWrBuf {
 };
 
 struct BpuFtb {
-  FtbTab ftb0_;            // S0 uFTB (64 x 4 = 256 FF, 106b + 1b valid, W0/C0 pre-decoded)
+  FtbTab ftb0_;            // S0 uFTB (64 x 4 = 256 FF, 106b + 1b valid, W0/C0 pre-decoded, SEL=1)
   FtbTab ftb1_;            // S1/S2 Main FTB (2048 x 4 = 8192, 4-bank 1RW, 512x432b -> 24 x 512x72 macros)
+  AftbTab aftb_;           // 3-Block Ahead 1-Bank 1RW SRAM FTB (512x8w -> 12 x 512x72_wm, S2 FastFill only)
   FarHiPool far_hi_;       // BTB-X shared FarHi-16 FF pool (16 x 18b upper VA target[38:21])
   ExBlockTage ah_ex_tage_; // 2-Ahead skewed 2-way 6-table ExBlockTage (base counter = FTB slot counter)
   BlockItt aitt_;          // 2-Ahead 4-table ITT (512 x 4)
@@ -590,6 +696,7 @@ struct BpuFtb {
   void reset() {
     ftb0_.init(FTB_S0_N, FTB_S0_W, FTB_S0_TAGB, FTB_S0_TGTB);
     ftb1_.init(FTB_S1_N, FTB_S1_W, FTB_S1_TAGB, 0);
+    aftb_.init();
     far_hi_.init();
     constexpr int ah_w = 2;
     constexpr int ah_s = EX_TAGE_N / ah_w;
@@ -824,15 +931,36 @@ struct BpuFtb {
     g.sc_br_bwd = bwd_bits;
   }
 
+  struct S0AftbInfo {
+    bool uftb_hit = false;
+    bool aftb_hit = false;
+    bool aftb_used = false;
+    uint8_t aftb_way = 0;
+    bool aftb_inv_v = false;
+    uint8_t aftb_inv_way = 0;
+  };
+
   template <class S0GuessT>
   S0GuessT s0_lookup_with_ah(pc_t base, pc_t bnd, const AhDirIttOut &ah_di,
-                             uint8_t rcnt, target_addr_t rtop) const {
+                             uint8_t rcnt, target_addr_t rtop,
+                             const FtbAhPipe *ah_src = nullptr,
+                             S0AftbInfo *info_out = nullptr) const {
     S0GuessT g{};
     g.next = bnd;
-    FtbEnt ent;
-    if (!ftb0_.lookup(base, ent)) return g;
+    S0AftbInfo info{};
+    FtbEnt u_ent{}, a_ent{};
+    info.uftb_hit = ftb0_.lookup(base, u_ent);
+    if (ah_src && ah_src->valid) {
+      info.aftb_hit = aftb_.match_set(base, ah_src->aftb_set, a_ent, info.aftb_way, info.aftb_inv_v, info.aftb_inv_way);
+    }
+    bool have = false;
+    FtbEnt ent{};
+    if (info.uftb_hit) { have = true; ent = u_ent; }
+    else if (info.aftb_hit) { have = true; ent = a_ent; info.aftb_used = true; }
+    if (info_out) *info_out = info;
+    if (!have) return g;
     g.hit = true;
-    // BTB-X uFTB stores exact compressed 106b format (block carried + 3x19b off12 + 36b tgt20/FarHi-16)
+    // BTB-X uFTB/AFTB stores exact compressed 106b/108b format (block carried + 3x19b off12 + 36b tgt20/FarHi-16)
     {
       FtbEnt dec{};
       btbx_decode_ent(base, ent, dec);

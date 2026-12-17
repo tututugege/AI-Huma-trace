@@ -715,6 +715,23 @@ void FrontCore::seq(const FrontTopIn &inp, bool next_rf_valid) {
         st.bt_wb_wr   += sd.bt_wb_wr;
         st.s0_idle    += sd.s0_idle;
         st.s0_busy    += sd.s0_busy;
+        st.s0_issued         += sd.s0_issued;
+        st.s0_ah_v           += sd.s0_ah_v;
+        st.s0_ah_cold        += sd.s0_ah_cold;
+        st.s0_uftb_hit       += sd.s0_uftb_hit;
+        st.s0_aftb_hit       += sd.s0_aftb_hit;
+        st.s0_aftb_only      += sd.s0_aftb_only;
+        st.s0_both_miss      += sd.s0_both_miss;
+        st.s0_aftb_false_hit += sd.s0_aftb_false_hit;
+        st.s1_ovr            += sd.s1_ovr;
+        st.s2_ovr_miss       += sd.s2_ovr_miss;
+        st.s2_ovr_hit        += sd.s2_ovr_hit;
+        st.aftb_wr_enq       += sd.aftb_wr_enq;
+        st.aftb_wr_done      += sd.aftb_wr_done;
+        st.aftb_wr_conflict  += sd.aftb_wr_conflict;
+        st.aftb_wr_drop      += sd.aftb_wr_drop;
+        st.aftb_ff_enq       += sd.aftb_ff_enq;
+        st.aftb_cm_enq       += sd.aftb_cm_enq;
       }
     }
     if (fpr::on() && fpr::in_dump()) bpu_pipe.dump_hist(static_cast<uint32_t>(fpr::cycle()));
