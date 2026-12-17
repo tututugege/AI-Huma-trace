@@ -1,5 +1,6 @@
 // The AXI side of the SoC (include/AxiSubsystem.h).
 #include "AxiSubsystem.h"
+#include "DataPrefetcher.h"
 #include "MemSubsystem.h"
 #include "IoBacking.h"
 #include "config.h"
@@ -10,6 +11,11 @@ namespace {
 bool env_bool(const char *name, bool def_val) {
   if (const char *v = std::getenv(name)) return std::atoi(v) != 0;
   return def_val;
+}
+
+axi_interconnect::AXI_L2 *g_l2_pf_inst = nullptr;
+void l2_ext_pf_trampoline(bool valid, uint32_t line_addr) {
+  if (g_l2_pf_inst) g_l2_pf_inst->set_ext_pf_in(valid, line_addr);
 }
 
 axi_interconnect::AXI_L3Config default_l3_config(bool pf_glob) {
@@ -42,14 +48,14 @@ axi_interconnect::AXI_L2Config default_l2_config(bool pf_glob) {
   cfg.banks = 4;
   cfg.mshr_per_bank = 6;
   cfg.ptw_res_mshr = 1;
-  cfg.pf_res_mshr = 2;
+  cfg.pf_res_mshr = 1;
   cfg.vqd_per_bank = 4;
   cfg.tag_lat = 2;
   cfg.data_lat = 3;
   cfg.resp_extra_lat = 0;
   cfg.pf_bop_enable = pf_glob;
   cfg.pf_bingo_enable = pf_glob;
-  cfg.pf_max_inflight = 2;
+  cfg.pf_max_inflight = 4;
   cfg.send_clean_victims = false;
   cfg.enforce_1rw_data = true;
   return cfg;
@@ -66,6 +72,8 @@ void AxiSubsystem::init() {
   l2.write_ports = interconnect.write_ports;
   l2.set_config(l2_cfg);
   l2.init();
+  g_l2_pf_inst = &l2;
+  g_l2_ext_pf_in = l2_ext_pf_trampoline;
 
   l3.set_config(l3_cfg);
   l3.init();

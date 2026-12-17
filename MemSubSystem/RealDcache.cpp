@@ -1288,6 +1288,10 @@ void RealDcache::stage2() {
             // the line is in the write buffer / the cache / an MSHR, or the MSHRs are reserved for demand misses: the prefetch is dropped
         } else {
             out.dcache2mshr->mshr_req[pf_slot] = MSHRReq{.valid = true, .addr = slot.addr, .is_prefetch = true, .no_fill = pf_llc_only, .vcolor = pf_vc};
+            if (!pf_llc_only) {
+                pf.s2_pf_alloc_v = true;
+                pf.s2_pf_alloc_line = (slot.addr >> 6) & pf::wmask(PF_LINE_BITS);
+            }
             mshr_free_entries--;
         }
     }
