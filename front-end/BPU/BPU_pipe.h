@@ -1,16 +1,19 @@
 #pragma once
-// Single-set unified 2-Ahead block branch predictor (fe-2ahead).
+// Single-set unified 2-Ahead + S3 Late-Override block branch predictor (fe-2ahead + unified S3).
 // Matches rtl/frontend/bpu/ cycle-for-cycle (rtl/docs/modules/bpu.md).
 //
-//   A0 / A1         2-Ahead read: the block issued in S0 launches the 2-way 6-table Ahead ExBlockTage + 4-table Ahead ITT read
-//                   keyed by itself (A0); the raw result is registered (A1) and selects the directions / ITT target of the block
-//                   issued two S0 issues later.
-//   S0 (0 bubble)   uFTB (256 = 64x4 FF) lookup with the A1 directions / ITT target; pushes spec hist/RAS.
-//   S1 (1 bubble)   Exact-PC Main FTB 1RW SRAM read (u_ftb1, 2 banks); self0: an A0 read keyed by this block itself
-//                   is reused when the block has no 2-Ahead read of its own.
-//   S2 (2 bubbles)  Final evaluation & override (same-cycle S0 re-issue, BPU_FAST_OVR); writes Unified FTQ-64,
-//                   rec_[256] & ftb_rec_[512]; uFTB FastFill on a Main-FTB-hit taken block the uFTB missed.
-//   Train           1-branch/cycle commit queue; T0 pops the record, T1 (one register later) writes via ftb_rec meta + WRBypass + PLRU.
+//   A0 / A1         2-Ahead read: S0 launches 2-way skewed 6-table Ahead ExBlockTage + 4-table Ahead ITT read
+//                   keyed by itself (A0); raw result is registered (A1) for the block two S0 issues later.
+//   S0 (0 bubble)   uFTB (256 = 64x4 FF) lookup with A1 directions/ITT; pushes spec hist/RAS.
+//                   Simultaneously launches 1RW SRAM reads for u_ftb1 + Compact SC (8m) + BackTAGE 4t (8m) from pure FFs!
+//   S1 (1 bubble)   Main FTB1 tag match + self0 capture; PURE FF latch of SC & BackTAGE SRAM Q (0 logic, ~0.45 ns).
+//   S2 (2 bubbles)  (1) Untouched bpu_eval S2 final eval/override, FTQ write & u_rf_rec write.
+//                   (2) Decoupled pure-FF parallel late eval: BackTAGE 4t (pol=2) -> SC (c2_pack8_blklht 5b static)
+//                       -> LoopPredHw (64e 16x4 + ovl16 FF) -> latch r_s3_q (priority: L_hw > SC > BackTAGE > S2).
+//   S3 (3 bubbles)  Pure-FF s3_patch: on rare flip, in-place FTQ patch at s2_ptr-1 + 1-cycle PD guard, O(1) history
+//                   recovery, 0 cold-redirect stall, 0 ICache/InstFIFO rollback! Single-port u_rec[512] write from r_s3_q.
+//   Train           1-branch/cycle commit queue; T0 pops u_rec -> T1 builds plans -> T2 writes ExTAGE/ITT/BackTAGE(WrBuf)
+//                   + SC 2-bit filtered 1RW RMW commit queue (Predict-Always-Wins on idle S0 cycles).
 #include "BPU.h"
 #include "BpuFtb.h"
 #include "fpr.h"
@@ -25,16 +28,19 @@ class FtqIbuf;
 
 namespace bpuf {
 
-constexpr int MAIN_LAT = 2;     // S0 -> S1 (1RW SRAM read) -> S2 (final eval/override)
+constexpr int MAIN_LAT = 2;              // S0 -> S1 -> S2 (main eval) -> S3 (pure-FF patch)
 inline int cfg_pair() { return 1; }
-constexpr int PQ = 64;          // PTAB checkpoint records
-constexpr int HR_BITS = 256;    // circular global-history ring (covers max history EX_GHR_LEN[5] = 178)
+constexpr int PQ = 64;                   // PTAB checkpoint records
+constexpr int HR_BITS = BPU_HR_BITS;     // 1024-bit unified circular GHR ring (ExTAGE<=178, SC<=40, BackTAGE<=700)
 constexpr uint32_t HR_MASK = HR_BITS - 1u;
 
 struct HistRing {
   uint64_t bits[HR_BITS / 64] = {};
   uint32_t head = 0;
   uint16_t ex_fh[EX_FH_K][EX_TN] = {};
+  uint16_t sc_fh[SC_GEHL_N] = {};
+  uint16_t bt_fh[BT_FH_K][BT_TN] = {};
+
   bool back(uint32_t k) const { const uint32_t p = (head - 1 - k) & HR_MASK; return (bits[p >> 6] >> (p & 63)) & 1; }
   void push(bool dir) {
     for (int i = 0; i < EX_TN; i++) {
@@ -47,6 +53,29 @@ struct HistRing {
         v = ((v << 1) & ((1u << len) - 1u)) | (uint32_t(dir) ^ hi);
         v ^= ob << (uint32_t(EX_GHR_LEN[i]) % len);
         ex_fh[k][i] = static_cast<uint16_t>(v);
+      }
+    }
+    for (int g = 0; g < SC_GEHL_N; g++) {
+      const uint32_t p = (head - uint32_t(SC_GHR_LEN[g])) & HR_MASK;
+      const uint32_t ob = (bits[p >> 6] >> (p & 63)) & 1u;
+      const uint32_t len = uint32_t(SC_FH_LEN);
+      uint32_t v = sc_fh[g];
+      const uint32_t hi = (v >> (len - 1)) & 1u;
+      v = ((v << 1) & ((1u << len) - 1u)) | (uint32_t(dir) ^ hi);
+      v ^= ob << (uint32_t(SC_GHR_LEN[g]) % len);
+      sc_fh[g] = static_cast<uint16_t>(v);
+    }
+    for (int i = 0; i < BT_TN; i++) {
+      const uint32_t gl = uint32_t(BT_GHR_LEN[i]);
+      const uint32_t p = (head - gl) & HR_MASK;
+      const uint32_t ob = (bits[p >> 6] >> (p & 63)) & 1u;
+      for (int k = 0; k < BT_FH_K; k++) {
+        const uint32_t len = uint32_t(BT_FH_LEN[k]);
+        uint32_t v = bt_fh[k][i];
+        const uint32_t hi = (v >> (len - 1)) & 1u;
+        v = ((v << 1) & ((1u << len) - 1u)) | (uint32_t(dir) ^ hi);
+        v ^= ob << (gl % len);
+        bt_fh[k][i] = static_cast<uint16_t>(v);
       }
     }
     const uint32_t p = head;
@@ -78,10 +107,16 @@ struct RasQ {
   }
 };
 
+// Stored in u_rf_rec[256]: 337b (main) + 2b (head 8->10) + 52b (SC) + 128b (BackTAGE bt_fh) = 519b <= 4x140 = 560b!
 struct Ckpt {
   pc_t base = 0;
   uint32_t head = 0;
   uint16_t ex_fh[EX_FH_K][EX_TN] = {};
+  uint16_t sc_fh[SC_GEHL_N] = {};         // sc_fh[0] exact 4b + sc_fh[1..2] 2x9b = 22b
+  uint16_t bt_fh[BT_FH_K][BT_TN] = {};    // 4x(9+12+11) = 128b
+  uint16_t cghr = 0;                      // 12b
+  uint16_t bw_hist = 0;                   // 10b
+  uint8_t imli = 0;                       // 8b
   uint8_t ras_tosr = 0, ras_tosw = 0, ras_cnt = 0;
   target_addr_t ras_top = 0;
   bool ah_v = false;
@@ -96,6 +131,7 @@ struct S0Guess {
   uint8_t nbits = 0, bits = 0;
   uint8_t ras_op = 0;
   target_addr_t ras_val = 0;
+  uint8_t cghr_n = 0, cghr_bits = 0, sc_br_bwd = 0;
 };
 
 struct TrainPipeEnt {
@@ -111,6 +147,7 @@ struct MainOut {
   bool taken = false;
   uint8_t nbits = 0, bits = 0, ras_op = 0;
   target_addr_t ras_val = 0;
+  uint8_t cghr_n = 0, cghr_bits = 0, sc_br_bwd = 0;
   bool rvc = false, carried = false;
   bool dir[FW] = {};
   PredMeta meta;
@@ -127,17 +164,38 @@ struct Blk {
   Ckpt ck;
   BpuFtb::AhDirIttOut ah_dir_itt{};
   BpuFtb::AhMeta ah_meta{};
+  uint16_t s0_blk_lht = 0;  // 10-bit pre-update blk_lht value (exact O(1) undo on S2/S3 ovr; 0 640b snapshots!)
 };
 
 struct RecP { Ckpt ck; pc_t base = 0; uint16_t id = 0; uint8_t epoch = 0; bool valid = false; };
 
+// Registered output of S2-pureFF late evaluation -> pure-FF S3-patch & single-port u_rec write!
+struct S3Blk {
+  bool valid = false, s3_ovr = false, ftb_hit = false, s2_out_taken = false, s2_ah_self0 = false;
+  uint16_t rec_id = 0;
+  uint8_t sc_pred_mask = 0, sc_low_conf_mask = 0x0fu;
+  Blk blk{};
+  FtbEnt ftb_ent{};
+  MainOut s3_out{};
+  BpuFtb::S2Meta s2_meta{};
+  BpuFtb::AhMeta s2_ah_meta{};
+  BackTage::Meta bt_meta{};
+  LoopPredHw::S2Update lp_upd{};
+};
+
 struct Decision {
-  bool valid = false, ovr = false, s2_ah_self0 = false;
-  uint8_t squash_n = 0;
+  bool valid = false, s2_ah_self0 = false;
   const Blk *blk = nullptr;
   MainOut out;
   BpuFtb::S2Meta s2_meta{};
   BpuFtb::AhMeta s2_ah_meta{};
+  bool s2_itt_hit = false;
+  target_addr_t s2_itt_tgt = 0;
+  FtbEnt s2_dec_ent{};
+  bool ovr = false, sc_ovr = false, sc_patch = false;
+  uint8_t squash_n = 0;
+  MainOut ovr_out;
+  MainOut sc_out;
 };
 
 // MODULE front.core.bpu_pipe
@@ -171,13 +229,23 @@ class BpuPipe {
     uint16_t blk_seq = 0;
     uint8_t epoch = 0;
     Blk R[MAIN_LAT];
+    S3Blk R_s3{};
+    // S0-launched 1RW SRAM outputs latched in S1 (pure FF) -> consumed in S2-pureFF!
+    CompactSc::Raw s1_sc_raw{};
+    CompactSc::Raw s2_sc_raw{};
+    BackTage::Raw s1_bt_raw{};
+    BackTage::Raw s2_bt_raw{};
     FtbEnt s1_ftb_set[FTB_S1_W]{}; // S0-launched Main FTB1 SRAM read output, matched in S1
     FtbRaw ftb_raw;                // S1-matched Main FTB1 entry registered for S2
     bool replay_pending = false;
-    FtbAhPipe ah_pipe;     // A0: 2-Ahead read launched this cycle
-    FtbAhPipe ah_a1_raw;   // A1: registered A0 result, used by the next S0 issue
+    FtbAhPipe ah_pipe;             // A0: 2-Ahead read launched this cycle
+    FtbAhPipe ah_a1_raw;           // A1: registered A0 result, used by the next S0 issue
     FtbTrkState ftb_trk;
     HistRing spec, arch;
+    uint16_t spec_cghr = 0, arch_cghr = 0;
+    uint16_t spec_bw_hist = 0, arch_bw_hist = 0;
+    uint8_t spec_imli = 0, arch_imli = 0;
+    ScBlkLhtArr spec_blk_lht{}, arch_blk_lht{};
     RasQ sras;
     RasC aras;
     // 1-entry pending Main FTB write buffer (prediction reads always win the 1RW banks)
@@ -192,9 +260,10 @@ class BpuPipe {
     TrainPipeEnt train_pipe{};
     // 2-bank 1RW u_rec (BRQ pre-read valid; u_rf_rec is 0-cycle read-priority 1RW using out_rf_valid)
     bool brq_rd_v = false;
-    // T1 -> T2 ExTAGE / ITT / uFTB write pipeline registers (bpu_ftb_arrays.sv)
+    // T1 -> T2 ExTAGE / ITT / BackTAGE / uFTB write pipeline registers
     BpuFtb::TageUpdPipe tage_upd_q{};
     BpuFtb::IttUpdPipe itt_upd_q{};
+    BackTage::UpdPipe bt_upd_q{};
     struct UftbWrPipe {
       bool valid = false;
       pc_t base = 0;
@@ -235,8 +304,20 @@ class BpuPipe {
     BpuFtb::CommitPlan cp{};
     ExBlockTage::WritePlan t2_tage_wp{};
     BlockItt::WritePlan t2_itt_wp{};
+    BackTage::WritePlan t2_bt_wp{};
     BpuFtb::TageUpdPipe next_tage_upd{};
     BpuFtb::IttUpdPipe next_itt_upd{};
+    BackTage::UpdPipe next_bt_upd{};
+    CompactSc::UpdReq next_sc_upd{};
+    bool s0_late_rd_busy = false;
+    bool s3_loop_upd_v = false;
+    LoopPredHw::S2Update s3_loop_upd{};
+    bool do_loop_refetch = false;
+    struct LoopCmEv { pc_t pc = 0; uint8_t ty = 0; bool actual_dir = false; bool pred_dir = false; };
+    bool loop_cm_v = false;
+    LoopCmEv loop_cm_ev{};
+    bool st_eval = false, st_s3_ovr = false, st_s2_ovr = false;
+    bool st_bt_flip = false, st_sc_flip = false, st_loop_flip = false;
     bool do_ftb1_wr = false;
     FtbWrBuf ftb1_wr{};
     FtbWrBuf next_ftb1_wb{};
@@ -266,8 +347,17 @@ class BpuPipe {
       cp = BpuFtb::CommitPlan{};
       t2_tage_wp = ExBlockTage::WritePlan{};
       t2_itt_wp = BlockItt::WritePlan{};
+      t2_bt_wp = BackTage::WritePlan{};
       next_tage_upd = BpuFtb::TageUpdPipe{};
       next_itt_upd = BpuFtb::IttUpdPipe{};
+      next_bt_upd = BackTage::UpdPipe{};
+      next_sc_upd = CompactSc::UpdReq{};
+      s0_late_rd_busy = false;
+      s3_loop_upd_v = false;
+      do_loop_refetch = false;
+      loop_cm_v = false;
+      st_eval = st_s3_ovr = st_s2_ovr = false;
+      st_bt_flip = st_sc_flip = st_loop_flip = false;
       do_ftb1_wr = false;
       next_ftb1_wb = FtbWrBuf{};
       do_clr_ftb0 = do_fast_ftb0 = do_clr_wr = do_clr_rd = false;
@@ -288,24 +378,33 @@ class BpuPipe {
   FtbBlkRec ftb_rec_[FTB_REC_N];
   RecP rec_[256];
 
-  // Same-Page Line-Straddle 2-Fetch: full 32B block (16 halfwords), truncating only at 4KB page boundary.
   static pc_t block_bnd(pc_t base) {
     const pc_t mask = ~static_cast<pc_t>(4096u - 1u);
     const pc_t plus = base + FW * SLOT_BYTES;
     return (base & mask) != (plus & mask) ? (plus & mask) : plus;
   }
 
-  static Ckpt take_ckpt(const HistRing &h, const RasQ &r) {
+  static Ckpt take_ckpt(const HistRing &h, const RasQ &r, uint16_t cghr, uint16_t bw_hist, uint8_t imli) {
     Ckpt c;
     c.head = h.head;
     std::memcpy(c.ex_fh, h.ex_fh, sizeof(c.ex_fh));
+    std::memcpy(c.sc_fh, h.sc_fh, sizeof(c.sc_fh));
+    std::memcpy(c.bt_fh, h.bt_fh, sizeof(c.bt_fh));
+    c.cghr = cghr;
+    c.bw_hist = bw_hist;
+    c.imli = imli;
     c.ras_tosr = r.tosr; c.ras_tosw = r.tosw; c.ras_cnt = r.cnt; c.ras_top = r.top();
     return c;
   }
 
-  static void restore(const Ckpt &c, HistRing &h, RasQ &r) {
+  static void restore(const Ckpt &c, HistRing &h, RasQ &r, uint16_t &cghr, uint16_t &bw_hist, uint8_t &imli) {
     h.head = c.head;
     std::memcpy(h.ex_fh, c.ex_fh, sizeof(h.ex_fh));
+    std::memcpy(h.sc_fh, c.sc_fh, sizeof(h.sc_fh));
+    std::memcpy(h.bt_fh, c.bt_fh, sizeof(h.bt_fh));
+    cghr = c.cghr;
+    bw_hist = c.bw_hist;
+    imli = c.imli;
     r.tosr = c.ras_tosr; r.tosw = c.ras_tosw; r.cnt = c.ras_cnt;
   }
 
@@ -320,7 +419,8 @@ class BpuPipe {
     for (int i = 0; i < hsym_; i++) a.push((b >> i) & 1);
   }
 
-  static bool disagree(const MainOut &o, const S0Guess &g) {
+  template <class A, class B>
+  static bool disagree(const A &o, const B &g) {
     return o.next != g.next || o.taken != g.taken || o.ras_op != g.ras_op ||
            (o.ras_op == 1 && o.ras_val != g.ras_val) || o.nbits != g.nbits || (o.nbits && o.bits != g.bits);
   }
@@ -340,12 +440,17 @@ class BpuPipe {
       const pc_t diff = in.rf_pc - rc.base;
       if ((diff & (SLOT_BYTES - 1)) || (diff >> SLOT_SHIFT) >= FW) return false;
     }
-    restore(rc.ck, n.spec, n.sras);
+    restore(rc.ck, n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
+    n.spec_blk_lht = n.arch_blk_lht;
     const bool tk = (in.rf_type == BR_DIRECT) ? (in.refetch_address != in.rf_pc + ilen_of(in.rf_is_rvc)) : true;
     const uint8_t nb = tk ? hsym_ : 0, bs = tk ? hist_sym(in.rf_pc, in.refetch_address) : 0;
     const uint8_t rop = br_call(in.rf_type) ? 1 : (in.rf_type == BR_RET ? 2 : 0);
     hp("REPAIR", in.rf_pc, in.refetch_address, nb, bs);
     push_bits(nb, bs, rop, in.rf_pc + ilen_of(in.rf_is_rvc), n.spec, n.sras);
+    if (in.rf_type == BR_DIRECT) {
+      ScHistHelpers::push_scalar(n.spec_cghr, n.spec_bw_hist, n.spec_imli, tk, in.refetch_address < in.rf_pc);
+      ScHistHelpers::push_blk_lht(n.spec_blk_lht, static_cast<uint32_t>(rc.base >> SLOT_SHIFT), tk);
+    }
     return true;
   }
 
@@ -362,7 +467,8 @@ class BpuPipe {
   static void fill_ftb_rec(FtbBlkRec &dst, uint16_t id, pc_t base, const Ckpt &ck,
                            bool ah_v, pc_t ah_key_base, const uint16_t ah_key_ex_fh[EX_FH_K][EX_TN],
                            const BpuFtb::S2Meta &s2m, const BpuFtb::AhMeta &ahm,
-                           bool ah_self0 = false, pc_t prev_base = 0) {
+                           bool ah_self0, pc_t prev_base, uint16_t blk_lht,
+                           uint8_t sc_pm, uint8_t sc_lm, const BackTage::Meta &btm) {
     dst.valid = true;
     dst.id = id;
     dst.base = base;
@@ -377,6 +483,14 @@ class BpuPipe {
     dst.ftb1_meta = s2m.ftb;
     dst.ah_ex_tage_meta = ahm.ex_tage;
     dst.ah_itt_meta = ahm.itt;
+    std::memcpy(dst.sc_fh, ck.sc_fh, sizeof dst.sc_fh);
+    dst.sc_cghr = ck.cghr;
+    dst.sc_bw_hist = ck.bw_hist;
+    dst.sc_imli = ck.imli;
+    dst.sc_blk_lht = blk_lht;
+    dst.sc_pred_mask = sc_pm;
+    dst.sc_low_conf_mask = sc_lm;
+    dst.bt_meta = btm;
   }
 
  public:
@@ -399,9 +513,6 @@ class BpuPipe {
       bnd = block_bnd(ft.start);
     }
     const uint8_t off = static_cast<uint8_t>((pc - ft.start) >> SLOT_SHIFT);
-    // A block is cut only at a taken branch or its boundary, never at a predicted-taken / actually-not-taken branch:
-    // the old prediction here came from the S2 ExBlockTage of the two-set predictor, which the single-set design never
-    // trained (always not taken), so dropping it keeps the warm-up result unchanged.
     const bool taken = (ty != BR_NONCTL) && dir;
     if (ty != BR_NONCTL && ft.nbr < FW) {
       FtbTrkBr &b = ft.br[ft.nbr++];
@@ -409,6 +520,10 @@ class BpuPipe {
       b.actual_dir = taken; b.pred_dir = false; b.alt_pred = false; b.pcpn = TN; b.target = target;
     }
     push_arch(n.arch, pc, taken, target, ty);
+    if (ty == BR_DIRECT) {
+      ScHistHelpers::push_scalar(n.arch_cghr, n.arch_bw_hist, n.arch_imli, taken, target < pc);
+      ScHistHelpers::push_blk_lht(n.arch_blk_lht, static_cast<uint32_t>(ft.start >> SLOT_SHIFT), taken);
+    }
     if (br_call(ty)) n.aras.push(pc + ilen_of(rvc));
     else if (ty == BR_RET) n.aras.pop();
     if (taken) {
@@ -425,11 +540,32 @@ class BpuPipe {
       ft.expect = nxt;
     }
   }
-  void warm_finish() { (*stp_).spec = (*stp_).arch; (*stp_).sras = RasQ::from_commit((*stp_).aras); }
+  void warm_finish() {
+    (*stp_).spec = (*stp_).arch;
+    (*stp_).sras = RasQ::from_commit((*stp_).aras);
+    (*stp_).spec_cghr = (*stp_).arch_cghr;
+    (*stp_).spec_bw_hist = (*stp_).arch_bw_hist;
+    (*stp_).spec_imli = (*stp_).arch_imli;
+    (*stp_).spec_blk_lht = (*stp_).arch_blk_lht;
+  }
+
+  struct S3StatDelta {
+    uint64_t eval_blks = 0, s3_ovr = 0, s2_ovr = 0;
+    uint64_t bt_flip = 0, sc_flip = 0, loop_flip = 0;
+    uint64_t rmw_enq = 0, rmw_drop = 0, rmw_rd = 0, rmw_wr = 0;
+    uint64_t bt_wb_enq = 0, bt_wb_drop = 0, bt_wb_wr = 0;
+    uint64_t s0_idle = 0, s0_busy = 0;
+  };
+  S3StatDelta last_s3_delta_{};
 
   BpuPipe() { reset(); }
   void comb_cycle(const InputPayload &in, const Decision &d, OutputPayload &out) { comb(in, d, out, txn_d_); txn_d_valid_ = true; }
-  void seq(bool next_rf_valid = false) { if (txn_d_valid_) commit(txn_d_, next_rf_valid); txn_d_valid_ = false; }
+  void seq(bool next_rf_valid = false) {
+    last_s3_delta_ = {};
+    if (txn_d_valid_) commit(txn_d_, next_rf_valid, last_s3_delta_);
+    txn_d_valid_ = false;
+  }
+  const S3StatDelta &last_s3_delta() const { return last_s3_delta_; }
 
   void dump_hist(uint32_t c) const {
     auto fhash = [](const HistRing &h) { uint64_t x = 1469598103934665603ull; for (int k = 0; k < EX_FH_K; k++) for (int i = 0; i < EX_TN; i++) x = (x ^ h.ex_fh[k][i]) * 1099511628211ull; return x; };
@@ -440,6 +576,13 @@ class BpuPipe {
 
   static constexpr int depth() { return MAIN_LAT; }
   uint8_t hold_n() const { return ((*stp_).R[0].valid && (*stp_).R[0].sq) ? 1 : 0; }
+  uint8_t eff_hold_n(const Decision &d) const {
+    const uint8_t base = hold_n();
+    return (d.sc_ovr && d.squash_n > base) ? d.squash_n : base;
+  }
+  bool pd_must_wait(uint32_t pd_idx, uint32_t s2_idx, const Decision &d) const {
+    return d.sc_patch && (pd_idx == ((s2_idx - 1u) & (FTQ_SIZE - 1u)));
+  }
 
   void reset() {
     for (auto &r : rec_) r.valid = false;
@@ -449,15 +592,25 @@ class BpuPipe {
   }
 
   void decide(bool refetch, Decision &d) const {
-    d.valid = d.ovr = d.s2_ah_self0 = false;
-    d.squash_n = 0;
+    d = Decision{};
+    if (refetch) return;
+    // Pure-FF S3-patch override (0 logic levels from R_s3 FFs!)
+    if ((*stp_).R_s3.valid && (*stp_).R_s3.s3_ovr) {
+      d.sc_ovr = d.ovr = d.sc_patch = true;
+      d.sc_out = d.ovr_out = (*stp_).R_s3.s3_out;
+      d.squash_n = uint8_t(((*stp_).R[1].valid ? 1 : 0) + ((*stp_).R[0].valid ? 1 : 0));
+      return;
+    }
+    // Untouched S2 bpu_eval decision
     const Blk &b = (*stp_).R[MAIN_LAT - 1];
-    if (refetch || !b.valid) return;
+    if (!b.valid) return;
     d.valid = true;
     d.blk = &b;
     ftb_.s2_select(b.base, b.bnd, (*stp_).ftb_raw, b.ah_v, b.ah_dir_itt, b.ah_meta, b.ck.ex_fh,
-                   b.ck.ras_cnt, b.ck.ras_top, d.out, &d.s2_meta, &d.s2_ah_meta, &d.s2_ah_self0);
+                   b.ck.ras_cnt, b.ck.ras_top, d.out, &d.s2_meta, &d.s2_ah_meta, &d.s2_ah_self0,
+                   &d.s2_itt_hit, &d.s2_itt_tgt, &d.s2_dec_ent);
     d.ovr = disagree(d.out, b.g);
+    d.ovr_out = d.out;
     if (d.ovr) d.squash_n = (*stp_).R[0].valid ? 1 : 0;
   }
 
@@ -467,6 +620,27 @@ class BpuPipe {
     State &n = st_;
     const uint16_t seq0 = n.blk_seq;
     const uint8_t epoch0 = n.epoch;
+
+    // Capture all pre-mutation FF states for S0/S1/S2/S3!
+    const pc_t s0_pc_start = n.pc;
+    const uint16_t s0_cghr_start = n.spec_cghr;
+    const uint16_t s0_bw_start = n.spec_bw_hist;
+    const uint8_t s0_imli_start = n.spec_imli;
+    const uint16_t s0_blk_lht_start = n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT))];
+    uint16_t s0_sc_fh_start[SC_GEHL_N];
+    uint16_t s0_bt_fh_start[BT_FH_K][BT_TN];
+    std::memcpy(s0_sc_fh_start, n.spec.sc_fh, sizeof s0_sc_fh_start);
+    std::memcpy(s0_bt_fh_start, n.spec.bt_fh, sizeof s0_bt_fh_start);
+    const Blk s1_blk = n.R[0];
+    const Blk s2_blk = n.R[MAIN_LAT - 1];
+    const S3Blk s3_blk = n.R_s3;
+    const bool s3_ovr_ff = s3_blk.valid && s3_blk.s3_ovr;
+    const FtbRaw s2_ftb_raw = n.ftb_raw;
+    const CompactSc::Raw s1_sc_raw_cur = n.s1_sc_raw;
+    const CompactSc::Raw s2_sc_raw_cur = n.s2_sc_raw;
+    const BackTage::Raw s1_bt_raw_cur = n.s1_bt_raw;
+    const BackTage::Raw s2_bt_raw_cur = n.s2_bt_raw;
+
     Ckpt pd_rec; bool pd_have = false;
     if (in.pd.valid && n.pq_n > 0) {
       pd_rec = n.pq[n.pq_h]; pd_have = true;
@@ -494,7 +668,6 @@ class BpuPipe {
       b.base = pc;
       b.bnd = block_bnd(b.base);
       b.prev_base = n.prev_base;
-      // A1 (the read launched two issues ago) gives this block's directions / ITT target
       const FtbAhPipe &ah_src = old_ah_a1_raw;
       b.ah_v = ah_src.valid;
       b.ah_key_base = ah_src.key_base;
@@ -504,8 +677,9 @@ class BpuPipe {
       }
       b.g = ftb_.s0_lookup_with_ah<S0Guess>(b.base, b.bnd, b.ah_dir_itt, n.sras.cnt, n.sras.top());
       b.ah_hit = b.g.hit && b.ah_v;
-
-      b.ck = take_ckpt(n.spec, n.sras);
+      const uint32_t bw = static_cast<uint32_t>(b.base >> SLOT_SHIFT);
+      b.s0_blk_lht = n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(bw)];
+      b.ck = take_ckpt(n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
       b.ck.base = b.base;
       b.ck.ah_v = b.ah_v;
       b.ck.ah_key_base = b.ah_key_base;
@@ -513,16 +687,28 @@ class BpuPipe {
       b.sq = n.R[1].valid;
       hp("S0", b.base, b.g.next, b.g.nbits, b.g.bits);
       push_bits(b.g.nbits, b.g.bits, b.g.ras_op, b.g.ras_val, n.spec, n.sras);
+      ScHistHelpers::push_blk(n.spec_blk_lht, bw, b.g.cghr_n, b.g.cghr_bits, b.g.sc_br_bwd,
+                              n.spec_cghr, n.spec_bw_hist, n.spec_imli);
 
-      n.ah_a1_raw = old_ah_a0;          // A0 -> A1
+      n.ah_a1_raw = old_ah_a0;
       n.ah_a1_raw.path_bit = b.base != block_bnd(old_ah_a0.key_base);
-      launch_a0(b.base, b.ck.ex_fh);    // A0 keyed by this block
+      launch_a0(b.base, b.ck.ex_fh);
 
       n.pc = b.g.next;
       n.prev_base = b.base;
       out.icache_read_valid = true;
       out.fetch_address = b.base;
     };
+
+    // Single-port 2-bank 1RW u_rec[512] write at S3 from pure FF R_s3 (0 S2 setup path, 0 2nd write port!)
+    if (s3_blk.valid && !in.refetch) {
+      t.ftb_rec_v = true;
+      fill_ftb_rec(t.ftb_rec, s3_blk.rec_id, s3_blk.blk.base, s3_blk.blk.ck,
+                   s3_blk.blk.ah_v, s3_blk.blk.ah_key_base, s3_blk.blk.ah_key_ex_fh,
+                   s3_blk.s2_meta, s3_blk.s2_ah_meta, s3_blk.s2_ah_self0,
+                   s3_blk.blk.prev_base, s3_blk.blk.s0_blk_lht,
+                   s3_blk.sc_pred_mask, s3_blk.sc_low_conf_mask, s3_blk.bt_meta);
+    }
 
     if (d.valid) {
       if (n.pq_n < PQ) { n.pq[(n.pq_h + n.pq_n) % PQ] = d.blk->ck; n.pq_n++; }
@@ -533,11 +719,6 @@ class BpuPipe {
       out.predict_next_fetch_address = d.out.next;
       t.rec_v = true;
       t.rec.ck = d.blk->ck; t.rec.base = d.blk->base; t.rec.id = seq0; t.rec.epoch = epoch0; t.rec.valid = true;
-      t.ftb_rec_v = true;
-      fill_ftb_rec(t.ftb_rec, seq0, d.blk->base, d.blk->ck,
-                   d.blk->ah_v, d.blk->ah_key_base, d.blk->ah_key_ex_fh,
-                   d.s2_meta, d.s2_ah_meta, d.s2_ah_self0, d.blk->prev_base);
-      // uFTB FastFill: Main FTB hit, uFTB missed, taken -> mirror the entry into the uFTB now (not at commit)
       if (d.s2_meta.ftb.hit && !d.blk->g.hit && d.out.taken) {
         t.do_fast_ftb0 = true;
         t.fast_ftb0_base = d.blk->base;
@@ -547,50 +728,109 @@ class BpuPipe {
       n.blk_seq = seq0 + 1;
     }
 
-    const Blk s1_blk = n.R[0];  // registered S1 block matching S0-launched Main FTB1 read this cycle
-    const Blk s2_blk = n.R[MAIN_LAT - 1];  // registered last-stage block evaluated by decide() before R shifts!
-    const pc_t s0_pc_start = n.pc;
+    if (!in.refetch) {
+      if (d.sc_ovr) t.st_s3_ovr = true;
+      else if (d.ovr) t.st_s2_ovr = true;
+    }
+
+    // ---- S3 pure-FF LoopPredHw apply_s3 (graduating R_s3, decoupled from S2!) ----
+    const LoopPredHw::S2Update s3_lp_bypass =
+        (s3_blk.valid && !in.refetch) ? s3_blk.lp_upd : LoopPredHw::S2Update{};
+    if (s3_blk.valid && !in.refetch && s3_blk.lp_upd.n > 0) {
+      t.s3_loop_upd_v = true;
+      t.s3_loop_upd = s3_blk.lp_upd;
+    }
+
+    // ---- S2-pureFF parallel late evaluation -> latch R_s3 (100% decoupled from S2 bpu_eval outputs!) ----
+    if (d.valid && !in.refetch) {
+      t.st_eval = s2_ftb_raw.ftb_hit;
+      const BackTageIdx bt_ix = make_btage_index(s2_blk.base, s2_blk.ck.bt_fh);
+      MainOut s3_o{};
+      BackTage::Meta bt_m{};
+      uint8_t sc_pm = 0, sc_lm = 0x0fu;
+      LoopPredHw::S2Update lupd{};
+      BpuFtb::S2LateStats lstat{};
+      const bool fl = ftb_.s2_late_eval(
+          s2_blk.base, s2_blk.bnd, s2_ftb_raw.ftb_hit, d.s2_dec_ent,
+          s2_blk.ah_v || d.s2_ah_self0, d.s2_ah_meta,
+          d.s2_itt_hit, d.s2_itt_tgt, s2_blk.ck.ras_cnt, s2_blk.ck.ras_top,
+          d.out, bt_ix, s2_bt_raw_cur, s2_sc_raw_cur, s3_lp_bypass,
+          s3_o, bt_m, sc_pm, sc_lm, lupd, lstat);
+      const bool ovr_s3 = fl && disagree(s3_o, d.out);
+      if (ovr_s3) {
+        t.st_bt_flip = lstat.bt_flipped;
+        t.st_sc_flip = lstat.sc_flipped;
+        t.st_loop_flip = lstat.loop_flipped;
+      }
+      n.R_s3 = S3Blk{true, ovr_s3, s2_ftb_raw.ftb_hit, d.out.taken, d.s2_ah_self0,
+                     seq0, sc_pm, sc_lm, s2_blk, s2_ftb_raw.ent,
+                     ovr_s3 ? s3_o : d.out, d.s2_meta, d.s2_ah_meta, bt_m, lupd};
+    } else {
+      n.R_s3.valid = false;
+    }
     n.R[1] = n.R[0];
     n.R[0].valid = false;
 
     auto clear_R = [&] { for (int i = 0; i < MAIN_LAT; i++) n.R[i].valid = false; };
     if (in.refetch) {
       clear_R();
+      n.R_s3.valid = false;
       n.replay_pending = false;
       n.ah_pipe.valid = false;
       n.ah_a1_raw.valid = false;
       n.pc = in.refetch_address;
       n.prev_base = 0;
+      t.do_loop_refetch = true;
       if (in.refetch_pd && in.pd.valid && in.pd.flush && pd_have) {
-        restore(pd_rec, n.spec, n.sras);
+        restore(pd_rec, n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
+        n.spec_blk_lht = n.arch_blk_lht;
         hp("PDFIX", 0, 0, in.pd.nbits, in.pd.bits);
         push_bits(in.pd.nbits, in.pd.bits, in.pd.ras_op, in.pd.ras_val, n.spec, n.sras);
       } else if (!(in.rf_valid && repair_blk(in, n))) {
         hp("RARCH", in.rf_pc, in.refetch_address, 0, 0);
-        n.spec = n.arch; n.sras = RasQ::from_commit(n.aras); n.epoch = epoch0 + 1;
+        n.spec = n.arch; n.sras = RasQ::from_commit(n.aras);
+        n.spec_cghr = n.arch_cghr;
+        n.spec_bw_hist = n.arch_bw_hist;
+        n.spec_imli = n.arch_imli;
+        n.spec_blk_lht = n.arch_blk_lht;
+        n.epoch = epoch0 + 1;
       }
       n.pq_n = 0;
     } else if (d.ovr) {
-      // S2 override, same cycle (BPU_FAST_OVR): restore to the S2 block, push its corrected outcome, redirect S0,
-      // and re-launch the A0 read keyed by the S2 block
+      const Blk &ob = d.sc_ovr ? s3_blk.blk : s2_blk;
+      if (d.sc_ovr) n.R_s3.valid = false;
       clear_R();
       n.ah_a1_raw.valid = false;
       const pc_t s0_pc_before_redirect = n.pc;
       uint16_t s0_fh_before_redirect[EX_FH_K][EX_TN];
       std::memcpy(s0_fh_before_redirect, n.spec.ex_fh, sizeof s0_fh_before_redirect);
-      restore(s2_blk.ck, n.spec, n.sras);
-      hp("OVR", 0, d.out.next, d.out.nbits, d.out.bits);
-      push_bits(d.out.nbits, d.out.bits, d.out.ras_op, d.out.ras_val, n.spec, n.sras);
-      n.pc = d.out.next;
-      n.prev_base = s2_blk.base;
-      // Let the ordinary read proceed electrically. Its result is squashed.
+      restore(ob.ck, n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
+      // Exact O(1) youngest-to-oldest undo of spec_blk_lht using 10b s0_blk_lht per stage (0 640b snapshots!)
+      if (s1_blk.valid) {
+        n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s1_blk.base >> SLOT_SHIFT))] = s1_blk.s0_blk_lht;
+      }
+      if (d.sc_ovr && s2_blk.valid) {
+        n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s2_blk.base >> SLOT_SHIFT))] = s2_blk.s0_blk_lht;
+      }
+      const uint32_t ob_w = static_cast<uint32_t>(ob.base >> SLOT_SHIFT);
+      n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(ob_w)] = ob.s0_blk_lht;
+      hp(d.sc_ovr ? "S3OVR" : "OVR", 0, d.ovr_out.next, d.ovr_out.nbits, d.ovr_out.bits);
+      push_bits(d.ovr_out.nbits, d.ovr_out.bits, d.ovr_out.ras_op, d.ovr_out.ras_val, n.spec, n.sras);
+      ScHistHelpers::push_blk(n.spec_blk_lht, ob_w, d.ovr_out.cghr_n, d.ovr_out.cghr_bits, d.ovr_out.sc_br_bwd,
+                              n.spec_cghr, n.spec_bw_hist, n.spec_imli);
+      n.pc = d.ovr_out.next;
+      n.prev_base = ob.base;
       if (in.icache_read_ready) launch_a0(s0_pc_before_redirect, s0_fh_before_redirect);
       n.ah_pipe.valid = false;
       n.replay_pending = true;
-      n.ah_pipe.key_base = s2_blk.base;
-      std::memcpy(n.ah_pipe.key_ex_fh, s2_blk.ck.ex_fh, sizeof n.ah_pipe.key_ex_fh);
+      n.ah_pipe.key_base = ob.base;
+      std::memcpy(n.ah_pipe.key_ex_fh, ob.ck.ex_fh, sizeof n.ah_pipe.key_ex_fh);
+      if (d.sc_patch && s3_blk.ftb_hit && !ob.g.hit && d.ovr_out.taken && !s3_blk.s2_out_taken) {
+        t.do_fast_ftb0 = true;
+        t.fast_ftb0_base = ob.base;
+        t.fast_ftb0_ent = s3_blk.ftb_ent;
+      }
     } else if (n.replay_pending) {
-      // Single read port. Give the redirected issue priority, replay only in an idle slot.
       n.replay_pending = false;
       if (in.icache_read_ready) s0_issue(n.pc);
       else launch_a0(old_ah_a0.key_base, old_ah_a0.key_ex_fh);
@@ -599,7 +839,7 @@ class BpuPipe {
       if (in.icache_read_ready) s0_issue(n.pc);
     }
 
-    // ---- Step 1: T0 pops one branch from the commit queue into the T0 -> T1 register; T1 builds the write plan ----
+    // ---- Step 1: T0 pops one branch from the commit queue into T0 -> T1; T1 builds write plans ----
     FtbTrkState &ft = n.ftb_trk;
     TrainPipeEnt pop_ent{};
     const bool brq_can_pop = (ft.brq_n > 0) && n.brq_rd_v;
@@ -625,6 +865,9 @@ class BpuPipe {
         pop_ent.rc = rc;
         pop_ent.br = br;
         pop_ent.q = q;
+        if (q.type == BR_DIRECT) {
+          ScHistHelpers::push_blk_lht(n.arch_blk_lht, static_cast<uint32_t>(rc.base >> SLOT_SHIFT), q.actual_dir);
+        }
       }
     }
     if (n.train_pipe.valid) {
@@ -632,24 +875,35 @@ class BpuPipe {
       ftb_.compute_commit_plan(e.rc, e.br, t.cp);
       t.next_tage_upd = t.cp.tage_upd;
       t.next_itt_upd = t.cp.itt_upd;
+      t.next_bt_upd = t.cp.bt_upd;
+      t.next_sc_upd = t.cp.sc_upd;
+      if (e.q.type == BR_DIRECT) {
+        t.loop_cm_v = true;
+        t.loop_cm_ev = Txn::LoopCmEv{e.q.pc, e.q.type, e.q.actual_dir, e.q.pred_dir};
+      }
       fpr::up(static_cast<uint32_t>(e.q.pc), e.q.actual_dir, e.q.type, static_cast<uint32_t>(e.q.target), e.q.pred_dir,
               e.q.pcpn, e.q.is_rvc, static_cast<uint64_t>(static_cast<uint32_t>(e.rc.base)),
               (static_cast<uint32_t>(e.br.carried) << 4) | static_cast<uint32_t>(e.br.offset));
     }
     t.next_train_pipe = pop_ent;
 
-    // T2: compute ExTAGE / ITT write plans from registered tage_upd_q / itt_upd_q (1-cycle pipeline)
+    // T2: compute ExTAGE / ITT / BackTAGE write plans from registered T1->T2 pipeline registers
     ftb_.compute_tage_plan(n.tage_upd_q, t.t2_tage_wp);
     ftb_.compute_itt_plan(n.itt_upd_q, t.t2_itt_wp);
+    ftb_.back_tage_.compute_plan(n.bt_upd_q, t.t2_bt_wp);
 
-    // Per-table 1RW bank masks of the Ahead ExBlockTage / ITT written this cycle (a write wins over a read: the read is suppressed)
+    // Per-way 1RW bank_busy for Skew-TAGE (each 512x128b bank = 2 x 512x72_wm macros, 1 per way) + ITT
     const uint32_t ah_ex_bmask = uint32_t(ftb_.ah_ex_tage_.nbanks - 1);
     uint8_t ah1_ex_tage_busy[EX_TN] = {};
+    uint8_t ah1_ex_tage_busy_w[2][EX_TN] = {};
     uint8_t ah1_itt_busy[ITT_MAX_EXT] = {};
     if (t.t2_tage_wp.valid) {
       for (int k = 0; k < EX_TN; k++) {
         if ((t.t2_tage_wp.tbl_wr_mask >> k) & 1u) {
-          ah1_ex_tage_busy[k] |= static_cast<uint8_t>(1u << (t.t2_tage_wp.tbl_idx[k] & ah_ex_bmask));
+          const uint8_t bbit = static_cast<uint8_t>(1u << (t.t2_tage_wp.tbl_idx[k] & ah_ex_bmask));
+          const uint8_t tw = t.t2_tage_wp.tbl_way[k] & 1u;
+          ah1_ex_tage_busy_w[tw][k] |= bbit;
+          ah1_ex_tage_busy[k] |= bbit;
         }
       }
     }
@@ -659,48 +913,67 @@ class BpuPipe {
       }
     }
 
-    // ---- Step 2: S0 Main FTB1 SRAM read, S1 match -> S2 register, and A0 Ahead ExBlockTage / ITT reads ----
-    // Matches bpu.sv ftb1_spec_read = !refetch && icache_read_ready (launched at s0_pc_start before S2 override)
+    // ---- Step 2: S0 1RW SRAM reads (u_ftb1 + SC + BackTAGE), S1 latch -> S2 FF, A0 Ahead reads ----
     uint32_t ftb1_rd_mask = 0;
     const bool ftb1_spec_read = !in.refetch && in.icache_read_ready;
+    const bool s0_late_rd = !in.refetch && in.icache_read_ready && !s3_ovr_ff;
     if (ftb1_spec_read) {
       ftb1_rd_mask |= 1u << s2_bank_of_w(static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT));
     }
-    // S1 matches previous cycle's S0 SRAM read against s1_blk.base and registers s2_ftb_*_q
+    // S1: Main FTB1 tag match + PURE FF latch of S0-launched SC & BackTAGE SRAM Q!
     if (s1_blk.valid) {
       ftb_.s1_match_set(s1_blk.base, n.s1_ftb_set, n.ftb_raw);
       if (n.R[1].valid && !s1_blk.ah_v && old_ah_a0.valid && old_ah_a0.key_base == s1_blk.base) {
         n.ftb_raw.self0_v = true;
         n.ftb_raw.self0_pipe = old_ah_a0;
       }
+      n.s2_sc_raw = s1_sc_raw_cur;
+      n.s2_bt_raw = s1_bt_raw_cur;
     } else {
       n.ftb_raw.ftb_hit = false;
       n.ftb_raw.ftb_meta.hit = false;
+      n.s2_sc_raw.valid = false;
+      n.s2_bt_raw.valid = false;
     }
-    // S0 launches synchronous Main FTB1 SRAM read for next cycle's S1
+    // S0: launch synchronous 1RW SRAM reads from pure FFs (pc_q, spec_q)
     if (ftb1_spec_read) {
       ftb_.s0_read_set(s0_pc_start, n.s1_ftb_set);
+    }
+    if (s0_late_rd) {
+      t.s0_late_rd_busy = true;
+      const CompactSc::ReadIdx sc_ix = ftb_.sc_.make_idx(
+          static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT),
+          s0_sc_fh_start, s0_cghr_start, s0_bw_start, s0_imli_start, s0_blk_lht_start);
+      ftb_.sc_.read_s0(sc_ix, n.s1_sc_raw);
+      const BackTageIdx bt_ix = make_btage_index(s0_pc_start, s0_bt_fh_start);
+      ftb_.back_tage_.read_s0(bt_ix, n.s1_bt_raw);
+    } else {
+      n.s1_sc_raw.valid = false;
+      n.s1_bt_raw.valid = false;
     }
 
     if (s0_launched) {
       const FtbBlkIdx ah_ix = BpuFtb::make_ahead_index(s0_ah_base, 0, s0_ah_ex_fh);
       const ExTageIdx ah_ex_ix = make_ahead_ex_tage_index(s0_ah_base, 0, s0_ah_ex_fh, ftb_.ah_ex_tage_.S);
-      uint8_t ah1_t_sup = 0, ah1_i_sup = 0;
+      uint8_t ah1_t_sup0 = 0, ah1_t_sup1 = 0, ah1_i_sup = 0;
       for (int k = 0; k < EX_TN; k++) {
-        const uint32_t bk = ah_ex_ix.idx[k] & ah_ex_bmask;
-        if ((ah1_ex_tage_busy[k] >> bk) & 1u) ah1_t_sup |= static_cast<uint8_t>(1u << k);
-        else ah1_ex_tage_busy[k] |= static_cast<uint8_t>(1u << bk);
+        const uint32_t bk0 = ah_ex_ix.idx[k] & ah_ex_bmask;
+        const uint32_t bk1 = ah_ex_ix.idx1[k] & ah_ex_bmask;
+        if ((ah1_ex_tage_busy_w[0][k] >> bk0) & 1u) ah1_t_sup0 |= static_cast<uint8_t>(1u << k);
+        else { ah1_ex_tage_busy_w[0][k] |= static_cast<uint8_t>(1u << bk0); ah1_ex_tage_busy[k] |= static_cast<uint8_t>(1u << bk0); }
+        if ((ah1_ex_tage_busy_w[1][k] >> bk1) & 1u) ah1_t_sup1 |= static_cast<uint8_t>(1u << k);
+        else { ah1_ex_tage_busy_w[1][k] |= static_cast<uint8_t>(1u << bk1); ah1_ex_tage_busy[k] |= static_cast<uint8_t>(1u << bk1); }
       }
       for (int k = 0; k < ITT_MAX_EXT; k++) {
         const uint32_t bk = ah_ix.itt_idx[k] & uint32_t(BPU_AH1_BANKS - 1);
         if ((ah1_itt_busy[k] >> bk) & 1u) ah1_i_sup |= static_cast<uint8_t>(1u << k);
         else ah1_itt_busy[k] |= static_cast<uint8_t>(1u << bk);
       }
-      ftb_.ahead_read_tage_itt(s0_ah_base, s0_ah_ex_fh, n.ah_pipe.raw, ah1_t_sup, ah1_i_sup);
+      ftb_.ahead_read_tage_itt_ways(s0_ah_base, s0_ah_ex_fh, n.ah_pipe.raw, ah1_t_sup0, ah1_t_sup1, ah1_i_sup);
     }
     for (int k = 0; k < EX_TN; k++) t.ah1_ex_tbl_busy[k] = ah1_ex_tage_busy[k];
 
-    // ---- Step 3: Main FTB 1-entry write buffer (only registered wb_v_q arbitrates SRAM; new_ftb_wr enters wb) ----
+    // ---- Step 3: Main FTB 1-entry write buffer & 2-cycle 1RW false-branch clear FSM ----
     auto arbitrate_ftb_wb = [](const FtbWrBuf &old_wb, bool new_v, uint32_t new_s, uint8_t new_w, const FtbEnt &new_e,
                                uint32_t &rd_mask, uint32_t bank_mask,
                                bool &do_wr, FtbWrBuf &wr_out, FtbWrBuf &next_wb) {
@@ -732,7 +1005,6 @@ class BpuPipe {
       t.clr_ftb0_base = new_clr_base;
       t.clr_ftb0_pc = new_clr_pc;
     }
-    // 2-cycle 1RW u_ftb1 false-branch clear FSM (matches bpu_ftb_tab.sv g_clr_sram bit-for-bit)
     {
       const bool clr_car = (n.clr_t1_pc + SLOT_BYTES == n.clr_t1_base);
       const bool clr_vok = clr_car || (n.clr_t1_pc >= n.clr_t1_base);
@@ -796,13 +1068,16 @@ class BpuPipe {
       }
     }
 
-    // ---- Step 4: Architectural history/RAS advance & commit push into 16-entry BRQ ----
+    // ---- Step 4: Architectural history/RAS/LoopPredHw advance & commit push into 16-entry BRQ ----
     for (int i = 0; i < COMMIT_WIDTH; i++) {
       if (!in.in_upd_valid[i]) continue;
       const uint8_t ty = in.in_actual_br_type[i];
       const bool taken = (ty != BR_NONCTL) && in.in_actual_dir[i];
       const pc_t pc = in.in_update_base_pc[i];
       push_arch(n.arch, pc, taken, in.in_actual_targets[i], ty);
+      if (ty == BR_DIRECT) {
+        ScHistHelpers::push_scalar(n.arch_cghr, n.arch_bw_hist, n.arch_imli, taken, in.in_actual_targets[i] < pc);
+      }
       if (br_call(ty)) n.aras.push(pc + ilen_of(in.in_update_is_rvc[i]));
       else if (ty == BR_RET) n.aras.pop();
       if (ty != BR_NONCTL && ft.brq_n < FTB_BRQ_N) {
@@ -813,20 +1088,26 @@ class BpuPipe {
         ft.brq_n++;
       }
     }
-    // 2-bank (even/odd) 1RW u_rec pre-read for next cycle's BRQ head (write-priority on S2 d_valid)
+    // 2-bank (even/odd) 1RW u_rec pre-read for next cycle's BRQ head (write-priority on S3 ftb_rec_v)
     if (ft.brq_n > 0) {
       const uint16_t next_id = ft.brq[ft.brq_h].blk_id;
-      const bool conflict = t.ftb_rec_v && ((next_id & 1u) == (seq0 & 1u));
+      const bool conflict = t.ftb_rec_v && ((next_id & 1u) == (t.ftb_rec.id & 1u));
       n.brq_rd_v = !conflict;
     } else {
       n.brq_rd_v = false;
     }
   }
 
-  void commit(const Txn &t, bool next_rf_valid = false) {
-    // Pure 1RW read-priority u_rf_rec[256] (matches bpu.sv u_rf_rec .we(d_valid && !next_rf_valid))
+  void commit(const Txn &t, bool next_rf_valid, S3StatDelta &sd) {
+    // Pure 1RW read-priority u_rf_rec[256] + single-write-port 2-bank 1RW u_rec[512]
     if (t.rec_v && !next_rf_valid) rec_[t.rec.id & 255] = t.rec;
     if (t.ftb_rec_v) ftb_rec_[t.ftb_rec.id & (FTB_REC_N - 1)] = t.ftb_rec;
+    if (t.st_eval) sd.eval_blks++;
+    if (t.st_s3_ovr) sd.s3_ovr++;
+    if (t.st_s2_ovr) sd.s2_ovr++;
+    if (t.st_bt_flip) sd.bt_flip++;
+    if (t.st_sc_flip) sd.sc_flip++;
+    if (t.st_loop_flip) sd.loop_flip++;
 
     // Snapshot T0 1RW SRAM read BEFORE T1/commit writes (read/write are bank-disjoint by construction)
     if (t.do_clr_rd) {
@@ -834,7 +1115,7 @@ class BpuPipe {
       st_.clr_t1_base = t.clr_rd_base;
       st_.clr_t1_pc = t.clr_rd_pc;
     }
-    // ---- uFTB W0/C0 pre-decode (from pre-clock ftb0_ + W1/C1->W0 bypass) -> W1/C1 apply ----
+    // ---- uFTB W0/C0 pre-decode -> W1/C1 apply ----
     State::UftbW1Pipe w1_d{};
     {
       const uint32_t wr_s = ftb_.ftb0_.index(st_.uftb_wr_q.base);
@@ -846,7 +1127,6 @@ class BpuPipe {
         t_cur[w] = ftb_.ftb0_.e[wr_s * FTB_S0_W + w].tag;
       }
       uint8_t pb = ftb_.ftb0_.plru.bits[wr_s];
-      // C1 -> W0 bypass first, then W1 -> W0 bypass (W1 wins over C1 on same set & way)
       if (st_.uftb_c1_q.fire && st_.uftb_c1_q.kill_way && st_.uftb_c1_q.set == wr_s) {
         for (int w = 0; w < FTB_S0_W; w++) if ((st_.uftb_c1_q.woh >> w) & 1u) v_cur[w] = false;
       }
@@ -907,7 +1187,6 @@ class BpuPipe {
       c1_d.kill_way = !any_rem;
       c1_d.kill_car = !any_rem || (st_.uftb_clr_q.off == 0);
     }
-    // W1 / C1 array update (W1 wins over C1 on exact same set & way; C1 touches only valid + carried bits)
     if (st_.uftb_c1_q.fire) {
       for (int w = 0; w < FTB_S0_W; w++) {
         if (((st_.uftb_c1_q.woh >> w) & 1u) == 0) continue;
@@ -927,6 +1206,15 @@ class BpuPipe {
 
     if (t.cp.valid) ftb_.apply_commit_ftb_meta(t.cp);
     ftb_.apply_tage_itt_plans(t.t2_tage_wp, t.t2_itt_wp);
+    ftb_.back_tage_.apply_plan_1bank(t.t2_bt_wp, t.s0_late_rd_busy, sd.bt_wb_enq, sd.bt_wb_drop, sd.bt_wb_wr);
+    ftb_.sc_.step_rmw(t.next_sc_upd, t.s0_late_rd_busy,
+                      sd.rmw_enq, sd.rmw_drop, sd.rmw_rd, sd.rmw_wr, sd.s0_idle, sd.s0_busy);
+    if (t.loop_cm_v) {
+      ftb_.loop_.commit_branch(t.loop_cm_ev.pc, t.loop_cm_ev.ty, t.loop_cm_ev.actual_dir, t.loop_cm_ev.pred_dir);
+    }
+    if (t.do_loop_refetch) ftb_.loop_.on_refetch();
+    else if (t.s3_loop_upd_v) ftb_.loop_.apply_s3(t.s3_loop_upd);
+
     if (t.do_ftb1_wr) ftb_.apply_ftb1_write(t.ftb1_wr.set, t.ftb1_wr.way, t.ftb1_wr.ent);
     if (t.do_clr_wr) ftb_.apply_ftb1_clr_write(t.clr_wr_set, t.clr_wr_tg, t.clr_wr_way, t.clr_wr_ent);
     ftb_.ah_ex_tage_.try_rst(t.ah1_ex_tbl_busy);
@@ -962,6 +1250,7 @@ class BpuPipe {
     st_.train_pipe = t.next_train_pipe;
     st_.tage_upd_q = t.next_tage_upd;
     st_.itt_upd_q = t.next_itt_upd;
+    st_.bt_upd_q = t.next_bt_upd;
   }
 };
 

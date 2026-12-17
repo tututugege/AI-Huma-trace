@@ -5,7 +5,10 @@
 //   - 2-Ahead: 2-way 6-table Ahead ExBlockTage (base counter = the FTB slot counter) + 4-table Ahead ITT (512 x 4)
 //   - Single unified folded-history engine ex_fh[3][6] (lengths {5,11,22,44,89,178}); zero-T0-read meta + WRBypass + PLRU
 #include "BPU.h"
+#include "BpuBackTage.h"
 #include "BpuExTage.h"
+#include "BpuLoopHw.h"
+#include "BpuSc.h"
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -520,6 +523,18 @@ struct FtbBlkRec {
   FtbTab::LookupMeta ftb1_meta{};
   ExBlockTage::Meta ah_ex_tage_meta{};
   BlockItt::Meta ah_itt_meta{};
+  // Unified S3 metadata stored once in u_rec[512] at S3 (724 + 70 SC + 180 BackTAGE = 974b <= 7x140 = 980b):
+  //   SC (70b): sc_fh[0](4b) + sc_fh[1..2](18b) + cghr(12b) + bw(10b) + imli(8b) + blk_lht(10b) + pred_mask(4b) + low_conf_mask(4b)
+  //   BackTAGE (180b): ix(4x9b idx + 4x12b tag = 84b) + 4xSlotMeta(4x24b = 96b)
+  //   LoopPredHw (0b), Skew-TAGE (0b: idx1 reconstructed from train_idx + kbase)
+  uint16_t sc_fh[SC_GEHL_N] = {};
+  uint16_t sc_cghr = 0;
+  uint16_t sc_bw_hist = 0;
+  uint8_t sc_imli = 0;
+  uint16_t sc_blk_lht = 0;
+  uint8_t sc_pred_mask = 0;
+  uint8_t sc_low_conf_mask = 0x0fu;
+  BackTage::Meta bt_meta{};
 };
 
 struct FtbBrqEnt {
@@ -556,8 +571,11 @@ struct BpuFtb {
   FtbTab ftb0_;            // S0 uFTB (64 x 4 = 256 FF, 106b + 1b valid, W0/C0 pre-decoded)
   FtbTab ftb1_;            // S1/S2 Main FTB (2048 x 4 = 8192, 4-bank 1RW, 512x432b -> 24 x 512x72 macros)
   FarHiPool far_hi_;       // BTB-X shared FarHi-16 FF pool (16 x 18b upper VA target[38:21])
-  ExBlockTage ah_ex_tage_; // 2-Ahead 2-way 6-table ExBlockTage (base counter = FTB slot counter)
+  ExBlockTage ah_ex_tage_; // 2-Ahead skewed 2-way 6-table ExBlockTage (base counter = FTB slot counter)
   BlockItt aitt_;          // 2-Ahead 4-table ITT (512 x 4)
+  BackTage back_tage_;     // S0-rd->S1-latch->S2-pureFF->S3-patch 4t BackTAGE (512x2w, 8 x 512x72_wm)
+  CompactSc sc_;           // S0-rd->S1-latch->S2-pureFF->S3-patch c2_pack8_blklht SC (5b static, 8 macros)
+  LoopPredHw loop_;        // S2-pureFF->S3-patch bounded 64e (16x4) + ovl16 FF Loop Predictor (0 macros)
 
   struct AhMeta {
     bool path_bit = false;
@@ -578,6 +596,9 @@ struct BpuFtb {
     constexpr int ah_b = (ah_s >= 4096) ? 8 : (ah_s >= 2048 ? 4 : 2);
     ah_ex_tage_.init(EX_TAGE_N, ah_b, 0x3fu, ah_w);
     aitt_.init();
+    back_tage_.init();
+    sc_.init();
+    loop_.reset();
   }
 
   // Decode compressed BTB-X entry slots strictly from block-level ent.carried + off12 / tgt20 / FarHi-16
@@ -656,10 +677,10 @@ struct BpuFtb {
     return ts.use_alt ? alt_out : ts.prov_dir;
   }
 
-  void ahead_read_tage_itt(pc_t key_base, const uint16_t key_ex_fh[EX_FH_K][EX_TN], FtbAhRaw &r,
-                           uint8_t tage_sup = 0, uint8_t itt_sup = 0) const {
+  void ahead_read_tage_itt_ways(pc_t key_base, const uint16_t key_ex_fh[EX_FH_K][EX_TN], FtbAhRaw &r,
+                                uint8_t tage_sup0 = 0, uint8_t tage_sup1 = 0, uint8_t itt_sup = 0) const {
     const ExTageIdx ex_ix = make_ahead_ex_tage_index(key_base, 0, key_ex_fh, ah_ex_tage_.S);
-    ah_ex_tage_.read(ex_ix, r.ex_tage_raw, tage_sup);
+    ah_ex_tage_.read_ways(ex_ix, r.ex_tage_raw, tage_sup0, tage_sup1);
     const FtbBlkIdx ix = make_ahead_index(key_base, 0, key_ex_fh);
     aitt_.read(ix, r.itt_raw, itt_sup);
   }
@@ -683,8 +704,8 @@ struct BpuFtb {
       int pcpn = EX_TN, altpcpn = EX_TN;
       int prov_w = 0, alt_w = 0;
       for (int t = 0; t < EX_TN; t++) {
-        if (((r.sup_mask >> t) & 1u) != 0) continue;
         for (int w = 0; w < ah_ex_tage_.W; w++) {
+          if (((r.sup_mask_w[w] >> t) & 1u) != 0) continue;
           if (r.tag[t][w] == ex_ix.tag[t]) {
             altpcpn = pcpn;
             alt_w = prov_w;
@@ -730,8 +751,12 @@ struct BpuFtb {
     g.bits = 0;
     g.ras_op = 0;
     g.ras_val = 0;
+    g.cghr_n = 0;
+    g.cghr_bits = 0;
+    g.sc_br_bwd = 0;
     int best_k = -1;
     uint8_t best_off = 255;
+    bool slot_tk_loc[FTB_SLOTS] = {};
     for (int k = 0; k < FTB_SLOTS; k++) {
       const FtbSlot &sl = ent.s[k];
       if (!sl.valid) continue;
@@ -741,6 +766,7 @@ struct BpuFtb {
                            : (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES);
       if (bpc >= bnd) continue;
       const bool tk = (sl.type == BR_DIRECT) ? (use_dir_ovr ? dir_ovr[k] : (sl.ctr >= 2)) : true;
+      slot_tk_loc[k] = tk;
       if (slot_dir_out) slot_dir_out[k] = tk;
       if (tk && sl.offset < best_off) {
         best_off = sl.offset;
@@ -766,6 +792,36 @@ struct BpuFtb {
       if (br_call(sl.type)) { g.ras_op = 1; g.ras_val = bpc + ilen_of(sl.is_rvc); }
       else if (sl.type == BR_RET) { g.ras_op = 2; }
     }
+    // Extract ordered conditional branch outcomes (up to first taken branch) for SC histories
+    int ord[FTB_SLOTS];
+    int nord = 0;
+    for (int k = 0; k < FTB_SLOTS; k++) {
+      const FtbSlot &sl = ent.s[k];
+      if (!sl.valid || sl.type != BR_DIRECT) continue;
+      const pc_t bpc = (sl.offset == 0 && sl.carried)
+                           ? (base - SLOT_BYTES)
+                           : (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES);
+      if (bpc >= bnd) continue;
+      if (best_k >= 0 && sl.offset > best_off) continue;
+      ord[nord++] = k;
+    }
+    for (int i = 1; i < nord; i++) {
+      int key = ord[i], j = i - 1;
+      while (j >= 0 && ent.s[ord[j]].offset > ent.s[key].offset) { ord[j + 1] = ord[j]; j--; }
+      ord[j + 1] = key;
+    }
+    g.cghr_n = static_cast<uint8_t>(nord);
+    uint8_t cbits = 0, bwd_bits = 0;
+    for (int i = 0; i < nord; i++) {
+      const FtbSlot &sl = ent.s[ord[i]];
+      if (slot_tk_loc[ord[i]]) cbits |= static_cast<uint8_t>(1u << i);
+      const pc_t bpc = (sl.offset == 0 && sl.carried)
+                           ? (base - SLOT_BYTES)
+                           : (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES);
+      if (sl.target < bpc) bwd_bits |= static_cast<uint8_t>(1u << i);
+    }
+    g.cghr_bits = cbits;
+    g.sc_br_bwd = bwd_bits;
   }
 
   template <class S0GuessT>
@@ -802,9 +858,14 @@ struct BpuFtb {
                      const uint16_t cur_ex_fh[EX_FH_K][EX_TN],
                      uint8_t rcnt, target_addr_t rtop,
                      MainOutT &o, S2Meta *s2_meta_out = nullptr, AhMeta *ah_meta_out = nullptr,
-                     bool *self0_used_out = nullptr) const {
+                     bool *self0_used_out = nullptr,
+                     bool *itt_hit_out = nullptr, target_addr_t *itt_tgt_out = nullptr,
+                     FtbEnt *dec_ent_out = nullptr) const {
     o = MainOutT{};
     if (self0_used_out) *self0_used_out = false;
+    if (itt_hit_out) *itt_hit_out = false;
+    if (itt_tgt_out) *itt_tgt_out = 0;
+    if (dec_ent_out) *dec_ent_out = FtbEnt{};
     if (s2_meta_out) {
       *s2_meta_out = S2Meta{};
       s2_meta_out->ftb = r.ftb_meta;
@@ -852,9 +913,12 @@ struct BpuFtb {
     }
     const bool itt_hit = eff_ah_v && eff_di.itt_hit;
     const target_addr_t itt_tgt = eff_di.itt_tgt;
+    if (itt_hit_out) *itt_hit_out = itt_hit;
+    if (itt_tgt_out) *itt_tgt_out = itt_tgt;
     bool slot_tk[FTB_SLOTS] = {};
     FtbEnt dec_ent{};
     btbx_decode_ent(base, r.ent, dec_ent);
+    if (dec_ent_out) *dec_ent_out = dec_ent;
     eval_ent(base, bnd, dec_ent, true, dirs, itt_hit, itt_tgt, rcnt, rtop, o, slot_tk);
     if (o.taken) {
       for (int k = 0; k < FTB_SLOTS; k++) {
@@ -871,6 +935,140 @@ struct BpuFtb {
       o.meta.pcpn[off] = slot_pcpn[k];
       o.meta.ps_info[off] = ps_pack(sl.type, (br_ind(sl.type) && itt_hit) ? 4 : (sl.type == BR_RET && rcnt > 0 ? 7 : 1), slot_ualt[k]);
     }
+  }
+
+  // Pure-FF S2 late-override evaluation (100% decoupled from S2 bpu_eval outputs; latches into R_s3 for S3-patch!).
+  // Priority: L_hw (ovl16) > SC (c2_pack8_blklht 5b static) > BackTAGE 4t (pol=2) > S2 ExBlockTage
+  struct S2LateStats {
+    bool bt_flipped = false;
+    bool sc_flipped = false;
+    bool loop_flipped = false;
+  };
+  template <class MainOutT>
+  bool s2_late_eval(pc_t base, pc_t bnd, bool ftb_hit, const FtbEnt &dec_ent,
+                    bool eff_ah_v, const AhMeta &s2_ah_meta,
+                    bool itt_hit, target_addr_t itt_tgt, uint8_t rcnt, target_addr_t rtop,
+                    const MainOutT &s2_out,
+                    const BackTageIdx &bt_ix, const BackTage::Raw &bt_raw,
+                    const CompactSc::Raw &sc_raw,
+                    const LoopPredHw::S2Update &s3_loop_bypass,
+                    MainOutT &s3_out, BackTage::Meta &bt_meta_out,
+                    uint8_t &sc_pred_mask_out, uint8_t &sc_low_conf_mask_out,
+                    LoopPredHw::S2Update &loop_upd_out, S2LateStats &lstat) const {
+    s3_out = s2_out;
+    bt_meta_out = BackTage::Meta{};
+    sc_pred_mask_out = 0;
+    sc_low_conf_mask_out = 0x0fu;
+    loop_upd_out = LoopPredHw::S2Update{};
+    lstat = S2LateStats{};
+    if (!ftb_hit || !bt_raw.valid || !sc_raw.valid) return false;
+
+    bt_meta_out.valid = true;
+    bt_meta_out.ix = bt_ix;
+
+    // Sort valid slots in PC offset order for in-block LoopPredHw forwarding & !prev_taken gating
+    int ord[FTB_SLOTS];
+    int nord = 0;
+    for (int k = 0; k < FTB_SLOTS; k++) {
+      if (dec_ent.s[k].valid) ord[nord++] = k;
+    }
+    for (int i = 1; i < nord; i++) {
+      int key = ord[i], j = i - 1;
+      while (j >= 0 && dec_ent.s[ord[j]].offset > dec_ent.s[key].offset) { ord[j + 1] = ord[j]; j--; }
+      ord[j + 1] = key;
+    }
+
+    const uint32_t w = static_cast<uint32_t>(base >> SLOT_SHIFT);
+    bool dirs[FTB_SLOTS] = {};
+    uint8_t pm = 0, lm = 0;
+    bool any_flip = false;
+    bool prev_taken = false;
+
+    for (int oi = 0; oi < nord; oi++) {
+      const int k = ord[oi];
+      const FtbSlot &sl = dec_ent.s[k];
+      const pc_t bpc = (sl.offset == 0 && sl.carried)
+                           ? (base - SLOT_BYTES)
+                           : (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES);
+      if (bpc >= bnd) continue;
+      if (sl.type != BR_DIRECT) {
+        dirs[k] = true;
+        prev_taken = true;
+        continue;
+      }
+
+      const auto &am = s2_ah_meta.ex_tage.s[k];
+      const bool s2_dir = am.pred;
+      const bool s2_ph = eff_ah_v && (am.pcpn < EX_TN);
+
+      // 1. BackTAGE 4t (pol=2)
+      bool bt_dir = s2_dir;
+      uint8_t bt_cnt = am.prov_cnt;
+      bool bt_used = false;
+      back_tage_.select_slot(bt_ix, bt_raw.s[k], s2_dir, eff_ah_v, am.pcpn, am.prov_cnt,
+                             bt_dir, bt_cnt, bt_used, bt_meta_out.s[k]);
+      bool cur_dir = bt_used ? bt_dir : s2_dir;
+      if (cur_dir != s2_dir) lstat.bt_flipped = true;
+
+      // 2. Compact SC (c2_pack8_blklht, 5-bit static counters, 0 wt_*_q; fed by BackTAGE when bt_used)
+      const bool sc_tp = bt_used ? bt_dir : s2_dir;
+      const bool sc_ph = bt_used ? true : s2_ph;
+      const uint8_t sc_pc = bt_used ? bt_cnt : am.prov_cnt;
+      const bool sc_ap = bt_used ? s2_dir : am.alt;
+      bool sc_fl = false, sp = false, lc = true;
+      const bool sc_dir = sc_.eval_slot(w, sc_raw, k, sc_tp, sc_ph, sc_pc, am.base_cnt, sc_ap, &sc_fl, &sp, &lc);
+      if (sp) pm |= uint8_t(1u << k);
+      if (lc) lm |= uint8_t(1u << k);
+      if (sc_fl) {
+        cur_dir = sc_dir;
+        lstat.sc_flipped = true;
+      }
+
+      // 3. Bounded LoopPredHw (direct-indexed spec_iter[64] + 1-cycle S3->S2 bypass, highest priority on loop exit)
+      if (!prev_taken) {
+        bool ldir = cur_dir, lovr = false;
+        int lidx = -1;
+        uint16_t lpre = 0;
+        if (loop_.predict_slot(bpc, cur_dir, s3_loop_bypass, loop_upd_out, ldir, lovr, lidx, lpre)) {
+          if (lovr) {
+            cur_dir = ldir;
+            loop_upd_out.n_ovr++;
+            lstat.loop_flipped = true;
+          }
+          const uint16_t post = (cur_dir == loop_.e[lidx].dir)
+                                    ? static_cast<uint16_t>(std::min<int>(LoopPredHw::MAX_ITER, int(lpre) + 1))
+                                    : uint16_t(0);
+          loop_upd_out.t[k] = LoopPredHw::S2Touch{true, static_cast<uint8_t>(lidx), post};
+          loop_upd_out.n++;
+        }
+      }
+
+      dirs[k] = cur_dir;
+      if (cur_dir != s2_dir) any_flip = true;
+      if (cur_dir) prev_taken = true;
+    }
+
+    sc_pred_mask_out = pm;
+    sc_low_conf_mask_out = lm;
+    if (!any_flip) return false;
+
+    bool slot_tk[FTB_SLOTS] = {};
+    s3_out = MainOutT{};
+    s3_out.meta = s2_out.meta;
+    eval_ent(base, bnd, dec_ent, true, dirs, itt_hit, itt_tgt, rcnt, rtop, s3_out, slot_tk);
+    if (s3_out.taken) {
+      for (int k = 0; k < FTB_SLOTS; k++) {
+        if (dec_ent.s[k].valid && dec_ent.s[k].offset == s3_out.slot) { s3_out.rvc = dec_ent.s[k].is_rvc; break; }
+      }
+    }
+    for (int i = 0; i < FW; i++) s3_out.dir[i] = false;
+    for (int k = 0; k < FTB_SLOTS; k++) {
+      const FtbSlot &sl = dec_ent.s[k];
+      if (!sl.valid || sl.offset >= FW) continue;
+      if (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES >= bnd) continue;
+      s3_out.dir[sl.offset] = slot_tk[k];
+    }
+    return true;
   }
 
   // FastWarm direct uFTB mirror (cycle-accurate execution uses W0/C0 pre-decoded uftb_step in BPU_pipe.h)
@@ -1112,6 +1310,8 @@ struct BpuFtb {
     FarAllocPlan far_alloc{};
     TageUpdPipe tage_upd{};
     IttUpdPipe itt_upd{};
+    BackTage::UpdPipe bt_upd{};
+    CompactSc::UpdReq sc_upd{};
   };
 
   void compute_commit_plan(const FtbBlkRec &rc, const FtbTrkBr &b, CommitPlan &p) const {
@@ -1167,6 +1367,12 @@ struct BpuFtb {
         {
           if (std::memcmp(rc.train_idx, aex.idx, sizeof aex.idx)) std::abort();
           std::memcpy(aex.idx, rc.train_idx, sizeof aex.idx);
+          const uint32_t wk = static_cast<uint32_t>(kbase >> 1);
+          for (int t = 0; t < EX_TN; t++) {
+            const uint32_t recon1 = ex_tage_skew_idx1(wk, rc.train_idx[t], t, ah_ex_tage_.mask);
+            if (recon1 != aex.idx1[t]) std::abort();
+            aex.idx1[t] = recon1;
+          }
         }
         p.tage_upd.valid = true;
         p.tage_upd.ix = aex;
@@ -1188,6 +1394,57 @@ struct BpuFtb {
         p.itt_upd.ix = aix;
         p.itt_upd.target = sv39_va_roundtrip(b.target);
         p.itt_upd.meta = rc.ah_itt_meta;
+      }
+    }
+    // 3. BackTAGE 4t & Compact SC commit updates (zero-T0-read from u_rec metadata!)
+    if (b.type == BR_DIRECT && any_v && sl >= 0) {
+      if (slot_meta_ok && rc.bt_meta.valid) {
+        p.bt_upd.valid = true;
+        p.bt_upd.ix = rc.bt_meta.ix;
+        p.bt_upd.slot = sl;
+        p.bt_upd.real_dir = b.actual_dir;
+        p.bt_upd.final_pred = b.pred_dir;
+        p.bt_upd.main_dir = rc.ah_ex_tage_meta.s[sl].pred;
+        p.bt_upd.m = rc.bt_meta.s[sl];
+      }
+      // 2-bit per-slot S2 pre-filter (only enqueue SC RMW when sc_pred != actual || sc_low_conf)
+      bool sc_need_upd = true;
+      if (rc.ftb1_meta.hit && slot_meta_ok) {
+        const bool sp = ((rc.sc_pred_mask >> sl) & 1u) != 0;
+        const bool lc = ((rc.sc_low_conf_mask >> sl) & 1u) != 0;
+        sc_need_upd = (sp != b.actual_dir) || lc;
+      }
+      if (sc_need_upd) {
+        p.sc_upd.valid = true;
+        p.sc_upd.slot = sl;
+        p.sc_upd.real_dir = b.actual_dir;
+        p.sc_upd.ix = sc_.make_idx(static_cast<uint32_t>(rc.base >> SLOT_SHIFT),
+                                   rc.sc_fh, rc.sc_cghr, rc.sc_bw_hist, rc.sc_imli, rc.sc_blk_lht);
+        const bool use_bt_ctx = slot_meta_ok && rc.bt_meta.valid && rc.bt_meta.s[sl].used;
+        if (use_bt_ctx) {
+          p.sc_upd.prov_hit = true;
+          p.sc_upd.tage_pred = rc.bt_meta.s[sl].pred();
+          p.sc_upd.prov_cnt = rc.bt_meta.s[sl].prov_cnt;
+          p.sc_upd.base_cnt = rc.ah_ex_tage_meta.s[sl].base_cnt;
+          p.sc_upd.alt_pred = rc.ah_ex_tage_meta.s[sl].pred;
+        } else if (slot_meta_ok) {
+          const auto &sm = rc.ah_ex_tage_meta.s[sl];
+          p.sc_upd.prov_hit = has_ah && (sm.pcpn < EX_TN);
+          p.sc_upd.tage_pred = sm.pred;
+          p.sc_upd.prov_cnt = sm.prov_cnt;
+          p.sc_upd.base_cnt = sm.base_cnt;
+          p.sc_upd.alt_pred = sm.alt;
+        } else {
+          p.sc_upd.prov_hit = false;
+          p.sc_upd.tage_pred = false;
+          p.sc_upd.prov_cnt = 1;
+          p.sc_upd.base_cnt = 1;
+          p.sc_upd.alt_pred = false;
+        }
+        bool lo = false, med = false, hi = false;
+        CompactSc::bias_ways_of(p.sc_upd.tage_pred, p.sc_upd.prov_hit, p.sc_upd.prov_cnt,
+                                p.sc_upd.base_cnt, p.sc_upd.alt_pred,
+                                p.sc_upd.bway[0], p.sc_upd.bway[1], p.sc_upd.bway[2], lo, med, hi);
       }
     }
   }

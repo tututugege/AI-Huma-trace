@@ -69,6 +69,7 @@ public:
   const FTQEntry &pd_head() const { return q_.ftq_lookup_entries[q_.pd_ptr]; }
   const PredMetaT<BACKEND_FETCH_WIDTH> &pd_meta() const { return q_.ftq_train_meta_fifo[q_.pd_ptr].meta; }
   uint32_t pd_idx() const { return q_.pd_ptr; }
+  uint32_t s2_idx() const { return q_.s2_ptr; }
   uint32_t ftq_head() const { return q_.comm_ptr; }
 
   // BPA_REPAIR: BPU block sequence number and slot pc of an FTQ entry (read by BackTop when a branch mispredict redirects the front end)

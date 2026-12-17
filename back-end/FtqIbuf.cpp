@@ -126,10 +126,11 @@ void FtqIbuf::seq() {
     return;
   }
 
-  // ---- 1. S0 allocate / S2-override tail drop / ICache issue pop ----
+  // ---- 1. S0 allocate / S2-or-S3-override tail drop / ICache issue pop ----
   const FtqFrontS0Req &s0 = in.top_in->ftq_s0;
   if (s0.drop_tail_n > 0) {
     const uint32_t avail = (q_.bpu_ptr - q_.ifu_ptr) & (FTQ_SIZE - 1);
+    Assert(s0.drop_tail_n <= avail && "Unified FTQ-64 drop_tail_n exceeded unfetched entries");
     const uint32_t n = s0.drop_tail_n < avail ? s0.drop_tail_n : avail;
     for (uint32_t i = 0; i < n; i++) {
       const uint32_t idx = (q_.bpu_ptr - 1 - i) & (FTQ_SIZE - 1);
@@ -157,8 +158,19 @@ void FtqIbuf::seq() {
     q_.ifu_ptr = (q_.ifu_ptr + 1) & (FTQ_SIZE - 1);
   }
 
-  // ---- 2. BPU S2 fill (writes prediction + ftq_meta once at s2_ptr) ----
+  // ---- 2. BPU S2 fill (writes prediction + ftq_meta once at s2_ptr) & S3 in-place patch ----
   const FtqFrontS2Req &s2 = in.top_in->ftq_s2;
+  const FtqFrontPdReq &pd = in.top_in->ftq_pd;
+  if (s2.sc_patch_en) {
+    const uint32_t sc_idx = (q_.s2_ptr - 1u) & (FTQ_SIZE - 1);
+    Assert(!(pd.fire && q_.pd_ptr == sc_idx) && "Unified FTQ-64 PD consumed unpatched S3 entry");
+    Assert(!s2.wr_en && "Unified FTQ-64 simultaneous S2 write and S3 patch");
+    FTQEntry &e = q_.ftq_lookup_entries[sc_idx];
+    e.next_pc = s2.sc_next_pc;
+    for (int i = 0; i < FETCH_WIDTH; i++) {
+      e.pred_taken_mask[i] = s2.sc_pred_dir[i];
+    }
+  }
   if (s2.wr_en) {
     const uint32_t idx = q_.s2_ptr;
     FTQEntry &e = q_.ftq_lookup_entries[idx];
@@ -174,7 +186,6 @@ void FtqIbuf::seq() {
   }
 
   // ---- 3. Predecode in-place update at pd_ptr (+ frontend-only rollback on predecode flush) ----
-  const FtqFrontPdReq &pd = in.top_in->ftq_pd;
   if (pd.fire) {
     const uint32_t idx = q_.pd_ptr;
     FTQEntry &e = q_.ftq_lookup_entries[idx];
