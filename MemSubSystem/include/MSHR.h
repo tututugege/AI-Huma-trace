@@ -38,7 +38,7 @@ struct MSHRState{
     reg<8> axi_resp_hold_id;
 
     // S2->S3 miss-only allocation pipeline register (matches dcache_mshr.sv pipe_*_q)
-    MSHRReq pipe_req[LSU_LDU_COUNT + LSU_STA_COUNT];
+    MSHRReq pipe_req[LSU_LDU_COUNT + DCACHE_STORE_PORTS];
 
     // reg<1> find_hit[LSU_LDU_COUNT + LSU_STA_COUNT]; // combinational hit result for each load/store slot
     MSHREntry mshr_entries[DCACHE_MSHR_ENTRIES];

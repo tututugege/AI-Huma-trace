@@ -2,6 +2,7 @@
 #include "LsuPipeInternal.h"
 #include "AguPorts.h"
 #include "DseCap.h"
+#include "ViptDataChecker.h"
 
 void RealLsu::mmio_out() {
   out.peripheral_req->is_mmio = false;
@@ -187,131 +188,164 @@ void RealLsu::lsu2dcache_ldq() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// committed-store drain (RTL-aligned form, see rtl docs/analysis/lsu-pipe.md "model changes" M4):
-//   1. every eligible store of the committed window counts its replay countdown down (all of them, every cycle);
-//   2. the head store, when MMIO, takes the uncached unit;
-//   3. the other committed stores go through the write buffer (EXP-024): the oldest registered entries whose stores are all ready and
-//      that do not overlap an older entry are sent, one DCache request each, on the store ports without a pending hidden retry
-//      (first lp_drain ports); then the stores committed at the cycle start are inserted (wb_insert).
+// committed-store drain (Opt-4B: 4x64B VIPT-safe post-commit Micro-WCB + MMIO store head)
+//   1. head store, when MMIO and uncommitted-to-bus, takes the uncached unit;
+//   2. Micro-WCB drains oldest ready entry (THRESH=0, DRAIN=1 -> DCache store port 0);
+//   3. up to LSU_WCB_ENQ_W=4 committed non-MMIO stores from cycle-start STQ head enqueue/coalesce into Micro-WCB
+//      (strict NO_DUP_LINE, MAX_ALLOC=1, 2-bit vcolor isolation, 100% pure-FF decoupled from dcache store_resps)
+//      and retire atomically from STQ in the same cycle.
 // ---------------------------------------------------------------------------------------------------------------
 void RealLsu::lsu2dcache_stq() {
   auto &ports = out.lsu2dcache->req_ports.store_ports;
-  for (int i = 0; i < LSU_STA_COUNT; i++) {
+  for (int i = 0; i < DCACHE_STORE_PORTS; i++) {
     ports[i].valid = ports[i].replay = false;
-    ports[i].l2_valid = false;
-    ports[i].l2_word = 0;
+    ports[i].wmask = 0;
+    ports[i].dbg_bmask = 0;
   }
   const uint32_t n = std::min<uint32_t>(pcur_.stq_ccount, pnxt.stq_count);  // H: stores committed at the cycle start
-  bool rdy[STQ_SIZE] = {};  // by rank
-  drain_countdown(n, rdy);
-  mmio_store_issue(n, rdy);
-  wb_drain(n, rdy);
+  mmio_store_issue(n);
+  bool drain_issued[LSU_WCB_ENTRIES] = {};
+  wcb_drain(drain_issued);
+  wcb_enq_from_stq(n, drain_issued);
 }
 
-// 1. every eligible committed store counts its replay countdown down; rdy[rank]: it may be sent this cycle
-void RealLsu::drain_countdown(uint32_t n, bool *rdy) {
+// 1. the head store, when MMIO, takes the uncached unit
+void RealLsu::mmio_store_issue(uint32_t n) {
   const lp::LsuPipeState &pcur = pcur_;
-  for (uint32_t rank = 0; rank < n; rank++) {
-    const uint32_t j = (pnxt.stq_head + rank) % STQ_SIZE;
-    PStq &s = pnxt.stq[j];
-    if (!(s.cmt && !s.done && !s.mmw)) continue;
-    if (pcur.stq[j].iss) continue;  // in flight, or answered this cycle: re-send earliest next cycle
-    if (s.suppress) { std::fprintf(stderr, "[LSU_PIPE] committed suppress store not done (unreachable)\n"); std::abort(); }
-    if (s.rwait > 0) s.rwait--;
-    rdy[rank] = pcur.stq[j].rwait <= 1;  // pure registered rwait (decouples DCache store resp/fill from lp_wbuf)
-  }
-}
-
-// 2. the head store, when MMIO, takes the uncached unit
-void RealLsu::mmio_store_issue(uint32_t n, const bool *rdy) {
-  if (n > 0 && rdy[0] && pnxt.stq[pnxt.stq_head].mmio && !cur_.uncached_unit.valid) {  // MMIO store: only the head (registered unc_valid_q)
-    PStq &s = pnxt.stq[pnxt.stq_head];
+  const uint32_t h = pnxt.stq_head;
+  if (n > 0 && pcur.stq[h].cmt && !pcur.stq[h].done && !pcur.stq[h].mmw && pcur.stq[h].mmio && !cur_.uncached_unit.valid) {
+    PStq &s = pnxt.stq[h];
     UncachedUnit &u = nxt.uncached_unit;
     u.valid = true;
     u.is_load = false;
     u.addr = s.paddr;
     u.wdata = s.data;
     u.func3 = s.func3;
-    u.idx = pnxt.stq_head;
+    u.idx = h;
     s.mmw = 1;
   }
 }
 
-// 3. EXP-024 write buffer: the oldest registered entries whose stores are all ready and that do not overlap an older entry are
-// sent, one DCache request each, on the store ports without a pending hidden retry; then this cycle's committed stores are inserted
-void RealLsu::wb_drain(uint32_t n, const bool *rdy) {
+// 2. Micro-WCB drain: THRESH=0, DRAIN=1 -> pick oldest ready (pure FF rwait <= 1) WCB entry on store port 0
+void RealLsu::wcb_drain(bool drain_issued[LSU_WCB_ENTRIES]) {
   const lp::LsuPipeState &pcur = pcur_;
   auto &ports = out.lsu2dcache->req_ports.store_ports;
-  // free ports among the first lp_drain (no hidden retry pending)
-  int free_port[DRAIN_MAX], nfree = 0;
-  for (int t = 0; t < lp_drain; t++)
-    if (!in.top_in->dcache2lsu.store_retry_busy[t]) free_port[nfree++] = t;
-  {  // EXP-024: the committed stores go through the write buffer
-    bool issued_now[WB_MAX] = {};
-    const LsuPipeState &C = pcur;  // the decision reads the registered buffer only
-    int order[WB_MAX], no = 0;
-    for (int e = 0; e < WB_MAX; e++) if (C.wb[e].v) order[no++] = e;
-    std::sort(order, order + no, [&](int a, int b) { return C.wb[a].seq < C.wb[b].seq; });
-    int used = 0;
-    for (int k = 0; k < no && k < lp_wbscan && used < nfree; k++) {
-      const PWbE &w = C.wb[order[k]];
-      if (w.st != 0) continue;
-      bool ready = true, blocked = false;
-      for (int x = 0; x < w.cnt && ready; x++) {
-        const uint32_t jx = w.mem[x], rx = stq_rank(jx, pnxt.stq_head);
-        if (rx >= n || !rdy[rx]) { ready = false; break; }
-        const PStq &sx = pnxt.stq[jx];
-        const uint8_t stx = get_store_strb(sx.paddr, sx.func3);
-        for (int k2 = 0; k2 < k && !blocked; k2++) {  // older registered entries (not done: they are still valid)
-          const PWbE &o = C.wb[order[k2]];
-          // Prevent same-PA different-vcolor committed stores from flying concurrently to L1D
-          if (o.line == w.line && o.vcolor != w.vcolor) { blocked = true; break; }
-          for (int y = 0; y < o.cnt && !blocked; y++) {
-            const PStq &sy = pnxt.stq[o.mem[y]];
-            if (CheckAddr(sy.paddr, get_store_strb(sy.paddr, sy.func3), sx.paddr, stx)) blocked = true;
-          }
-        }
+  bool rdy[LSU_WCB_ENTRIES] = {};
+  for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
+    if (pcur.wcb[k].st != WCB_VALID) continue;
+    if (pnxt.wcb[k].rwait > 0) pnxt.wcb[k].rwait--;
+    rdy[k] = pcur.wcb[k].rwait <= 1;
+  }
+  if (in.top_in->dcache2lsu.store_retry_busy[0]) return;
+  int pick = -1;
+  for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
+    if (!rdy[k]) continue;
+    bool older_rdy = false;
+    for (int m = 0; m < LSU_WCB_ENTRIES; m++) {
+      if (m != k && rdy[m] && pcur.wcb_age_lt[m][k]) {
+        older_rdy = true;
+        break;
       }
-      if (!ready) continue;
-      if (blocked) { continue; }
-      PStq &lead = pnxt.stq[w.mem[0]];
-      auto &p = ports[free_port[used++]];
-      p.valid = true;
-      p.addr = lead.paddr;
-      p.strb = get_store_strb(lead.paddr, lead.func3);
-      p.req_id = w.mem[0];
-      p.replay = lead.rtype != (uint8_t)ReplayType::HIT;
-      p.l2_valid = (w.cnt > 1);
-      p.l2_word = (w.cnt > 1) ? ((pnxt.stq[w.mem[1]].paddr >> 3) & 7u) : 0u;
-      p.vcolor = w.vcolor;
-      {
-        auto shift_store_dw = [&](const PStq &st, uint32_t idx) -> uint64_t {
-          const MsStq &m = ms_stq_[idx];
-          const uint64_t raw = (m.v && m.amo) ? (m.new_ >> (8 * m.off)) : uint64_t(st.data);
-          return raw << (8u * (st.paddr & 7u));
-        };
-        p.dbg_data = shift_store_dw(lead, w.mem[0]);
-        if (w.cnt > 1) {
-          const PStq &f1 = pnxt.stq[w.mem[1]];
-          p.dbg_l2_data = shift_store_dw(f1, w.mem[1]);
-          p.dbg_l2_strb = get_store_strb(f1.paddr, f1.func3);
-        } else {
-          p.dbg_l2_data = 0;
-          p.dbg_l2_strb = 0;
-        }
-      }
-      lead.mf = 0;
-      lead.iss = 1;
-      for (int x = 1; x < w.cnt; x++) {
-        PStq &f = pnxt.stq[w.mem[x]];
-        f.iss = 1;
-        f.mf = 1;
-        f.ml = w.mem[0];
-      }
-      pnxt.wb[order[k]].st = 1;
-      issued_now[order[k]] = true;
     }
-    wb_insert(pnxt, C, n, issued_now);
+    if (!older_rdy) {
+      pick = k;
+      break;
+    }
+  }
+  if (pick < 0) return;
+  const PWcbE &e = pcur.wcb[pick];
+  const uint8_t wm = wcb_word_mask(e.byte_mask);
+  Assert(wm != 0 && "Micro-WCB entry has empty word mask");
+  auto &p = ports[0];
+  p.valid = true;
+  p.addr = e.line << 6;
+  p.req_id = static_cast<uint32_t>(pick);
+  p.replay = e.rtype != static_cast<uint8_t>(ReplayType::HIT);
+  p.vcolor = e.vcolor;
+  p.wmask = wm;
+  if (g_vipt_dc.enabled) {
+    p.dbg_bmask = e.byte_mask;
+    std::memcpy(p.dbg_data, e.dbg_data, 64);
+  }
+  pnxt.wcb[pick].st = WCB_INFLIGHT;
+  drain_issued[pick] = true;
+}
+
+// 3. Micro-WCB enqueue from STQ head (100% pure-FF pcur.wcb + pcur.stq + drain_issued, zero dcs_replay dep!)
+void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRIES]) {
+  const lp::LsuPipeState &pcur = pcur_;
+  int free_slot = -1;
+  for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
+    if (pcur.wcb[k].st == WCB_INVALID) {
+      free_slot = k;
+      break;
+    }
+  }
+  int alloc_slot = -1;
+  uint32_t alloc_line = 0;
+  uint8_t alloc_vcolor = 0;
+  auto overlay_dbg_store = [&](PWcbE &dst, const PStq &st, uint32_t stq_idx) {
+    if (!g_vipt_dc.enabled) return;
+    const MsStq &m = ms_stq_[stq_idx];
+    const uint64_t raw = (m.v && m.amo) ? (m.new_ >> (8 * m.off)) : uint64_t(st.data);
+    const uint64_t dw = raw << (8u * (st.paddr & 7u));
+    const uint8_t strb = get_store_strb(st.paddr, st.func3);
+    const uint32_t widx = (st.paddr >> 3) & 7u;
+    for (uint32_t b = 0; b < 8u; b++) {
+      if ((strb >> b) & 1u) {
+        dst.dbg_data[widx * 8u + b] = static_cast<uint8_t>((dw >> (8u * b)) & 0xFFu);
+      }
+    }
+  };
+  const uint32_t lim = std::min<uint32_t>(n, LSU_WCB_ENQ_W);
+  for (uint32_t rank = 0; rank < lim; rank++) {
+    const uint32_t j = (pcur.stq_head + rank) % STQ_SIZE;
+    const PStq &sc = pcur.stq[j];
+    if (sc.done) continue;   // suppressed / failed SC / completed MMIO: retires directly
+    if (sc.mmio) break;      // pending MMIO store must complete at STQ head first
+    const uint32_t line = sc.paddr >> 6;
+    const uint8_t vcolor = static_cast<uint8_t>((sc.vaddr >> 12) & 3u);
+    const uint64_t smask = wcb_byte_mask(sc.paddr, ld_width(sc.func3));
+    Assert(smask != 0 && "committed store has empty byte mask");
+    int hit_pcur = -1;
+    for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
+      if (pcur.wcb[k].st != WCB_INVALID && pcur.wcb[k].line == line) {
+        hit_pcur = k;
+        break;
+      }
+    }
+    if (hit_pcur >= 0) {
+      const bool can_merge = (pcur.wcb[hit_pcur].st == WCB_VALID) && !drain_issued[hit_pcur] &&
+                             (pcur.wcb[hit_pcur].vcolor == vcolor) && !sc.lrsc;
+      if (!can_merge) break;
+      pnxt.wcb[hit_pcur].byte_mask |= smask;
+      overlay_dbg_store(pnxt.wcb[hit_pcur], sc, j);
+      pw.wcb_enq_pop |= static_cast<uint8_t>(1u << rank);
+    } else if (alloc_slot >= 0 && alloc_line == line) {
+      if (alloc_vcolor != vcolor || sc.lrsc) break;
+      pnxt.wcb[alloc_slot].byte_mask |= smask;
+      overlay_dbg_store(pnxt.wcb[alloc_slot], sc, j);
+      pw.wcb_enq_pop |= static_cast<uint8_t>(1u << rank);
+    } else {
+      if (alloc_slot >= 0 || free_slot < 0) break;  // MAX_ALLOC=1 or WCB full
+      alloc_slot = free_slot;
+      alloc_line = line;
+      alloc_vcolor = vcolor;
+      PWcbE &w = pnxt.wcb[alloc_slot];
+      w = PWcbE{};
+      w.st = WCB_VALID;
+      w.line = line;
+      w.vcolor = vcolor;
+      w.byte_mask = smask;
+      overlay_dbg_store(w, sc, j);
+      for (int m = 0; m < LSU_WCB_ENTRIES; m++) {
+        if (m != alloc_slot) {
+          pnxt.wcb_age_lt[m][alloc_slot] = true;
+          pnxt.wcb_age_lt[alloc_slot][m] = false;
+        }
+      }
+      pw.wcb_enq_pop |= static_cast<uint8_t>(1u << rank);
+    }
   }
 }
 
@@ -329,12 +363,13 @@ void RealLsu::check() {
   fill_replay_registers();
 }
 
-// STQ retire: up to RETIRE_PORTS done stores leave the head (R: registered state only)
+// STQ retire: up to RETIRE_PORTS done or Micro-WCB-enqueued stores leave the head (pure FF + wcb_enq_pop)
 void RealLsu::stq_retire() {
   const lp::LsuPipeState &pcur = pcur_;
   int ret = 0;
-  while (ret < RETIRE_PORTS && pnxt.stq_ccount > 0 && pnxt.stq_count > 0 && pnxt.stq[pnxt.stq_head].done &&
-         (uint32_t)ret < pcur.stq_ccount && (uint32_t)ret < pcur.stq_count && pcur.stq[pnxt.stq_head].done) {  // R: registered state only
+  while (ret < RETIRE_PORTS && pnxt.stq_ccount > 0 && pnxt.stq_count > 0 &&
+         (uint32_t)ret < pcur.stq_ccount && (uint32_t)ret < pcur.stq_count &&
+         (pcur.stq[pnxt.stq_head].done || ((pw.wcb_enq_pop >> ret) & 1u))) {
     pw.ev_ret |= (stq_mask_t)1 << pnxt.stq_head;
     pnxt.stq_count--;
     pnxt.stq_ccount--;
@@ -367,7 +402,7 @@ void RealLsu::print_events() {
       if (q.valid) std::fprintf(stderr, " %d=%x/%x", p, (unsigned)q.addr, (unsigned)(q.req_id & 0x7fffffffu));
     }
     std::fprintf(stderr, " ds:");
-    for (int p = 0; p < STA; p++) {
+    for (int p = 0; p < DCACHE_STORE_PORTS; p++) {
       const auto &q = out.lsu2dcache->req_ports.store_ports[p];
       if (q.valid) std::fprintf(stderr, " %d=%x/%d", p, (unsigned)q.addr, (int)q.req_id);
     }
@@ -395,13 +430,13 @@ void RealLsu::print_events() {
       const auto &r = in.top_in->dcache2lsu.resp_ports.load_resps[p];
       if (r.valid) std::fprintf(stderr, " dr%d=%x/%d", p, (unsigned)(r.req_id & 0x7fffffffu), (int)r.replay);
     }
-    for (int p = 0; p < STA; p++) {
+    for (int p = 0; p < DCACHE_STORE_PORTS; p++) {
       const auto &r = in.top_in->dcache2lsu.resp_ports.store_resps[p];
       if (r.valid) std::fprintf(stderr, " sr%d=%d/%d", p, (int)r.req_id, (int)r.replay);
     }
     if (in.top_in->dcache2lsu.mshr_fill) std::fprintf(stderr, " fill=%x", (unsigned)(in.top_in->dcache2lsu.mshr_fill_addr >> 6));
     for (int p = 0; p < LD; p++) if (in.top_in->dcache2lsu.load_retry_busy[p]) std::fprintf(stderr, " rb%d", p);
-    for (int p = 0; p < STA; p++) if (in.top_in->dcache2lsu.store_retry_busy[p]) std::fprintf(stderr, " sb%d", p);
+    for (int p = 0; p < DCACHE_STORE_PORTS; p++) if (in.top_in->dcache2lsu.store_retry_busy[p]) std::fprintf(stderr, " sb%d", p);
     std::fprintf(stderr, " ai:");
     for (int p = 0; p < MAX_LDQ_DISPATCH_WIDTH; p++)
       if (out.lsu2dis.ldq_alloc_valid[p]) std::fprintf(stderr, " %d", (int)out.lsu2dis.ldq_alloc_idx[p]);
@@ -416,8 +451,8 @@ void RealLsu::print_events() {
         std::fprintf(stderr, " G%d=%d", p, (int)in.exe2lsu->agu_req[p].uop->ldq_idx);
     if (const char *si = sim_env().lsu_pipe_stq) {
       const PStq &q = pcur.stq[std::atoi(si)];  // registers at the start of the cycle (RTL prints the registers)
-      std::fprintf(stderr, " Q[%s]: va=%d pa=%d dv=%d pf=%d wbp=%d wbd=%d cmt=%d iss=%d done=%d", si, (int)q.va_v, (int)q.pa_v, (int)q.data_v, (int)q.pf,
-                   (int)q.wbp, (int)q.wbd, (int)q.cmt, (int)q.iss, (int)q.done);
+      std::fprintf(stderr, " Q[%s]: va=%d pa=%d dv=%d pf=%d wbp=%d wbd=%d cmt=%d mmw=%d done=%d", si, (int)q.va_v, (int)q.pa_v, (int)q.data_v, (int)q.pf,
+                   (int)q.wbp, (int)q.wbd, (int)q.cmt, (int)q.mmw, (int)q.done);
     }
     std::fprintf(stderr, "\n");
   }
@@ -494,6 +529,15 @@ void RealLsu::wake_loads() {
         e.st = L_WBP;  // the STD write is forwarded straight to the write-back (decision was already made at L2)
       } else if ((pw.ev_ret & b) || !alive_b || pcur.stq[e.blk_idx].data_v)
         e.st = L_RDY;
+      break;
+    case RC_SBUF:
+      if (e.blk_idx < LSU_WCB_ENTRIES) {
+        if (((pw.wcb_drain_hit_mask >> e.blk_idx) & 1u) || pcur.wcb[e.blk_idx].st == WCB_INVALID) {
+          e.st = L_RDY;
+        }
+      } else {
+        if (pw.wcb_drain_hit || !wcb_any_valid(pcur)) e.st = L_RDY;
+      }
       break;
     default: break;
     }

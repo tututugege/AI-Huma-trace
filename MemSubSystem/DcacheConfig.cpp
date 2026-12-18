@@ -17,7 +17,7 @@ inline uint32_t data_bank_from_addr(uint32_t /*set_idx*/, uint32_t word_off) {
 uint32_t dcache_runtime_bank_mask() { return 0x7u; }
 bool dcache_runtime_1rw()           { return true; }
 bool dcache_runtime_word_bank()     { return true; }
-int dcache_runtime_swb_entries()    { return 8; }
+int dcache_runtime_swb_entries()    { return DCACHE_SWB_ENTRIES; }
 
 void DcacheArrays::begin_data_bank_cycle() {
     for (auto &record : data_bank_access) {
@@ -170,17 +170,20 @@ void DcacheArrays::write_dcache_line(uint32_t set_idx, uint32_t way, uint32_t ta
 bool cache_line_match(uint32_t addr1, uint32_t addr2){
     return (addr1 >> DCACHE_OFFSET_BITS) == (addr2 >> DCACHE_OFFSET_BITS);
 }
-void Dcache_Read(DcacheArrays &a, const DcacheLineReadReq read_req[LSU_LDU_COUNT+LSU_STA_COUNT],DcacheLineReadResp resp[LSU_LDU_COUNT+LSU_STA_COUNT], const FillOut &fillout,FillIn &fillin)
+void Dcache_Read(DcacheArrays &a, const DcacheLineReadReq read_req[LSU_LDU_COUNT+DCACHE_STORE_PORTS],DcacheLineReadResp resp[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const FillOut &fillout,FillIn &fillin)
 {
     a.begin_data_bank_cycle();
 
-    for (int i = 0; i < LSU_LDU_COUNT + LSU_STA_COUNT; i++) {
+    for (int i = 0; i < LSU_LDU_COUNT + DCACHE_STORE_PORTS; i++) {
         const auto &req = read_req[i];
         if (!req.valid) {
             resp[i] = {};
             continue;
         }
-        a.check_data_bank_access(req.set_idx, req.word_off, "read", "read_req");
+        // Only load ports read 1RW Data SRAM word-banks; store ports read only replicated Tag SRAM and write SWB.
+        if (i < LSU_LDU_COUNT) {
+            a.check_data_bank_access(req.set_idx, req.word_off, "read", "read_req");
+        }
         memcpy(resp[i].valid, a.valid_array[req.set_idx], sizeof(a.valid_array[req.set_idx]));
         memcpy(resp[i].tag, a.tag_array[req.set_idx], sizeof(a.tag_array[req.set_idx]));
         memcpy(resp[i].dirty, a.dirty_array[req.set_idx], sizeof(a.dirty_array[req.set_idx]));
@@ -196,8 +199,8 @@ void Dcache_Read(DcacheArrays &a, const DcacheLineReadReq read_req[LSU_LDU_COUNT
         fillin = {};
     }
 }
-void Dcache_Write(DcacheArrays &a, const PendingWrite pws[LSU_LDU_COUNT+LSU_STA_COUNT], const LruUpdate lru_updates[LSU_LDU_COUNT+LSU_STA_COUNT], const FillWrite &fillwrite){
-    for(int i=0;i<LSU_LDU_COUNT+LSU_STA_COUNT;i++){
+void Dcache_Write(DcacheArrays &a, const PendingWrite pws[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const LruUpdate lru_updates[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const FillWrite &fillwrite){
+    for(int i=0;i<LSU_LDU_COUNT+DCACHE_STORE_PORTS;i++){
         const PendingWrite &pw = pws[i];
         const LruUpdate &lru_update = lru_updates[i];
         if(pw.valid){

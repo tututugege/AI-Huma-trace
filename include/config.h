@@ -235,6 +235,10 @@ constexpr int DCACHE_WB_ENTRIES = 8;
 constexpr int DCACHE_WB_BITS = clog2(DCACHE_WB_ENTRIES);
 constexpr int DCACHE_WB_COUNT_BITS = DCACHE_WB_BITS + 1; // one extra bit to track full vs empty
 
+// DCache store port count & SWB entries (pruned 3 -> 1 store port & 8 -> 4 SWB entries with LSU 4x64B Micro-WCB)
+constexpr int DCACHE_STORE_PORTS = 1;
+constexpr int DCACHE_SWB_ENTRIES = 4;
+
 
 constexpr int DCACHE_WAY_BITS = clog2(DCACHE_WAYS_NUM);
 constexpr int DCACHE_SET_BITS = clog2(DCACHE_SETS_NUM);
@@ -297,30 +301,12 @@ constexpr int LSU_MDP_CONF_BITS = 4;
 // reads, taints its consumers (branches resolve on it, stores write stale data / to stale addresses) like the RTL does.
 // Front-end fast paths (EXP-019 / EXP-051, docs/history/FRONTEND_NOTES.md), all built in: the BPU issues the first block in the redirect cycle, PTAB
 // write-to-read bypass, I-cache ready right after a redirect, pre-IDU buffer bypass, 2-taken fetch pair, and real-AXI S2-confirmed FDIP.
-// Staged LSU, committed-store drain and load replay registers (docs/LSU_PIPE.md 2.5, docs/LSU_PIPE_IPC.md). RTL: lp_pkg NDR / NDC / NRP.
-//   CFG_LSU_PIPE_DRAIN  store ports the write buffer sends on per cycle (<= STA ports)
-//   CFG_LSU_PIPE_DCAND  drain candidates of the pre-write-buffer drain (the model no longer has that drain; kept for the RTL lp_pkg)
-//   CFG_LSU_PIPE_RP     load replay registers (1..4)
-// EXP-024 write buffer of the committed-store drain: CFG_LSU_PIPE_WBUF entries of one cache line, CFG_LSU_PIPE_WBMAX stores per entry,
-// CFG_LSU_PIPE_WBINS stores inserted per cycle, CFG_LSU_PIPE_WBSCAN entries looked at per cycle.  RTL: lp_wbuf (NWB = 4, two stores).
-#ifndef CFG_LSU_PIPE_WBUF
-#define CFG_LSU_PIPE_WBUF 4
-#endif
-#ifndef CFG_LSU_PIPE_WBMAX
-#define CFG_LSU_PIPE_WBMAX 2
-#endif
-#ifndef CFG_LSU_PIPE_WBINS
-#define CFG_LSU_PIPE_WBINS 4
-#endif
-#ifndef CFG_LSU_PIPE_WBSCAN
-#define CFG_LSU_PIPE_WBSCAN 4
-#endif
-#ifndef CFG_LSU_PIPE_DRAIN
-#define CFG_LSU_PIPE_DRAIN 2
-#endif
-#ifndef CFG_LSU_PIPE_DCAND
-#define CFG_LSU_PIPE_DCAND 4
-#endif
+// Staged LSU, post-commit 4x64B Micro-WCB (Opt-4B), and load replay registers.
+//   LSU_WCB_ENTRIES  4x64B VIPT-safe (2-bit vcolor) write-combining buffer (THRESH=0, DRAIN=1 -> DCACHE_STORE_PORTS=1)
+//   LSU_WCB_ENQ_W    committed stores popped from STQ head into Micro-WCB per cycle
+//   CFG_LSU_PIPE_RP  load replay registers (1..4)
+constexpr int LSU_WCB_ENTRIES = 4;
+constexpr int LSU_WCB_ENQ_W = 4;
 #ifndef CFG_LSU_PIPE_RP
 #define CFG_LSU_PIPE_RP 4
 #endif

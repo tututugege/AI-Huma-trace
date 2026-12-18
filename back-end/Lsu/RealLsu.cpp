@@ -20,6 +20,12 @@ void RealLsu::init() {
   pnxt = {};
   std::fill_n(pcur_.l1_hit_pred, 256, uint8_t(2));
   std::fill_n(pnxt.l1_hit_pred, 256, uint8_t(2));
+  for (int i = 0; i < LSU_WCB_ENTRIES; i++) {
+    for (int j = 0; j < LSU_WCB_ENTRIES; j++) {
+      pcur_.wcb_age_lt[i][j] = (i < j);
+      pnxt.wcb_age_lt[i][j] = (i < j);
+    }
+  }
   pw = {};
   ev_q_ = {};
   ev_d_ = {};

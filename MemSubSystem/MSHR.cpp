@@ -45,13 +45,13 @@ void MSHR::init()
 void MSHR::comb_outputs_dcache()
 {   
     int pipe_resv = 0;
-    for (int p = 0; p < LSU_LDU_COUNT + LSU_STA_COUNT; p++) {
+    for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
         if (d.pipe_req[p].valid) pipe_resv++;
     }
     out.mshr2dcache->free = dse_free(g_dse.mshr, (int)d.mshr_count + pipe_resv);
     out.mshr2dcache->release_event = nofill_released;
 
-    for(int i=0;i<LSU_LDU_COUNT + LSU_STA_COUNT;i++){
+    for(int i=0;i<LSU_LDU_COUNT + DCACHE_STORE_PORTS;i++){
         bool hit = false;
         if (in.s1_q->find_req[i].valid) {
             const uint32_t find_addr =
@@ -76,7 +76,7 @@ void MSHR::comb_outputs_dcache()
                 }
             }
             if (!hit) {
-                for (int p = 0; p < LSU_LDU_COUNT + LSU_STA_COUNT; p++) {
+                for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
                     if (!d.pipe_req[p].valid) continue;
                     const AddrFields pf = decode(d.pipe_req[p].addr);
                     if (get_addr(pf.set_idx, pf.tag, 0) == find_addr) {
@@ -101,7 +101,7 @@ void MSHR::comb_outputs_dcache()
     bool pipe_match_hold = false;
     if (q().axi_resp_hold_valid) {
         const MSHREntry &eh = d.mshr_entries[q().axi_resp_hold_id];
-        for (int p = 0; p < LSU_LDU_COUNT + LSU_STA_COUNT; p++) {
+        for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
             if (!d.pipe_req[p].valid) continue;
             const AddrFields pf = decode(d.pipe_req[p].addr);
             if (get_addr(pf.set_idx, pf.tag, 0) == eh.addr) { pipe_match_hold = true; break; }
@@ -184,14 +184,14 @@ void MSHR::comb_outputs_axi()
 
 void MSHR::comb_inputs_dcache()
 {
-    MSHRReq req_src[LSU_LDU_COUNT + LSU_STA_COUNT];
-    for (int i = 0; i < LSU_LDU_COUNT + LSU_STA_COUNT; i++) {
+    MSHRReq req_src[LSU_LDU_COUNT + DCACHE_STORE_PORTS];
+    for (int i = 0; i < LSU_LDU_COUNT + DCACHE_STORE_PORTS; i++) {
         req_src[i] = d.pipe_req[i];
         d.pipe_req[i] = in.dcache2mshr->mshr_req[i];
     }
 
     // Allocate/merge S3 pipe_req against pre-release valid_a (matches dcache_mshr.sv u_alloc(.ent_valid(valid_a)))
-    for(int i=0;i<LSU_LDU_COUNT + LSU_STA_COUNT;i++){
+    for(int i=0;i<LSU_LDU_COUNT + DCACHE_STORE_PORTS;i++){
         if(req_src[i].valid){
             const AddrFields f = decode(req_src[i].addr);
             const uint32_t line_addr = get_addr(f.set_idx, f.tag, 0);
@@ -310,7 +310,7 @@ void MSHR::comb_inputs_dcache()
                 e.discard_spec = true;
             }
         }
-        for (int p = 0; p < LSU_LDU_COUNT + LSU_STA_COUNT; p++) {
+        for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
             if (d.pipe_req[p].valid && cache_line_match(d.pipe_req[p].addr, pr.dirty_evict_addr)) {
                 d.pipe_req[p].dirty_evict_seen = true;
             }
