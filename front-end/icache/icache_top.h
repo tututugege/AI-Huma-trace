@@ -80,6 +80,10 @@ private:
     bool pk_v = false;
     uint32_t pk_pa = 0;
     uint32_t pk_idx = 0;
+    // 1-cycle tag-array pre-filter stage (icache_fdip.sv pk_chk_v_q/pk_chk_pa_q/pk_chk_idx_q)
+    bool pk_chk_v = false;
+    uint32_t pk_chk_pa = 0;
+    uint32_t pk_chk_idx = 0;
     bool fb_v = false;
     uint32_t fb_idx = 0, fb_ptag = 0;
     uint32_t fb_line[ICACHE_WORD_NUM] = {};
@@ -97,6 +101,10 @@ private:
   pc_t fdip_pair_miss_va_q_ = 0;
   bool fdip_dc_req_v_ = false;
   uint32_t fdip_dc_req_addr_ = 0;
+  // 1-cycle registered icache -> mem_route DCache probe channel (icache.sv dc_req_v_q/dc_req_addr_q/dc_chan_busy_q)
+  bool dc_req_v_q_ = false, dc_req_v_d_ = false;
+  uint32_t dc_req_addr_q_ = 0, dc_req_addr_d_ = 0;
+  bool dc_chan_busy_q_ = false, dc_chan_busy_d_ = false;
   // 1-cycle boundary register on ITLB PTW response (icache_itlb.sv ptw_r_v_q/ptw_r_q)
   PtwWalkPortCombOut itlb_walk_resp_buf_{};
   PtwWalkPortCombIn itlb_walk_req_buf_{};

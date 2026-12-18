@@ -370,14 +370,20 @@ void MSHR::comb_inputs_axi()
     }
 
     // ── Accept R channel response ─────────────────────────────────────────────
-
+    // L2 hit latency >= 4 cycles, so an R-beat never returns on the exact cycle AR is accepted.
+    // Match against pure-FF q() state (decouples ax_req_accepted -> resp_match -> free/ax_resp_ready).
     if (in.axi->resp.valid) {
         const uint8_t resp_id = in.axi->resp.id;
+        Assert(!(req_accepted && resp_id == accepted_id &&
+                 resp_id < DCACHE_MSHR_ENTRIES &&
+                 q().mshr_entries[resp_id].valid &&
+                 !q().mshr_entries[resp_id].issued) &&
+               "MSHR: same-cycle AR accept and R response for identical ID is architecturally impossible");
         const bool resp_matches_entry =
             (resp_id < DCACHE_MSHR_ENTRIES) &&
-            d.mshr_entries[resp_id].valid &&
-            d.mshr_entries[resp_id].issued;
-        if (resp_matches_entry && d.mshr_entries[resp_id].discard_spec) {
+            q().mshr_entries[resp_id].valid &&
+            q().mshr_entries[resp_id].issued;
+        if (resp_matches_entry && q().mshr_entries[resp_id].discard_spec) {
             // Discard stale speculative L2 read response immediately even if axi_resp_hold is occupied (no R-channel HoL block)
             MSHREntry &fe = d.mshr_entries[resp_id];
             fe.issued = false;

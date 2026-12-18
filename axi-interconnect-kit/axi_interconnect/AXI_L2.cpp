@@ -296,6 +296,7 @@ void AXI_L2::init() {
     up_wr_q_[w] = {};
     wr_acc_q_[w] = false;
     up_b_q_[w].clear();
+    snap_up_b_cnt_[w] = 0;
   }
   dn_ar_ = {};
   dn_wr_ = {};
@@ -310,16 +311,20 @@ void AXI_L2::init() {
   ic_sel_ = false;
   ic_front_stall_ = 0;
   ic_switch_hold_ = false;
-  bop_q_.clear();
   ext_pf_q_.clear();
   ext_pf_in_v_ = false;
   ext_pf_in_addr_ = 0;
+  pf_ev_trig_v_q_ = false;
+  pf_ev_trig_pf_q_ = false;
+  pf_ev_trig_bop_pf_q_ = false;
+  pf_ev_trig_line_q_ = 0;
+  pf_ev_trig_pch_q_ = 0;
+  pf_ev_fill_v_q_ = false;
+  pf_ev_fill_pf_q_ = false;
+  pf_ev_fill_line_q_ = 0;
+  pf_ev_bingo_sent_q_ = false;
+  bop_.reset();
   bingo_.reset();
-  if (cfg_.pf_bop_enable) {
-    bop_ = std::make_unique<Bop>("L2_BOP");
-  } else {
-    bop_.reset();
-  }
 
   enabled_ = cfg_.enable && cfg_.valid();
   if (!enabled_) {
@@ -685,7 +690,7 @@ void AXI_L2::resolve_bank_op(Bank &bk, PipeEnt &op, bool &next_tag_wr_busy, bool
           pf_ev_bingo_sent_ = true;
         } else {
           stats_.pf_bop_issued++;
-          if (bop_) bop_->stats_sent++;
+          if (cfg_.pf_bop_enable) bop_.stats_sent++;
         }
         MshrEnt &ms = bk.mshr[slot];
         ms = MshrEnt{};
@@ -765,7 +770,7 @@ void AXI_L2::resolve_bank_op(Bank &bk, PipeEnt &op, bool &next_tag_wr_busy, bool
           bk.pf_bit[base + vic] = pure_pf ? 1u : 0u;
           bk.pf_src_bingo[base + vic] = (pure_pf && ms_q.pf_from_bingo) ? 1u : 0u;
           srrip_insert(bk, set, vic);
-          if (bop_ && !pf_ev_fill_v_) {
+          if (cfg_.pf_bop_enable && !pf_ev_fill_v_) {
             pf_ev_fill_v_ = true;
             pf_ev_fill_pf_ = pure_pf && !ms_q.pf_from_bingo;
             pf_ev_fill_line_ = line_of(ms_q.addr) >> 6;
@@ -1046,6 +1051,7 @@ void AXI_L2::step_bank_s0(Bank &bk) {
 // ============================================================================
 
 void AXI_L2::step_prefetchers() {
+  bool bop_pop = false;
   bool bingo_pop = false;
 
   // Dispatch at most 1 candidate per cycle: ext_pf_q_ (L1-directed L2 far / Berti LLC) > BOP > Bingo
@@ -1058,14 +1064,14 @@ void AXI_L2::step_prefetchers() {
       if (!dup) bk.pf_q.push_back(BankPfReq{addr, false});
       ext_pf_q_.pop_front();
     }
-  } else if (!bop_q_.empty()) {
-    const uint32_t addr = bop_q_.front();
+  } else if (cfg_.pf_bop_enable && !bop_.q_empty()) {
+    const uint32_t addr = bop_.q_head_line() << 6;
     Bank &bk = banks_[bank_of(addr)];
     if (bk.snap_pf_cnt < cfg_.pf_q_depth) {
       bool dup = false;
       for (uint32_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
       if (!dup) bk.pf_q.push_back(BankPfReq{addr, false});
-      bop_q_.pop_front();
+      bop_pop = true;
     }
   } else if (cfg_.pf_bingo_enable && !bingo_.q_empty()) {
     const uint32_t addr = bingo_.q_head_line() << 6;
@@ -1097,32 +1103,29 @@ void AXI_L2::step_prefetchers() {
     ext_pf_in_addr_ = 0;
   }
 
-  if (bop_) {
-    if (pf_ev_fill_v_) {
-      bop_->fill(pf_ev_fill_line_, pf_ev_fill_pf_);
-    }
-    if (pf_ev_trig_v_) {
-      uint32_t cands[4];
-      const int n = bop_->trigger(pf_ev_trig_line_, cands, 4);
-      for (int i = 0; i < n; ++i) {
-        const uint32_t pa = cands[i] << 6;
-        if (!is_ram_line_ok(pa)) continue;
-        bool dup = false;
-        for (uint32_t q : bop_q_) if (q == pa) { dup = true; break; }
-        if (!dup) {
-          if (bop_q_.size() >= kBopQDepth) bop_q_.pop_front();
-          bop_q_.push_back(pa);
-        }
-      }
-      if (pf_ev_trig_bop_pf_) bop_->stats_useful++;
-    }
+  // Wave 3B (W4): Feed 1-cycle registered event FFs into 2-stage pipelined BopHw and BingoHw
+  if (cfg_.pf_bop_enable) {
+    bop_.tick(bop_pop, pf_ev_fill_v_q_, pf_ev_fill_pf_q_, pf_ev_fill_line_q_,
+              pf_ev_trig_v_q_, pf_ev_trig_line_q_);
+    if (pf_ev_trig_v_q_ && pf_ev_trig_bop_pf_q_) bop_.stats_useful++;
   }
 
   if (cfg_.pf_bingo_enable) {
-    bingo_.tick(bingo_pop, pf_ev_bingo_sent_,
-                pf_ev_trig_v_, pf_ev_trig_pf_, pf_ev_trig_line_, pf_ev_trig_pch_,
+    bingo_.tick(bingo_pop, pf_ev_bingo_sent_q_,
+                pf_ev_trig_v_q_, pf_ev_trig_pf_q_, pf_ev_trig_line_q_, pf_ev_trig_pch_q_,
                 pf_ev_evict_v_, pf_ev_evict_line_);
   }
+
+  // Latch current cycle's bank events for next cycle (evict_v is latched inside BingoHw)
+  pf_ev_trig_v_q_ = pf_ev_trig_v_;
+  pf_ev_trig_pf_q_ = pf_ev_trig_pf_;
+  pf_ev_trig_bop_pf_q_ = pf_ev_trig_bop_pf_;
+  pf_ev_trig_line_q_ = pf_ev_trig_line_;
+  pf_ev_trig_pch_q_ = pf_ev_trig_pch_;
+  pf_ev_fill_v_q_ = pf_ev_fill_v_;
+  pf_ev_fill_pf_q_ = pf_ev_fill_pf_;
+  pf_ev_fill_line_q_ = pf_ev_fill_line_;
+  pf_ev_bingo_sent_q_ = pf_ev_bingo_sent_;
 }
 
 // ============================================================================
@@ -1209,6 +1212,13 @@ void AXI_L2::step_upstream_egress(const ReadMasterPort_t read_ports[NUM_READ_MAS
 void AXI_L2::step_upstream_ingress(const ReadMasterPort_t read_ports[NUM_READ_MASTERS],
                                    const WriteMasterPort_t write_ports[NUM_WRITE_MASTERS]) {
   // 1. Dispatch captured up_wr_q slots -> MMIO or target Bank wr_q (uses registered wr_cnt_q snapshot)
+  // Wave 3B (W16b): snapshot start-of-cycle up_wr_q validity/line for decoupled Step 6.2 RAW hazard check
+  bool snap_up_wr_v[NUM_WRITE_MASTERS]{};
+  uint32_t snap_up_wr_line[NUM_WRITE_MASTERS]{};
+  for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
+    snap_up_wr_v[w] = up_wr_q_[w].valid;
+    snap_up_wr_line[w] = line_of(up_wr_q_[w].addr);
+  }
   uint32_t wr_cnt_cur[8]{};
   uint32_t ptw_cnt_cur[8]{};
   uint32_t rd_cnt_cur[8]{};
@@ -1240,7 +1250,8 @@ void AXI_L2::step_upstream_ingress(const ReadMasterPort_t read_ports[NUM_READ_MA
     const uint32_t wb = bank_of(s.addr);
     Bank &bk = banks_[wb];
     const bool can_push = wr_cnt_cur[wb] < kBankWrQDepth;
-    const bool can_post_b = !full_cacheable || (up_b_q_[w].size() < kUpBQDepth);
+    // Wave 3B (W16b): check registered snap_up_b_cnt_ < (kUpBQDepth - 1) to decouple Step 2.4 B-channel
+    const bool can_post_b = !full_cacheable || (snap_up_b_cnt_[w] < (kUpBQDepth - 1u));
     if (can_push && can_post_b) {
       BankWrReq req{};
       req.master = uint8_t(w);
@@ -1276,11 +1287,11 @@ void AXI_L2::step_upstream_ingress(const ReadMasterPort_t read_ports[NUM_READ_MA
       }
       continue;
     }
-    // Preserve RAW ordering against any captured write to the same line
+    // Preserve RAW ordering against any start-of-cycle captured write to the same line (W16b decoupled)
     const uint32_t line = line_of(s.addr);
     bool wr_haz = false;
     for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
-      if (up_wr_q_[w].valid && line_of(up_wr_q_[w].addr) == line) { wr_haz = true; break; }
+      if (snap_up_wr_v[w] && snap_up_wr_line[w] == line) { wr_haz = true; break; }
     }
     if (wr_haz) continue;
 
@@ -1513,6 +1524,9 @@ void AXI_L2::seq() {
   // 0. Capture start-of-cycle registered snapshots (*_q) for decoupled Steps 2-6
   snap_dn_ar_ = dn_ar_;
   snap_dn_wr_ = dn_wr_;
+  for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
+    snap_up_b_cnt_[w] = uint32_t(up_b_q_[w].size());
+  }
   for (auto &bk : banks_) bk.capture_snapshot(set_shift_, set_mask_);
 
   // 1. Egress: pop consumed upstream responses & drain bank r_out_q

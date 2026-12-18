@@ -39,6 +39,8 @@ void RealLsu::cal() {
   for (int k = 0; k < LD; k++) pnxt.l3[k] = {};
   for (int k = 0; k < LD; k++) pnxt.cn[k] = {};
   for (int k = 0; k < STA; k++) pnxt.sta_chk[k] = {};
+  for (int k = 0; k < STA; k++) pnxt.vio_s1[k] = {};
+  pnxt.vio_pending = 0;
   for (auto &w : out.lsu_awake.wake) w = {};
   out.lsu_awake.spec_l1_mask = 0;
   for (int k = 0; k < LD; k++) {
@@ -56,6 +58,7 @@ void RealLsu::lsu2rob() {
   const lp::LsuPipeState &pcur = pcur_;
   out.lsu2rob = {};
   out.lsu2rob.committed_store_pending = (pcur.stq_ccount != 0) || wcb_any_valid(pcur);
+  out.lsu2rob.vio_pending = pcur.vio_pending;
   std::bitset<ROB_NUM> m;  // ROB_NUM bits: a 64-bit mask lost the entries above 63 
   for (const PLdq &l : pcur.ldq)
     if (l.miss && l.st != L_EMPTY) m.set(l.uop().rob_idx);

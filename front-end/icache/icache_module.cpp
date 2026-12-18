@@ -687,7 +687,6 @@ void ICache::eval_state_machine() {
 
   case SWAP_IN:
     {
-    DcacheProbeStep dcache_step = step_dcache_probe();
     const bool req_ready_seen_now =
         (mem_axi_state == AXI_IDLE) && io.in.mem_req_ready &&
         io.regs.miss_txid_valid_r;
@@ -786,6 +785,7 @@ void ICache::eval_state_machine() {
       break;
     }
 
+    DcacheProbeStep dcache_step = step_dcache_probe();
     if (mem_axi_state == AXI_IDLE) {
       io.out.mem_req_addr = icache_req_mem_addr(io.regs);
       io.out.mem_req_total_size =
@@ -801,7 +801,6 @@ void ICache::eval_state_machine() {
           // CPU cycle observes the registered inflight bit.
           io.out.mem_resp_ready = true;
           latch_mem_refill(/*same_cycle_issue=*/true);
-          DcacheProbeStep dcache_step = step_dcache_probe();
           if (!dcache_step.done) {
             state_next = WAIT_DCACHE_AFTER_MEM;
             mem_axi_state_next = AXI_IDLE;

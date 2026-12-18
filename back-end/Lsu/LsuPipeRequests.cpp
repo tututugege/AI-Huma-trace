@@ -547,18 +547,20 @@ void RealLsu::wake_loads() {
 // replay registers and the STA replay register: the next entries to re-enter L1
 void RealLsu::fill_replay_registers() {
   const lp::LsuPipeState &pcur = pcur_;
-  // replay registers: find-first over the RDY mask including this cycle's wake-ups (selected entry re-enters at L1 next cycle)
-  for (int r = 0; r < lp_rp_ports; r++) {
-    if (pnxt.rp[r].v) continue;
-    for (int k = 0; k < LSU_RQ_SIZE; k++) {  // find-first over the 24-bit RDY vector rotated by rp_ptr
-      const int i = (pnxt.rp_ptr + k) % LSU_RQ_SIZE;
-      if (pnxt.ldq[i].st != L_RDY) continue;
-      if (pcur.ldq[i].st != L_RDY) continue;  // D: registered RDY bits
-      pnxt.ldq[i].st = L_PIPE;
-      pnxt.rp[r].v = 1;
-      pnxt.rp[r].ldq = i;
-      pnxt.rp_ptr = (i + 1) % LSU_RQ_SIZE;
-      break;
+  // replay registers: find-first over registered RDY mask (outside flush/mispred cycles so rdy9 decouples from mispred, W10C)
+  if (!in.rob_bcast->flush && !in.dec_bcast->mispred) {
+    for (int r = 0; r < lp_rp_ports; r++) {
+      if (pnxt.rp[r].v) continue;
+      for (int k = 0; k < LSU_RQ_SIZE; k++) {  // find-first over the 24-bit RDY vector rotated by rp_ptr
+        const int i = (pnxt.rp_ptr + k) % LSU_RQ_SIZE;
+        if (pnxt.ldq[i].st != L_RDY) continue;
+        if (pcur.ldq[i].st != L_RDY) continue;  // D: registered RDY bits
+        pnxt.ldq[i].st = L_PIPE;
+        pnxt.rp[r].v = 1;
+        pnxt.rp[r].ldq = i;
+        pnxt.rp_ptr = (i + 1) % LSU_RQ_SIZE;
+        break;
+      }
     }
   }
   if (!pnxt.srp.v && !in.rob_bcast->flush && !in.dec_bcast->mispred) {  // STA replay register: store with a pending DTLB retry, round-robin over the STQ index (blocked on flush/mispred to decouple trp_vec from alive_post)

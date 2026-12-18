@@ -42,10 +42,10 @@ namespace fu {
 inline void fp_trap(ExuInst &inst);
 inline void resolve_branch(ExuInst &inst);
 
-// Variable latency of the Radix-16 (dual Radix-4, 4 bits/cycle) early-out integer divider:
-//   - divisor == 0 or |dividend| < |divisor| or 1..4 quotient bits: 3 cycles (wb_in2 pure FF -> min latency 3)
-//   - otherwise: diff = clz(|divisor|) - clz(|dividend|) in 0..63 (0..31 for *W), iters = (diff >> 2) + 1 in 1..16, latency = 1 + max(2, iters) (3..17).
-inline int div_radix16_latency(const ExuInst &inst) {
+// Variable latency of the Radix-4 (2 bits/cycle) early-out integer divider:
+//   - divisor == 0 or |dividend| < |divisor| or 1..2 quotient bits: 3 cycles (wb_in2 pure FF -> min latency 3)
+//   - otherwise: diff = clz(|divisor|) - clz(|dividend|) in 0..63 (0..31 for *W), iters = (diff >> 1) + 1 in 1..32, latency = 1 + max(2, iters) (3..33).
+inline int div_radix4_latency(const ExuInst &inst) {
   const tb::Fact *f = tbhook::fact_by_rob(inst->rob_idx);
   if (!f) return 3;
   const uint64_t r1 = (inst->src1_en && inst->src1_preg < TAG_NUM && msd::live(inst->src1_preg))
@@ -71,13 +71,13 @@ inline int div_radix16_latency(const ExuInst &inst) {
   }
   if (b_mag == 0 || a_mag < b_mag) return 3;
   const int diff = __builtin_clzll(b_mag) - __builtin_clzll(a_mag);
-  const int iters = (diff >> 2) + 1;
+  const int iters = (diff >> 1) + 1;
   return 1 + (iters < 2 ? 2 : iters);
 }
 
-// Latency of an iterative unit: Radix-16 early-out divider (2..17 cycles), FP divide / square root unit its S / D latency.
+// Latency of an iterative unit: Radix-4 early-out divider (3..33 cycles), FP divide / square root unit its S / D latency.
 inline int iter_latency(FuKind kind, const ExuInst &inst) {
-  if (kind == FuKind::DIV) return div_radix16_latency(inst);
+  if (kind == FuKind::DIV) return div_radix4_latency(inst);
   if (kind == FuKind::FDIV) {   // F/D divide / square root: funct7[1:0] = fmt (1 = D), funct5 0x0b = fsqrt
     const bool d = inst->func7 & 1, sq = (inst->func7 >> 2) == 0x0b;
     return sq ? (d ? FP_FSQRT_D_LAT : FP_FSQRT_S_LAT) : (d ? FP_FDIV_D_LAT : FP_FDIV_S_LAT);

@@ -229,25 +229,22 @@ TlbMmu::Resp TlbMmu::translate_one(const Req &r, const Ctx &c, WalkRegs &w) {
   }
   out.result = Result::RETRY;
   if (!w.active) {
+    // W3a: register the new walk with req_sent=false; PTW request issues purely from registered walk_ on the next cycle.
     w = {};
     w.active = true;
+    w.req_sent = false;
     w.v_addr = r.vaddr;
     w.type = r.type;
     w.satp = c.satp;
     w.eff_priv = c.eff_priv;
     w.mxr = c.mxr;
     w.sum = c.sum;
+    return out;
   } else if (page_of(w.v_addr) != page_of(r.vaddr) || w.satp != c.satp) {
     return out;   // the walk is for another page
   }
   if (!w.req_sent) {
-    if (!port().req_ready) return out;
-    PtwWalkReq q{};
-    q.vaddr = w.v_addr;
-    q.satp = w.satp;
-    send(q);
-    w.req_sent = true;
-    return out;
+    return out;   // walk_issue already attempted before port loop; walker was not ready
   }
   if (!port().resp_valid) return out;
   const PtwWalkResp wr = port_.resp;
@@ -280,6 +277,19 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
     walk_next_ = {};
     walk_next_valid_ = true;
     drop_walk();
+  }
+  // W3a: issue any pending registered walk purely from walk_q (decouples lsu/icache -> tlb -> ptw/STLB SRAM).
+  if (!flush && !cancel) {
+    WalkRegs w0 = walk();
+    if (w0.active && !w0.req_sent && port().req_ready) {
+      PtwWalkReq q{};
+      q.vaddr = w0.v_addr;
+      q.satp = w0.satp;
+      send(q);
+      w0.req_sent = true;
+      walk_next_ = w0;
+      walk_next_valid_ = true;
+    }
   }
   if (n == 0) return;
   if (kind_ == Kind::DTLB && take_completed_walk(false)) {

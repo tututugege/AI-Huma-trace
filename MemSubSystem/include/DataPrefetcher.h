@@ -1298,12 +1298,12 @@ class DataPrefetcher {
     push_r_v_ = next_push_v; push_r_line_ = next_push_line; push_r_llc_ = false; push_r_vcolor_ = next_push_vcolor;
     ext_pf_r_v_ = next_ext_v; ext_pf_r_line_ = next_ext_line;
 
-    // 3. Shared decoupled pfi/pfl/infl CAM lookups with LATEFIX (pfi matches on both pf and late demand fills)
-    const uint32_t fill_pline = (fill_in.paddr >> 6) & pf::wmask(PF_LINE_BITS);
+    // 3. Shared decoupled pfi/pfl/infl CAM lookups with LATEFIX (using 1-cycle registered fill_r_q_)
+    const uint32_t fill_pline = fill_r_line_;
     int pfi_fill_idx = -1;
     uint32_t pfi_fill_diff = 0;
     uint16_t pf_fill_lat = 0;
-    if (fill_in.valid) {
+    if (fill_r_v_) {
       for (int i = 0; i < BertiHw::PFI_N; i++) {
         if (bertihw_.pfi[i].v && bertihw_.pfi[i].pline == fill_pline) {
           pfi_fill_idx = i;
@@ -1314,14 +1314,14 @@ class DataPrefetcher {
       }
     }
     int pfl_wr_idx = -1;
-    if (fill_in.valid && fill_in.is_prefetch && pfi_fill_idx >= 0) {
+    if (fill_r_v_ && fill_r_is_pf_ && pfi_fill_idx >= 0) {
       for (int k = 0; k < BertiHw::PFL_N; k++) {
         if (bertihw_.pfl[k].v && bertihw_.pfl[k].pline == fill_pline) { pfl_wr_idx = k; break; }
       }
     }
     // Demand fill lookup in infl (uses LATEFIX full prefetch latency when demand caught up to in-flight prefetch)
     TimelyStrideHw::LatFb next_lat_fb{};
-    if (fill_in.valid && !fill_in.is_prefetch) {
+    if (fill_r_v_ && !fill_r_is_pf_) {
       for (int i = 0; i < BertiHw::INFL; i++) {
         if (bertihw_.infl[i].v && bertihw_.infl[i].pline == fill_pline) {
           uint32_t diff = (bertihw_.cyc - bertihw_.infl[i].t) & BertiHw::CYC_MASK;
@@ -1374,7 +1374,7 @@ class DataPrefetcher {
     // Commit pfi and pfl updates (using 1-cycle registered s2_pf_alloc pfi_r_q_, matching dcache_pf_berti_hist.sv)
     if (pfi_r_v_) bertihw_.pf_issued(pfi_r_line_);
     if (pfi_fill_idx >= 0) bertihw_.pfi[pfi_fill_idx].v = false;
-    if (fill_in.valid && fill_in.is_prefetch && pfi_fill_idx >= 0) {
+    if (fill_r_v_ && fill_r_is_pf_ && pfi_fill_idx >= 0) {
       if (pfl_wr_idx >= 0) {
         bertihw_.pfl[pfl_wr_idx].lat = pf_fill_lat;
       } else {
@@ -1385,6 +1385,9 @@ class DataPrefetcher {
     if (pfl_rd_idx >= 0) bertihw_.pfl[pfl_rd_idx].v = false;
     pfi_r_v_ = s2_pf_alloc_v;
     pfi_r_line_ = s2_pf_alloc_line;
+    fill_r_v_ = fill_in.valid;
+    fill_r_line_ = (fill_in.paddr >> 6) & pf::wmask(PF_LINE_BITS);
+    fill_r_is_pf_ = fill_in.is_prefetch;
 
     // 4b. Commit tab_pipe (stage 2) to tab, then advance tab_pipe, tab1a_pipe, srch_pipe, and hist1_pipe
     bertihw_.commit_tab_s2(bertihw_.tab_pipe);
@@ -1575,6 +1578,9 @@ class DataPrefetcher {
   TimelyStrideHw::LatFb lat_fb_q_;
   bool pfi_r_v_ = false;
   uint32_t pfi_r_line_ = 0;
+  bool fill_r_v_ = false;
+  uint32_t fill_r_line_ = 0;
+  bool fill_r_is_pf_ = false;
   bool ext_pf_r_v_ = false;
   uint32_t ext_pf_r_line_ = 0;
   bool push_r_v_ = false;

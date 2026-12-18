@@ -583,12 +583,12 @@ constexpr int LSU_RAWQ_SIZE = CFG_LSU_RAWQ_SIZE;  // physical sidecar RAW violat
 #define CONFIG_MUL_LATENCY 3
 #endif
 #ifndef CONFIG_DIV_LATENCY
-#define CONFIG_DIV_LATENCY 17
+#define CONFIG_DIV_LATENCY 33
 #endif
 constexpr int MUL_MAX_LATENCY = CONFIG_MUL_LATENCY;
 constexpr int DIV_MAX_LATENCY = CONFIG_DIV_LATENCY;
-// Radix-16 (dual Radix-4, 4 bits/cycle) early-out divider: latency is 2..17 cycles (1 accept + 1..16 run cycles).
-constexpr int div_latency(bool word) { return (word) ? 9 : DIV_MAX_LATENCY; }
+// Radix-4 (2 bits/cycle) early-out divider: latency is 3..33 cycles (1 accept + 1..32 run cycles; min 3 for pure-FF wb_in2).
+constexpr int div_latency(bool word) { return (word) ? 17 : DIV_MAX_LATENCY; }
 
 // LSU / TLB config derived from issue port layout.
 constexpr int LSU_STA_COUNT = count_ports_with_mask(OP_MASK_STA);

@@ -55,9 +55,15 @@ class BingoHw {
     for (auto &e : rd_phts_) e = {};
     emit_v_ = false;
     emit_reg_ = 0;
-    emit_off_ = 0;
+    emit_base_ = 0;
     emit_mask_ = 0;
     emit_left_ = 0;
+    pout_v_q_ = false;
+    pout_reg_q_ = 0;
+    pout_off_q_ = 0;
+    pout_raw_mask_q_ = 0;
+    push_cand_q_ = false;
+    cand_line_q_ = 0;
     for (auto &l : q_line_) l = 0;
     q_cnt_ = 0;
     win_sent_ = 0;
@@ -72,14 +78,16 @@ class BingoHw {
   bool q_empty() const { return q_cnt_ == 0; }
   uint32_t q_head_line() const { return q_line_[0]; }
   bool is_idle() const {
-    return q_cnt_ == 0 && !emit_v_ && fsm_ == Fsm::IDLE && !pred_pend_.v && cmt_cnt_ == 0 && !evict_v_q_;
+    return q_cnt_ == 0 && !push_cand_q_ && !emit_v_ && !pout_v_q_ &&
+           fsm_ == Fsm::IDLE && !pred_pend_.v && cmt_cnt_ == 0 && !evict_v_q_;
   }
 
-  // Advance one cycle (exact 1:1 mirror of axi_llc_bingo.sv always_comb -> always_ff)
+  // Advance one cycle (exact 1:1 mirror of l2_bingo.sv / l2_bingo_pht.sv / l2_bingo_agt.sv)
   void tick(bool pop_head, bool pf_sent,
             bool trig_v, bool trig_pf, uint32_t trig_line, uint16_t trig_pch,
             bool evict_v, uint32_t evict_line) {
-    // 1. Accuracy throttler
+    // 1. Accuracy throttler (Stage 2 emitter load reads registered prev_throttled)
+    const bool prev_throttled = throttled_;
     const uint32_t ns = win_sent_ + (pf_sent ? 1u : 0u);
     const uint32_t nu = win_useful_ + ((trig_v && trig_pf) ? 1u : 0u);
     if (ns >= uint32_t(THR_WIN)) {
@@ -93,7 +101,7 @@ class BingoHw {
     stats_sent += pf_sent ? 1u : 0u;
     stats_useful += (trig_v && trig_pf) ? 1u : 0u;
 
-    // 2. Pop head of bingo_q + step 1-candidate/cycle burst emitter (reads old emit_*_q)
+    // 2. Pop head of bingo_q + push registered push_cand_q_ / cand_line_q_ (l2_pfq #(.N(16)))
     int cnt_p = q_cnt_;
     uint32_t q_p[BINGO_Q];
     for (int i = 0; i < BINGO_Q; i++) {
@@ -101,51 +109,83 @@ class BingoHw {
     }
     if (pop_head && cnt_p > 0) cnt_p--;
 
-    bool emit_v_d = emit_v_;
-    uint32_t emit_reg_d = emit_reg_;
-    uint8_t emit_off_d = emit_off_;
-    uint64_t emit_mask_d = emit_mask_;
-    uint8_t emit_left_d = emit_left_;
-
-    bool push_cand = false;
-    uint32_t cand_line = 0;
-    if (emit_v_ && emit_left_ > 0 && emit_mask_ != 0) {
-      const uint32_t rot_sh = (uint32_t(emit_off_) + 1u) & 63u;
-      const uint64_t rot = (rot_sh == 0) ? emit_mask_ : ((emit_mask_ >> rot_sh) | (emit_mask_ << (64u - rot_sh)));
-      int d = 0;
-      for (int i = 0; i < 64; i++) {
-        if ((rot >> i) & 1ull) { d = i; break; }
-      }
-      const uint32_t idx = (rot_sh + uint32_t(d)) & 63u;
-      cand_line = (emit_reg_ << 6) | idx;
-      push_cand = true;
-      emit_mask_d = emit_mask_ & ~(1ull << idx);
-      emit_left_d = uint8_t(emit_left_ - 1u);
-      if (emit_left_d == 0 || emit_mask_d == 0) emit_v_d = false;
-      stats_issued++;
-    }
-
-    if (push_cand) {
+    if (push_cand_q_) {
       bool dup = false;
-      for (int i = 0; i < cnt_p; i++) if (q_p[i] == cand_line) dup = true;
+      for (int i = 0; i < cnt_p; i++) if (q_p[i] == cand_line_q_) dup = true;
       if (!dup) {
         if (cnt_p == BINGO_Q) {
           for (int i = 0; i < BINGO_Q - 1; i++) q_p[i] = q_p[i + 1];
-          q_p[BINGO_Q - 1] = cand_line;
+          q_p[BINGO_Q - 1] = cand_line_q_;
         } else {
-          q_p[cnt_p++] = cand_line;
+          q_p[cnt_p++] = cand_line_q_;
         }
       }
     }
     for (int i = 0; i < BINGO_Q; i++) q_line_[i] = q_p[i];
     q_cnt_ = cnt_p;
 
-    // 3. 1RW SRAM PHT FSM (operates on registered state from previous cycle)
+    // 2b. Step 1-candidate/cycle burst emitter on pre-rotated emit_mask_ -> push_cand_d / cand_line_d
+    bool emit_v_d = emit_v_;
+    uint32_t emit_reg_d = emit_reg_;
+    uint8_t emit_base_d = emit_base_;
+    uint64_t emit_mask_d = emit_mask_;
+    uint8_t emit_left_d = emit_left_;
+
+    bool push_cand_d = false;
+    uint32_t cand_line_d = 0;
+    if (emit_v_ && emit_left_ > 0 && emit_mask_ != 0) {
+      int d = 0;
+      for (int i = 0; i < 64; i++) {
+        if ((emit_mask_ >> i) & 1ull) { d = i; break; }
+      }
+      const uint32_t idx = (uint32_t(emit_base_) + uint32_t(d)) & 63u;
+      cand_line_d = (emit_reg_ << 6) | idx;
+      push_cand_d = true;
+      emit_mask_d = emit_mask_ & ~(1ull << d);
+      emit_left_d = uint8_t(emit_left_ - 1u);
+      if (emit_left_d == 0 || emit_mask_d == 0) emit_v_d = false;
+      stats_issued++;
+    }
+
+    // 2c. PHT prediction output Stage 2 (reads registered pout_*_q_: popcount + pre-rotate -> emit_*_d)
+    if (pout_v_q_) {
+      int dense = 0;
+      for (int b = 0; b < 64; b++) dense += int((pout_raw_mask_q_ >> b) & 1ull);
+      const uint64_t hit_mask = pout_raw_mask_q_ & ~(1ull << pout_off_q_);
+      if (dense >= MAX_DENSE) {
+        stats_dense_skip++;
+      } else if (hit_mask != 0) {
+        const uint8_t base = uint8_t((uint32_t(pout_off_q_) + 1u) & 63u);
+        const uint64_t rot_mask =
+            (base == 0u) ? hit_mask : ((hit_mask >> base) | (hit_mask << (64u - uint32_t(base))));
+        bool allow = true;
+        uint8_t deg = uint8_t(DEG);
+        if (prev_throttled) {
+          const uint8_t pc_old = probe_cnt_;
+          probe_cnt_ = uint8_t((probe_cnt_ + 1u) & 7u);
+          if (pc_old != 0) { allow = false; stats_thr_skip++; }
+          else deg = uint8_t(THR_DEG);
+        }
+        if (allow) {
+          emit_v_d = true;
+          emit_reg_d = pout_reg_q_;
+          emit_base_d = base;
+          emit_mask_d = rot_mask;
+          emit_left_d = deg;
+        }
+      }
+    }
+
+    // 3. 1RW SRAM PHT FSM Stage 1 (operates on registered state from previous cycle -> pout_*_d)
     Fsm fsm_d = fsm_;
     PredReq pred_pend_d = pred_pend_;
     PredReq pred_cur_d = pred_cur_;
     CmtReq cmt_cur_d = cmt_cur_;
     bool cmt_pop = false;
+    bool pout_v_d = false;
+    uint32_t pout_reg_d = pout_reg_q_;
+    uint8_t pout_off_d = pout_off_q_;
+    uint64_t pout_raw_mask_d = pout_raw_mask_q_;
 
     if (fsm_ == Fsm::PRED_RD) {
       fsm_d = Fsm::PRED;
@@ -169,12 +209,12 @@ class BingoHw {
       }
 
       if (hit_l >= 0 || hit_s >= 0) {
-        uint64_t hit_mask = 0;
+        uint64_t raw_mask = 0;
         if (hit_l >= 0) {
           phtl_plru_[idx_l] = plru4_update(phtl_plru_[idx_l], uint8_t(hit_l));
           stats_pht_hit++;
           for (int b = 0; b < 64; b++) {
-            if (rd_phtl_[hit_l].cnt[b] >= 1) hit_mask |= (1ull << b);
+            if (rd_phtl_[hit_l].cnt[b] >= 1) raw_mask |= (1ull << b);
           }
         } else {
           phts_plru_[idx_s] = plru4_update(phts_plru_[idx_s], uint8_t(hit_s));
@@ -182,32 +222,14 @@ class BingoHw {
           for (int d = 0; d < 64; d++) {
             if (rd_phts_[hit_s].cnt[d] >= 1) {
               const uint32_t abs_off = (uint32_t(pred_cur_.off) + uint32_t(d)) & 63u;
-              hit_mask |= (1ull << abs_off);
+              raw_mask |= (1ull << abs_off);
             }
           }
         }
-        int dense = 0;
-        for (int b = 0; b < 64; b++) dense += int((hit_mask >> b) & 1ull);
-        hit_mask &= ~(1ull << pred_cur_.off);
-        if (dense >= MAX_DENSE) {
-          stats_dense_skip++;
-        } else if (hit_mask != 0) {
-          bool allow = true;
-          uint8_t deg = uint8_t(DEG);
-          if (throttled_) {
-            const uint8_t pc_old = probe_cnt_;
-            probe_cnt_ = uint8_t((probe_cnt_ + 1u) & 7u);
-            if (pc_old != 0) { allow = false; stats_thr_skip++; }
-            else deg = uint8_t(THR_DEG);
-          }
-          if (allow) {
-            emit_v_d = true;
-            emit_reg_d = pred_cur_.reg;
-            emit_off_d = pred_cur_.off;
-            emit_mask_d = hit_mask;
-            emit_left_d = deg;
-          }
-        }
+        pout_v_d = true;
+        pout_reg_d = pred_cur_.reg;
+        pout_off_d = pred_cur_.off;
+        pout_raw_mask_d = raw_mask;
       }
       fsm_d = Fsm::IDLE;
     } else if (fsm_ == Fsm::CMT) {
@@ -368,9 +390,15 @@ class BingoHw {
     // Commit next state
     emit_v_ = emit_v_d;
     emit_reg_ = emit_reg_d;
-    emit_off_ = emit_off_d;
+    emit_base_ = emit_base_d;
     emit_mask_ = emit_mask_d;
     emit_left_ = emit_left_d;
+    pout_v_q_ = pout_v_d;
+    pout_reg_q_ = pout_reg_d;
+    pout_off_q_ = pout_off_d;
+    pout_raw_mask_q_ = pout_raw_mask_d;
+    push_cand_q_ = push_cand_d;
+    cand_line_q_ = cand_line_d;
     fsm_ = fsm_d;
     pred_pend_ = pred_pend_d;
     pred_cur_ = pred_cur_d;
@@ -463,9 +491,17 @@ class BingoHw {
 
   bool emit_v_ = false;
   uint32_t emit_reg_ = 0;
-  uint8_t emit_off_ = 0;
+  uint8_t emit_base_ = 0;
   uint64_t emit_mask_ = 0;
   uint8_t emit_left_ = 0;
+
+  // Wave 3B: 1-cycle PHT output pipeline reg (pout_*_q_) & emitter->PFQ pipeline reg (push_cand_q_)
+  bool pout_v_q_ = false;
+  uint32_t pout_reg_q_ = 0;
+  uint8_t pout_off_q_ = 0;
+  uint64_t pout_raw_mask_q_ = 0;
+  bool push_cand_q_ = false;
+  uint32_t cand_line_q_ = 0;
 
   std::array<uint32_t, BINGO_Q> q_line_{};
   int q_cnt_ = 0;
