@@ -69,7 +69,7 @@ void WriteBuffer::comb_outputs_dcache() {
 
     // reg<1> mergevalid[LSU_STA_COUNT];
     // reg<1> mergebusy[LSU_STA_COUNT];
-    for(int i=0;i<LSU_STA_COUNT;i++){
+    for(int i=0;i<DCACHE_STORE_PORTS;i++){
         bool mergevalid = false;
         bool mergebusy = false;
         if(in.s1_q->merge_req[i].valid){

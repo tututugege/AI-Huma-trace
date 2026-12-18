@@ -215,74 +215,58 @@ using namespace lsu_pipe_detail;
 //   M: an MMIO load that becomes MMW at L2 in this cycle is issued to the bus one cycle later
 //   (L2) F: a load that gets MSHR_FULL in this very cycle is not woken by this cycle's MSHR fill
 constexpr int lp_rp_ports = CFG_LSU_PIPE_RP;  // replay registers
-constexpr int lp_drain = std::max(1, std::min<int>(DRAIN_MAX, CFG_LSU_PIPE_DRAIN));
-// EXP-024 write buffer: committed stores of one cache line merge in commit order into the tail entry (if it has not been sent yet), the
-// oldest entries are sent as ONE DCache request each (their stores complete together with the response). lp_wbuf entries, lp_wbins stores
-// inserted per cycle, lp_wbscan entries looked at per cycle, lp_wmax stores per entry.
-constexpr int lp_wbuf = std::min<int>(WB_MAX, CFG_LSU_PIPE_WBUF);
-constexpr int lp_wbins = CFG_LSU_PIPE_WBINS;
-constexpr int lp_wbscan = CFG_LSU_PIPE_WBSCAN;
-constexpr int lp_wmax = std::min<int>(WB_MEM, CFG_LSU_PIPE_WBMAX);
-constexpr int lp_mgran_sh = 6;  // merge granule 64 B = one cache line
 
-// Insertion after the drain decision of the same cycle (the decision only reads the registered buffer C = state at the cycle start):
-// up to lp_wbins uncommitted-to-buffer stores (committed at the cycle start, oldest first; MMIO / suppressed ones are consumed too) are
-// merged into the youngest entry when it is still waiting (not sent in this cycle), else they start a new entry (free slot, registered occupancy).
-inline void wb_insert(LsuPipeState &S, const LsuPipeState &C, uint32_t n, const bool *issued_now) {
-  int budget = lp_wbins;
-  int allocated = 0;
-  int used = 0;
-  for (int k = 0; k < WB_MAX; k++) used += C.wb[k].v;
-  for (uint32_t rank = 0; rank < n && budget > 0; rank++) {
-    const uint32_t j = (S.stq_head + rank) % STQ_SIZE;
-    PStq &s = S.stq[j];
-    if (s.wbi != 0 || !s.cmt) continue;
-    budget--;
-    if (s.mmio || s.done) { s.wbi = 2; continue; }  // MMIO and suppressed stores do not use the buffer
-    const bool mergeable = !s.lrsc;
-    const uint32_t line = s.paddr >> lp_mgran_sh;
-    const uint8_t vcolor = static_cast<uint8_t>((s.vaddr >> 12) & 3u);
-    int tail = -1;  // youngest entry: registered ones and the ones started in this cycle
-    for (int e = 0; e < WB_MAX; e++) {
-      const bool reg = C.wb[e].v, now = !C.wb[e].v && S.wb[e].v;
-      if (!reg && !now) continue;
-      const uint64_t sq_e = reg ? C.wb[e].seq : S.wb[e].seq;
-      if (tail < 0 || sq_e > (C.wb[tail].v ? C.wb[tail].seq : S.wb[tail].seq)) tail = e;
-    }
-    int e = -1;
-    if (tail >= 0) {
-      const bool reg = C.wb[tail].v;
-      // timing cut: whether the registered tail is sent in this cycle is late; only an entry started in this cycle takes more stores
-      const bool waiting = !reg;
-      const PWbE &t = S.wb[tail];
-      if (mergeable && waiting && t.mergeable && t.line == line && t.vcolor == vcolor && t.cnt < lp_wmax) e = tail;
-    }
-    if (e < 0) {
-      int fr = -1;
-      for (int k = 0; k < WB_MAX && fr < 0; k++) if (!C.wb[k].v && !S.wb[k].v) fr = k;
-      if (used + allocated >= lp_wbuf || fr < 0) break;  // full: this and the younger stores wait in the STQ
-      e = fr;
-      PWbE &w = S.wb[e];
-      w = PWbE{};
-      w.v = true;
-      w.seq = ++S.wb_seq;
-      w.line = line;
-      w.vcolor = vcolor;
-      w.mergeable = mergeable;
-      allocated++;
-    }
-    PWbE &w = S.wb[e];
-    w.mem[w.cnt++] = j;
-    s.wbi = 1;
-    s.wbe = e;
+// ---- Post-commit 4x64B VIPT-safe Micro-WCB helpers (Opt-4B: hardware-isomorphic to lp_wcb.sv) ----
+enum WcbHit : uint8_t { WCB_MISS = 0, WCB_PARTIAL = 1, WCB_COVER = 2 };
+
+inline bool wcb_any_valid(const LsuPipeState &s) {
+  for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
+    if (s.wcb[k].st != WCB_INVALID) return true;
   }
+  return false;
 }
-// the buffer completes with the response of its first store
-inline void wb_response(LsuPipeState &S, uint32_t leader, bool hit) {
-  PStq &s = S.stq[leader];
-  if (s.wbi != 1) return;
-  PWbE &w = S.wb[s.wbe];
-  if (!w.v || w.mem[0] != leader) return;
-  if (hit) w = PWbE{};
-  else w.st = 0;
+
+inline uint64_t wcb_byte_mask(uint32_t paddr, uint32_t width) {
+  const uint32_t off = paddr & 63u;
+  uint64_t m = 0;
+  for (uint32_t b = 0; b < width && (off + b) < 64u; b++) {
+    m |= (1ULL << (off + b));
+  }
+  return m;
+}
+
+inline uint8_t wcb_word_mask(uint64_t bmask) {
+  uint8_t wm = 0;
+  for (int w = 0; w < 8; w++) {
+    if (((bmask >> (8 * w)) & 0xFFULL) != 0) wm |= static_cast<uint8_t>(1u << w);
+  }
+  return wm;
+}
+
+// Strict NO_DUP_LINE lookup: at most one entry holds a given 64B PA line.
+inline WcbHit wcb_lookup(const LsuPipeState &s, uint32_t paddr, uint32_t width, int &hit_slot) {
+  hit_slot = -1;
+  const uint32_t line = paddr >> 6;
+  const uint32_t off = paddr & 63u;
+  const uint64_t ld_mask = wcb_byte_mask(paddr, width);
+  if (off + width > 64u) {
+    const uint64_t ld_mask_hi = (1ULL << (off + width - 64u)) - 1ULL;
+    for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
+      const PWcbE &e = s.wcb[k];
+      if (e.st == WCB_INVALID) continue;
+      if (e.line == line && (e.byte_mask & ld_mask) != 0) return WCB_PARTIAL;
+      if (e.line == line + 1 && (e.byte_mask & ld_mask_hi) != 0) return WCB_PARTIAL;
+    }
+    return WCB_MISS;
+  }
+  for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
+    const PWcbE &e = s.wcb[k];
+    if (e.st != WCB_INVALID && e.line == line) {
+      const uint64_t ov = e.byte_mask & ld_mask;
+      if (ov == 0) return WCB_MISS;
+      hit_slot = k;
+      return (ov == ld_mask) ? WCB_COVER : WCB_PARTIAL;
+    }
+  }
+  return WCB_MISS;
 }

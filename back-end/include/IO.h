@@ -435,16 +435,13 @@ struct LoadReq {
 
 struct StoreReq {
   wire<1> valid;
-  wire<32> addr;
-  wire<8> strb;
-  wire<32> req_id;
+  wire<32> addr;           // 64B-aligned cache line PA (PA[31:6] << 6)
+  wire<32> req_id;         // Micro-WCB slot index (0..LSU_WCB_ENTRIES-1)
   wire<1> replay;
-  wire<1> l2_valid = false;
-  wire<3> l2_word = 0;
-  wire<2> vcolor = 0;      // VIPT VA[13:12] carried from PStq / lp_wbuf
-  uint64_t dbg_data = 0;   // Shadow data-coherence verifier payload (VIPT_DATA_CHECK=1 only)
-  uint64_t dbg_l2_data = 0;
-  uint8_t dbg_l2_strb = 0;
+  wire<2> vcolor = 0;      // VIPT VA[13:12] carried from Micro-WCB
+  wire<8> wmask = 0;       // 8-bit 8B word-bank dirty mask (from 64-bit byte_mask)
+  uint64_t dbg_bmask = 0;  // Shadow data-coherence verifier payload (VIPT_DATA_CHECK=1 only)
+  uint8_t dbg_data[64] = {};
 };
 
 
@@ -469,16 +466,18 @@ struct StoreResp {
 struct DCacheReqPorts {
 
   LoadReq load_ports[LSU_LDU_COUNT];
-  StoreReq store_ports[LSU_STA_COUNT];
+  StoreReq store_ports[DCACHE_STORE_PORTS];
 
   void clear() {
     for (int i = 0; i < LSU_LDU_COUNT; i++) {
       load_ports[i].valid = false;
       load_ports[i].replay = false;
     }
-    for (int i = 0; i < LSU_STA_COUNT; i++) {
+    for (int i = 0; i < DCACHE_STORE_PORTS; i++) {
       store_ports[i].valid = false;
       store_ports[i].replay = false;
+      store_ports[i].wmask = 0;
+      store_ports[i].dbg_bmask = 0;
     }
   }
 };
@@ -486,13 +485,13 @@ struct DCacheReqPorts {
 // response ports
 struct DCacheRespPorts {
   LoadResp load_resps[LSU_LDU_COUNT];
-  StoreResp store_resps[LSU_STA_COUNT];
+  StoreResp store_resps[DCACHE_STORE_PORTS];
 
   void clear() {
     for (int i = 0; i < LSU_LDU_COUNT; i++) {
       load_resps[i].valid = false;
     }
-    for (int i = 0; i < LSU_STA_COUNT; i++) {
+    for (int i = 0; i < DCACHE_STORE_PORTS; i++) {
       store_resps[i].valid = false;
     }
   }
@@ -511,7 +510,7 @@ struct DcacheLsuIO {
   // per load port: a hidden bank-conflict retry is latched in the DCache (registered bit). The LSU must leave the port idle,
   // otherwise a new request wins the port every cycle and the retry starves (LSU_PIPE_RBLK).
   wire<1> load_retry_busy[LSU_LDU_COUNT] = {};
-  wire<1> store_retry_busy[LSU_STA_COUNT] = {};  // same for the store ports
+  wire<1> store_retry_busy[DCACHE_STORE_PORTS] = {};  // same for the store ports
   // Dirty eviction snoop & WB occupancy exported to MemRouteBlock so parallel MASTER_PTW_R / ICache L2 reads
   // cannot return stale data if a normal fill evicts a dirty PTE / code line during a 4-color P3 scan.
   bool dirty_evict_valid = false;

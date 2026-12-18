@@ -30,32 +30,21 @@ struct ViptLineBytes {
         }
         mask |= src.mask;
     }
-    void apply_store(uint32_t addr, uint8_t strb, uint64_t dbg_data,
-                     bool l2_valid, uint8_t l2_word, uint8_t dbg_l2_strb, uint64_t dbg_l2_data) {
-        const uint32_t w0 = (addr >> 3) & 7u;
-        for (uint32_t b = 0; b < 8u; ++b) {
-            if ((strb >> b) & 1u) {
-                const uint32_t off = w0 * 8u + b;
-                data[off] = static_cast<uint8_t>((dbg_data >> (8u * b)) & 0xFFu);
-                mask |= (1ull << off);
-            }
+    void apply_line_store(uint64_t bmask, const uint8_t *src_data) {
+        if (bmask == 0 || src_data == nullptr) return;
+        uint64_t m = bmask;
+        while (m) {
+            const int b = __builtin_ctzll(m);
+            data[b] = src_data[b];
+            m &= (m - 1);
         }
-        if (l2_valid) {
-            const uint32_t w1 = static_cast<uint32_t>(l2_word) & 7u;
-            for (uint32_t b = 0; b < 8u; ++b) {
-                if ((dbg_l2_strb >> b) & 1u) {
-                    const uint32_t off = w1 * 8u + b;
-                    data[off] = static_cast<uint8_t>((dbg_l2_data >> (8u * b)) & 0xFFu);
-                    mask |= (1ull << off);
-                }
-            }
-        }
+        mask |= bmask;
     }
 };
 
 struct ViptDataChecker {
     static constexpr int kMaxSwb = 16;
-    static constexpr int kMaxPorts = LSU_LDU_COUNT + LSU_STA_COUNT;
+    static constexpr int kMaxPorts = LSU_LDU_COUNT + DCACHE_STORE_PORTS;
 
     bool enabled = false;
     bool initialized = false;
@@ -180,11 +169,10 @@ struct ViptDataChecker {
     }
 
     // Record accepted store in oracle
-    void on_store_oracle(uint32_t addr, uint8_t strb, uint64_t dbg_data,
-                         bool l2_valid, uint8_t l2_word, uint8_t dbg_l2_strb, uint64_t dbg_l2_data) {
+    void on_store_oracle(uint32_t addr, uint64_t dbg_bmask, const uint8_t *dbg_data) {
         if (!enabled) return;
         stores_checked++;
-        oracle[line_of(addr)].apply_store(addr, strb, dbg_data, l2_valid, l2_word, dbg_l2_strb, dbg_l2_data);
+        oracle[line_of(addr)].apply_line_store(dbg_bmask, dbg_data);
     }
 
     // Check Load/ICache/PTW L1D hit against oracle
@@ -214,8 +202,7 @@ struct ViptDataChecker {
     }
 
     // Store merged into WB entry
-    void on_store_wb_merge(uint32_t addr, uint8_t strb, uint64_t dbg_data,
-                           bool l2_valid, uint8_t l2_word, uint8_t dbg_l2_strb, uint64_t dbg_l2_data) {
+    void on_store_wb_merge(uint32_t addr, uint64_t dbg_bmask, const uint8_t *dbg_data) {
         if (!enabled) return;
         wb_merges_checked++;
         const uint32_t pl = line_of(addr);
@@ -224,7 +211,7 @@ struct ViptDataChecker {
             if (wb_valid[k] && wb_addr[k] == pl) { found = k; break; }
         }
         if (found < 0) fail("STORE_WB_MERGE_MISSING", pl, ViptLineBytes{}, oracle[pl]);
-        wb[found].apply_store(addr, strb, dbg_data, l2_valid, l2_word, dbg_l2_strb, dbg_l2_data);
+        wb[found].apply_line_store(dbg_bmask, dbg_data);
     }
 
     // Drain 1 bank (8 bytes) from SWB slot k to L1D SRAM
@@ -247,8 +234,7 @@ struct ViptDataChecker {
 
     // Enqueue or merge L1D store hit into SWB slot k (or directly to SRAM if !hw_swb)
     void on_swb_enqueue(int k, uint16_t set_idx, uint8_t way_idx,
-                        uint32_t addr, uint8_t strb, uint64_t dbg_data,
-                        bool l2_valid, uint8_t l2_word, uint8_t dbg_l2_strb, uint64_t dbg_l2_data) {
+                        uint64_t dbg_bmask, const uint8_t *dbg_data) {
         if (!enabled) return;
         if (!swb_valid[k]) {
             swb[k].clear();
@@ -256,14 +242,13 @@ struct ViptDataChecker {
             swb_set[k] = set_idx;
             swb_way[k] = way_idx;
         }
-        swb[k].apply_store(addr, strb, dbg_data, l2_valid, l2_word, dbg_l2_strb, dbg_l2_data);
+        swb[k].apply_line_store(dbg_bmask, dbg_data);
     }
 
     void on_l1_direct_write(uint16_t set_idx, uint8_t way_idx,
-                            uint32_t addr, uint8_t strb, uint64_t dbg_data,
-                            bool l2_valid, uint8_t l2_word, uint8_t dbg_l2_strb, uint64_t dbg_l2_data) {
+                            uint64_t dbg_bmask, const uint8_t *dbg_data) {
         if (!enabled) return;
-        l1_sram[set_idx][way_idx].apply_store(addr, strb, dbg_data, l2_valid, l2_word, dbg_l2_strb, dbg_l2_data);
+        l1_sram[set_idx][way_idx].apply_line_store(dbg_bmask, dbg_data);
     }
 
     // Clean eviction / clean synonym invalidation: verify no dirty bytes lost vs L2
@@ -331,11 +316,10 @@ struct ViptDataChecker {
     // MSHR store payload tracking (through 1-cycle pipe_req into mshr_merge[id])
     ViptLineBytes next_mshr_pipe[kMaxPorts];
 
-    void on_mshr_req_store(int port, uint32_t addr, uint8_t strb, uint64_t dbg_data,
-                           bool l2_valid, uint8_t l2_word, uint8_t dbg_l2_strb, uint64_t dbg_l2_data) {
+    void on_mshr_req_store(int port, uint64_t dbg_bmask, const uint8_t *dbg_data) {
         if (!enabled) return;
         next_mshr_pipe[port].clear();
-        next_mshr_pipe[port].apply_store(addr, strb, dbg_data, l2_valid, l2_word, dbg_l2_strb, dbg_l2_data);
+        next_mshr_pipe[port].apply_line_store(dbg_bmask, dbg_data);
     }
 
     void on_mshr_pipe_consume(int port, int entry_idx, bool is_new_alloc) {
@@ -366,13 +350,12 @@ struct ViptDataChecker {
     }
 
     // Store merged into fill_req
-    void on_fill_req_merge(bool same_cyc_install, uint32_t addr, uint8_t strb, uint64_t dbg_data,
-                           bool l2_valid, uint8_t l2_word, uint8_t dbg_l2_strb, uint64_t dbg_l2_data) {
+    void on_fill_req_merge(bool same_cyc_install, uint64_t dbg_bmask, const uint8_t *dbg_data) {
         if (!enabled) return;
         if (same_cyc_install) {
-            fill_merge_this_cyc.apply_store(addr, strb, dbg_data, l2_valid, l2_word, dbg_l2_strb, dbg_l2_data);
+            fill_merge_this_cyc.apply_line_store(dbg_bmask, dbg_data);
         } else {
-            fill_merge_s1s2.apply_store(addr, strb, dbg_data, l2_valid, l2_word, dbg_l2_strb, dbg_l2_data);
+            fill_merge_s1s2.apply_line_store(dbg_bmask, dbg_data);
             fill_merge_s1s2_valid = true;
         }
     }

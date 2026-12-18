@@ -32,13 +32,14 @@ constexpr int LD = LSU_LDU_COUNT;      // load pipelines (L1/L2)
 constexpr int NWBP = 2;                // V2 WBP load write-back wake/pick bandwidth (64 -> 2)
 constexpr int STA = LSU_STA_COUNT;     // STA ports (AGU + DTLB)
 constexpr int STD = LSU_SDU_COUNT;     // store-data write ports
-constexpr int RP_MAX = 4;              // replay registers (runtime value 1..4, CFG_LSU_PIPE_RP / LSU_PIPE_RP)
-constexpr int DRAIN_MAX = STA;         // store drain ports at most (runtime value CFG_LSU_PIPE_DRAIN / LSU_PIPE_DRAIN, <= STA)
-constexpr int RETIRE_PORTS = 4;        // STQ head entries freed per cycle
+constexpr int RP_MAX = 4;              // replay registers (runtime value 1..4, CFG_LSU_PIPE_RP)
+constexpr int RETIRE_PORTS = 4;        // STQ head entries freed per cycle (matches LSU_WCB_ENQ_W)
 constexpr int EPOCH_W = 4;             // per-LDQ-entry request epoch (stale-response filter), never reset
 constexpr int RWAIT_W = 3;             // replay countdown (0..LSU_REPLAY_WAIT_CYCLES)
 static_assert(LSU_REPLAY_WAIT_CYCLES < (1 << RWAIT_W), "replay countdown width");
 static_assert(LDQ_SIZE <= 64 && LSU_RQ_SIZE <= 64 && LSU_RAWQ_SIZE <= 64 && STQ_SIZE <= 128, "queue mask widths");
+static_assert(LSU_WCB_ENTRIES == 4 && LSU_WCB_ENQ_W == RETIRE_PORTS && DCACHE_STORE_PORTS == 1,
+              "Opt-4B Micro-WCB invariants");
 
 // Physical ReplayQueue entry state (4 bits)
 enum PLd : uint8_t {
@@ -59,6 +60,7 @@ enum PRc : uint8_t {
   RC_HOLD = 2,    // partial overlap / undecided SC: wake on the store retiring (blk_idx)
   RC_DATA = 3,    // store covers the load but its data is missing: wake = STD write -> forward directly
   RC_DC = 4,      // DCache replay (CONFLICT / MSHR_HIT / MSHR_FULL): rwait or MSHR fill
+  RC_SBUF = 5,    // Micro-WCB partial/cross-line overlap wait until WCB drain hit
 };
 
 struct PLdq {
@@ -116,18 +118,11 @@ struct PStq {
   wire<1> wbp = 0;            // STA completion (to the ROB) pending
   wire<1> wbd = 0;            // STA completion sent: store may commit
   wire<1> cmt = 0;            // committed by the ROB
-  wire<1> iss = 0;            // sent to the DCache, response pending
   wire<1> mmw = 0;            // on the MMIO bus
-  wire<2> wbi = 0;            // EXP-024 write buffer: 0 not processed, 1 in a write-buffer entry, 2 bypasses it (MMIO / suppressed)
-  wire<5> wbe = 0;            // its write-buffer entry
-  wire<1> mf = 0;             // EXP-024 LSU_PIPE_MERGE: sent as a follower of the leader store `ml` (shares its port and response)
-  wire<STQ_IDX_WIDTH> ml = 0;
-  wire<1> done = 0;           // written (or cancelled): may retire
+  wire<1> done = 0;           // suppressed / completed MMIO: may retire
   wire<PRF_IDX_WIDTH> dest_preg = 0;
   wire<ROB_IDX_WIDTH> rob_idx = 0;
   wire<1> rob_flag = 0;
-  wire<2> rtype = 0;
-  wire<RWAIT_W> rwait = 0;
 };
 
 // LSU_MS_DATA (MsData.h, the stale-value path of memory speculation): what it keeps per LDQ / STQ entry, beside the queues
@@ -161,12 +156,14 @@ struct PL12 {
   wire<1> spec_w = 0;         // L1 speculative wakeup fired
   wire<PRF_IDX_WIDTH> spec_preg = 0;
 };
-// L2a -> L2b pipeline register (STLF-only: decouples 64-entry STQ CAM from stlf_confirm + lp_wk)
+// L2a -> L2b pipeline register (STLF & Micro-WCB full-cover forward)
 struct PL2B {
   wire<1> v = 0;
   wire<LDQ_IDX_WIDTH> ldq = 0;
   wire<EPOCH_W> epoch = 0;
   wire<STQ_IDX_WIDTH> cand = 0;
+  wire<1> wcb_fwd = 0;        // 1 = 4-entry Micro-WCB full-cover forward (uses wcb_slot)
+  wire<2> wcb_slot = 0;       // Micro-WCB slot index [0..LSU_WCB_ENTRIES-1]
 };
 // L2/L3 register (cut a): the direct completion decided at L2 of load port p
 struct PL3 {
@@ -201,8 +198,6 @@ struct PRp {
   wire<LDQ_IDX_WIDTH> ldq = 0;
 };
 
-constexpr int WB_MAX = 32;      // write-buffer entries at most (runtime value LSU_PIPE_WBUF)
-constexpr int WB_MEM = 32;      // stores per entry at most
 // Dispatch-to-AGU load metadata entry (freed on AGU acceptance or squash)
 struct PLdMeta {
   wire<1> v = 0;
@@ -228,23 +223,23 @@ struct PRawEnt {
   wire<1> vio = 0;
   wire<LSU_MDP_BITS> vio_smdp = 0;
 };
-// EXP-024 write buffer: committed stores of one cache line merged in commit order into one entry; the entry drains as one DCache request.
-struct PWbE {
-  bool v = false;
-  uint8_t st = 0;               // 0 waiting, 1 sent to the DCache
-  bool mergeable = true;
-  uint32_t line = 0;
-  uint8_t vcolor = 0;           // VIPT VA[13:12]: forbid merging different-vcolor stores of the same PA line
-  uint64_t seq = 0;             // age
-  uint8_t cnt = 0;
-  uint8_t mem[WB_MEM] = {};     // STQ indices, oldest first
+// Post-commit 4x64B VIPT-safe Micro-WCB (Opt-4B: THRESH=0, DRAIN=1, NO_DUP_LINE=1, MAX_ALLOC=1)
+enum WcbSt : uint8_t { WCB_INVALID = 0, WCB_VALID = 1, WCB_INFLIGHT = 2 };
+struct PWcbE {
+  uint8_t st = WCB_INVALID;
+  uint8_t rtype = 0;
+  uint8_t rwait = 0;
+  uint8_t vcolor = 0;           // VIPT VA[13:12]: forbid coalescing same-PA different-vcolor stores
+  uint32_t line = 0;            // 26-bit PA[31:6]
+  uint64_t byte_mask = 0;       // 64-bit dirty byte mask
+  uint8_t dbg_data[64] = {};    // Shadow verifier payload (populated only when VIPT_DATA_CHECK=1)
 };
 
 struct LsuPipeState {
   PLdq ldq[LSU_RQ_SIZE];                    // physical ReplayQueue[24] (allocated at L1 AGU, freed at WB)
   PStq stq[STQ_SIZE];
-  PWbE wb[WB_MAX];
-  uint64_t wb_seq = 0;
+  PWcbE wcb[LSU_WCB_ENTRIES];               // 4x64B post-commit Micro-WCB (Opt-4B)
+  bool wcb_age_lt[LSU_WCB_ENTRIES][LSU_WCB_ENTRIES] = {};  // 6-FF strict total age order (m older than k)
   wire<STQ_IDX_WIDTH> stq_head = 0;
   wire<1> stq_head_flag = 0;
   wire<STQ_IDX_WIDTH + 1> stq_count = 0;   // allocated
@@ -304,6 +299,9 @@ struct PCycle {
   uint32_t fill_addr = 0;
   int mmio_ld = -1;              // ReplayQueue entry whose MMIO response arrived this cycle
   uint64_t rawq_l2a_reuse = 0;   // RawQueue entries owned & re-checked in L2a this cycle (pure FF-derived)
+  uint8_t wcb_enq_pop = 0;       // bit rank (0..3): committed STQ head+rank accepted into Micro-WCB this cycle
+  bool wcb_drain_hit = false;    // Micro-WCB drain completed (REPLAY_HIT) this cycle
+  uint8_t wcb_drain_hit_mask = 0; // per-slot bitmask of Micro-WCB slots freed (HIT) this cycle
 };
 
 }  // namespace lp

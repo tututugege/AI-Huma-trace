@@ -33,22 +33,19 @@ struct S1S2Reg {
         reg<1>    tlb_ok = true;     // VIPT S2 qualification from registered pl12_q
     } loads[LSU_LDU_COUNT];
 
-    // Store slots
+    // Store slots (64B line writes from Micro-WCB; pruned to DCACHE_STORE_PORTS = 1)
     struct StoreSlot {
         reg<1>     valid    = false;
         reg<32>    addr     = 0;
-        reg<8>     strb     = 0; // byte-enable
         reg<32>    req_id   = 0;
-        reg<1>     replayed  = false; // whether this store has been replayed due to MSHR full or conflict, used to avoid accepting new requests for the same store and causing starvation when there are multiple back-to-back misses
+        reg<1>     replayed  = false;
         reg<1>     bank_conflict = false;
         reg<1>     perf_replay = false;
-        reg<1>     l2_valid = false;
-        reg<3>     l2_word  = 0;
         reg<2>     vcolor = 0;       // VIPT VA[13:12]
-        uint64_t   dbg_data = 0;
-        uint64_t   dbg_l2_data = 0;
-        uint8_t    dbg_l2_strb = 0;
-    } stores[LSU_STA_COUNT];
+        reg<8>     wmask = 0;        // 8-bit 8B word-bank mask
+        uint64_t   dbg_bmask = 0;
+        uint8_t    dbg_data[64] = {};
+    } stores[DCACHE_STORE_PORTS];
 };
 // Comb phases in this block's own ports (MemSubsystem::init binds them; scripts/comb/modules.py checks them):
 //   CONTRACT comb_stage2  in: in.mshr2dcache in.wb2dcache out.dcache2mshr out.dcache2route  out: out.dcache2mshr out.dcache2route out.dcache2wb
@@ -67,11 +64,11 @@ public:
     const DcacheS1Reg &s1_q() const { return s1_q_; }   // register: the stage-1 requests of the last cycle (MSHR / WB read it)
     void set_hidden_bank_retry_blocked(
         const bool load_blocked[LSU_LDU_COUNT],
-        const bool store_blocked[LSU_STA_COUNT]) {
+        const bool store_blocked[DCACHE_STORE_PORTS]) {
         for (int i = 0; i < LSU_LDU_COUNT; i++) {
             bank_retry_load_blocked[i] = load_blocked[i];
         }
-        for (int i = 0; i < LSU_STA_COUNT; i++) {
+        for (int i = 0; i < DCACHE_STORE_PORTS; i++) {
             bank_retry_store_blocked[i] = store_blocked[i];
         }
     }
@@ -93,18 +90,15 @@ private:
     struct BankRetryStore {
         reg<1> valid = false;
         reg<32> addr = 0;
-        reg<8> strb = 0;
         reg<32> req_id = 0;
-        reg<1> l2_valid = false;
-        reg<3> l2_word = 0;
         reg<2> vcolor = 0;
-        uint64_t dbg_data = 0;
-        uint64_t dbg_l2_data = 0;
-        uint8_t dbg_l2_strb = 0;
+        reg<8> wmask = 0;
+        uint64_t dbg_bmask = 0;
+        uint8_t dbg_data[64] = {};
     };
     struct BankRetryState {
         BankRetryLoad loads[LSU_LDU_COUNT];
-        BankRetryStore stores[LSU_STA_COUNT];
+        BankRetryStore stores[DCACHE_STORE_PORTS];
     };
 
     // registers: q (read in comb through a const reference, written only by seq / init) and d (comb writes it; d == q at the start of every cycle)
@@ -170,7 +164,7 @@ private:
         ProbeRegs probe;            // Scheme B 3-Color Tag Probe & Synonym Evict FSM
     };
     Regs q_, d;
-    static constexpr int kProbePorts = 3; // {u_tag_fs_sram, u_tag_st_sram[0], u_tag_st_sram[1]} (zero mux on load Tag SRAMs)
+    static constexpr int kProbePorts = 1 + (DCACHE_STORE_PORTS < 2 ? DCACHE_STORE_PORTS : 2); // {u_tag_fs_sram, u_tag_st_sram[0]} (zero mux on load Tag SRAMs)
     SynEvictReg syn_after_s2_{};
     uint32_t p2_clear_inflight_w_ = 0;
     bool probe_sram_rd_nxt_[kProbePorts] = {};
@@ -191,10 +185,10 @@ private:
     uint32_t fill_victim_ = 0;
     uint32_t fill_way_tgt_ = 0;
     // Combinational scratch from comb_stage2() to comb_stage1(); not sequenced state.
-    FillReqMerge fill_req_merge_wires[LSU_STA_COUNT] = {};
+    FillReqMerge fill_req_merge_wires[DCACHE_STORE_PORTS] = {};
     BankRetryState bank_retry_issue_wires = {};
     bool bank_retry_load_blocked[LSU_LDU_COUNT] = {};
-    bool bank_retry_store_blocked[LSU_STA_COUNT] = {};
+    bool bank_retry_store_blocked[DCACHE_STORE_PORTS] = {};
     // the D-cache's own wires of the cycle (stage 1 -> the array read, stage 2 -> the array write and the response)
     // and its registers (the stage-1 requests, the response metadata), loaded by seq
     struct RespMeta {
@@ -203,16 +197,16 @@ private:
         uint32_t addr = 0;
     };
     DcacheLsuIO resp_raw_{};                                        // stage 2's response, before drive_response
-    DcacheLineReadReq line_read_req_[LSU_LDU_COUNT + LSU_STA_COUNT]{};
-    DcacheLineReadResp line_read_resp_[LSU_LDU_COUNT + LSU_STA_COUNT]{};
-    PendingWrite pending_writes_[LSU_LDU_COUNT + LSU_STA_COUNT]{};
-    LruUpdate lru_updates_[LSU_LDU_COUNT + LSU_STA_COUNT]{};
+    DcacheLineReadReq line_read_req_[LSU_LDU_COUNT + DCACHE_STORE_PORTS]{};
+    DcacheLineReadResp line_read_resp_[LSU_LDU_COUNT + DCACHE_STORE_PORTS]{};
+    PendingWrite pending_writes_[LSU_LDU_COUNT + DCACHE_STORE_PORTS]{};
+    LruUpdate lru_updates_[LSU_LDU_COUNT + DCACHE_STORE_PORTS]{};
     FillWrite fill_write_{};
     FillIn fill_in_{};
     FillOut fill_out_{};
     bool fill_store_dirty_ = false;   // drive_response -> stage 1: a store merged into the arriving fill
-    RespMeta resp_meta_cur_[LSU_LDU_COUNT + LSU_STA_COUNT]{};   // register
-    RespMeta resp_meta_nxt_[LSU_LDU_COUNT + LSU_STA_COUNT]{};
+    RespMeta resp_meta_cur_[LSU_LDU_COUNT + DCACHE_STORE_PORTS]{};   // register
+    RespMeta resp_meta_nxt_[LSU_LDU_COUNT + DCACHE_STORE_PORTS]{};
     DcacheS1Reg s1_q_{};                                        // register
     void stage1();
     void stage2();

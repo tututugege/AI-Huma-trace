@@ -84,6 +84,17 @@ void RealLsu::l2_decide() {
     if (!sb.v) continue;
     PLdq &e = pnxt.ldq[sb.ldq];
     if (!(e.st == L_PIPE && e.epoch == sb.epoch)) continue;  // killed after L2a
+    if (sb.wcb_fwd) {
+      pw.wbd_v[i] = true;
+      pw.wbd_ldq[i] = sb.ldq;
+      if (!e.second && e.uop().dest_preg != 0 && !in.rob_bcast->flush &&
+          !(in.dec_bcast->mispred && is_younger_rob(e.uop().rob_idx, e.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
+        out.lsu_awake.wake[2 * LD + i].valid = true;
+        out.lsu_awake.wake[2 * LD + i].preg = e.uop().dest_preg;
+        pw.l2b_w[i] = true;
+      }
+      continue;
+    }
     const uint32_t j = sb.cand;
     const PStq &s = pcur.stq[j];
     const uint32_t rank = stq_rank(j, pcur.stq_head);
@@ -204,6 +215,24 @@ void RealLsu::l2_decide() {
       ms_ldq_[sl.ldq].cam_ok = !c.v && ms_load_value(pcur, ms_stq_, e, ms_ldq_[sl.ldq], /*apply_skip=*/true, sv);
       ms_ldq_[sl.ldq].cam_val = sv;
     }
+    if (!c.v) {
+      int wcb_slot = -1;
+      const WcbHit wh = wcb_lookup(pcur, e.paddr, ld_width(e.uop().func3), wcb_slot);
+      if (wh == WCB_PARTIAL) {
+        const uint32_t blk_slot = (wcb_slot >= 0) ? static_cast<uint32_t>(wcb_slot) : static_cast<uint32_t>(LSU_WCB_ENTRIES);
+        park(e, RC_SBUF, blk_slot, 0);
+        continue;
+      }
+      if (wh == WCB_COVER) {
+        pnxt.l2b[i].v = 1;
+        pnxt.l2b[i].ldq = sl.ldq;
+        pnxt.l2b[i].epoch = sl.epoch;
+        pnxt.l2b[i].cand = 0;
+        pnxt.l2b[i].wcb_fwd = 1;
+        pnxt.l2b[i].wcb_slot = static_cast<uint8_t>(wcb_slot);
+        continue;
+      }
+    }
     if (!c.v && sl.dcblk) {  // not launched (hidden retry owns the port): replay like a bank conflict
       park(e, RC_DC, 0, replay_wait(ReplayType::CONFLICT));
       continue;
@@ -304,55 +333,36 @@ void RealLsu::l3_register() {
 void RealLsu::dcache2lsu_stq() {
   const DcacheLsuIO &dc = in.top_in->dcache2lsu;
   const lp::LsuPipeState &pcur = pcur_;
-  // MSHR fill wake of waiting stores uses registered cycle-start STQ state only (matches load cut F and decouples
-  // same-cycle DCache store_resps from the 64-entry STQ full_ok pick tree -> rwait).
+  // MSHR fill wake of waiting Micro-WCB entries uses registered cycle-start WCB state only.
   if (pw.fill || (dc.mshr_fill && LSU_WAIT_MSHR_FILL)) {
     uint32_t full = 0;
-    const uint32_t n = std::min<uint32_t>(pcur.stq_ccount, pcur.stq_count);
-    for (uint32_t k = 0; k < n; k++) {
-      const uint32_t idx = (pcur.stq_head + k) % STQ_SIZE;
-      const PStq &sc = pcur.stq[idx];
-      if (!sc.cmt || sc.done || sc.iss || sc.mmw || sc.rwait == 0) continue;
-      if (sc.rtype == (uint8_t)ReplayType::MSHR_HIT && cache_line_match(sc.paddr, dc.mshr_fill_addr)) {
-        pnxt.stq[idx].rwait = 0;
-      } else if (sc.rtype == (uint8_t)ReplayType::MSHR_FULL && full < (uint32_t)LSU_STA_COUNT) {
-        pnxt.stq[idx].rwait = 0;
+    for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
+      const PWcbE &ec = pcur.wcb[k];
+      if (ec.st != WCB_VALID || ec.rwait == 0) continue;
+      if (ec.rtype == (uint8_t)ReplayType::MSHR_HIT && ec.line == (dc.mshr_fill_addr >> 6)) {
+        pnxt.wcb[k].rwait = 0;
+      } else if (ec.rtype == (uint8_t)ReplayType::MSHR_FULL && full < (uint32_t)DCACHE_STORE_PORTS) {
+        pnxt.wcb[k].rwait = 0;
         full++;
       }
     }
   }
-  for (int i = 0; i < LSU_STA_COUNT; i++) {
+  for (int i = 0; i < DCACHE_STORE_PORTS; i++) {
     const auto &r = dc.resp_ports.store_resps[i];
-    if (!r.valid || r.req_id >= STQ_SIZE) continue;
-    PStq &s = pnxt.stq[r.req_id];
-    if (!s.iss) continue;
-    s.iss = 0;
-    s.rtype = (uint8_t)r.replay;
+    if (!r.valid || r.req_id >= (uint32_t)LSU_WCB_ENTRIES) continue;
+    if (pcur.wcb[r.req_id].st != WCB_INFLIGHT) continue;
+    PWcbE &e = pnxt.wcb[r.req_id];
     if (r.replay == ReplayType::HIT) {
-      s.done = 1;
-      s.rwait = 0;
+      pw.wcb_drain_hit = true;
+      pw.wcb_drain_hit_mask |= static_cast<uint8_t>(1u << r.req_id);
+      e.st = WCB_INVALID;
+      e.rtype = 0;
+      e.rwait = 0;
+      e.byte_mask = 0;
     } else {
-      s.rwait = replay_wait(r.replay);
-    }
-    wb_response(pnxt, r.req_id, r.replay == ReplayType::HIT);
-  }
-  {  // stores merged into a write-buffer entry complete with their leader's response
-    for (int i = 0; i < LSU_STA_COUNT; i++) {
-      const auto &r = dc.resp_ports.store_resps[i];
-      if (!r.valid || r.req_id >= STQ_SIZE) continue;
-      for (uint32_t k = 0; k < pnxt.stq_count; k++) {
-        PStq &f = pnxt.stq[(pnxt.stq_head + k) % STQ_SIZE];
-        if (!f.iss || !f.mf || f.ml != r.req_id) continue;
-        f.iss = 0;
-        f.mf = 0;
-        f.rtype = (uint8_t)r.replay;
-        if (r.replay == ReplayType::HIT) {
-          f.done = 1;
-          f.rwait = 0;
-        } else {
-          f.rwait = replay_wait(r.replay);
-        }
-      }
+      e.st = WCB_VALID;
+      e.rtype = (uint8_t)r.replay;
+      e.rwait = replay_wait(r.replay);
     }
   }
 }

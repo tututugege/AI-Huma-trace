@@ -135,9 +135,9 @@ private:
   void l2_decide();
   void dcache_load_responses();
   void l3_register();
-  void drain_countdown(uint32_t n, bool *rdy);
-  void mmio_store_issue(uint32_t n, const bool *rdy);
-  void wb_drain(uint32_t n, const bool *rdy);
+  void mmio_store_issue(uint32_t n);
+  void wcb_drain(bool drain_issued[LSU_WCB_ENTRIES]);
+  void wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRIES]);
   void stq_retire();
   void print_events();
   void wake_loads();

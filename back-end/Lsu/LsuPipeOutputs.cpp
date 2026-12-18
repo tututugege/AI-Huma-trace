@@ -55,7 +55,7 @@ void RealLsu::cal() {
 void RealLsu::lsu2rob() {
   const lp::LsuPipeState &pcur = pcur_;
   out.lsu2rob = {};
-  out.lsu2rob.committed_store_pending = pcur.stq_ccount != 0;
+  out.lsu2rob.committed_store_pending = (pcur.stq_ccount != 0) || wcb_any_valid(pcur);
   std::bitset<ROB_NUM> m;  // ROB_NUM bits: a 64-bit mask lost the entries above 63 
   for (const PLdq &l : pcur.ldq)
     if (l.miss && l.st != L_EMPTY) m.set(l.uop().rob_idx);

@@ -66,7 +66,7 @@ void RealLsu::seq_pipe() {
   // everything after the two big arrays (write-back buffer, L1/L2/L3 registers, replay registers, pointers)
   char *dp = reinterpret_cast<char *>(&c);
   const char *sp = reinterpret_cast<const char *>(&n);
-  const size_t off = reinterpret_cast<const char *>(&c.wb) - dp;
+  const size_t off = reinterpret_cast<const char *>(&c.wcb) - dp;
   std::memcpy(dp + off, sp + off, sizeof(LsuPipeState) - off);
 }
 

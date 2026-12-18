@@ -75,7 +75,7 @@ struct MSHRProbeReq {
 };
 struct MSHRDcacheIO {
     MSHRFillReq fill_req;
-    MSHRFindResp find_resp[LSU_LDU_COUNT + LSU_STA_COUNT]; // one MSHRResp per load/store slot, for miss allocation and hit check
+    MSHRFindResp find_resp[LSU_LDU_COUNT + DCACHE_STORE_PORTS]; // one MSHRResp per load/store slot, for miss allocation and hit check
     wire<DCACHE_MSHR_COUNT_BITS> free;
     wire<1> release_event; // an LLC-only prefetch entry was released this cycle (wakes loads waiting for a free MSHR)
     MSHRProbeReq probe_req;
@@ -89,8 +89,8 @@ struct MSHRDcacheIO {
 };
 
 struct DcacheMSHRIO {
-    MSHRFindReq find_req[LSU_LDU_COUNT + LSU_STA_COUNT]; // one MSHRReq per load/store slot, for miss allocation and hit check
-    MSHRReq mshr_req[LSU_LDU_COUNT + LSU_STA_COUNT];
+    MSHRFindReq find_req[LSU_LDU_COUNT + DCACHE_STORE_PORTS]; // one MSHRReq per load/store slot, for miss allocation and hit check
+    MSHRReq mshr_req[LSU_LDU_COUNT + DCACHE_STORE_PORTS];
     MSHRFillResp fill_resp;
     
     void clear() {
@@ -126,7 +126,7 @@ struct DirtyInfo {
 struct DcacheWBIO{
     DirtyInfo dirty_info;
     BypassReq bypass_req[LSU_LDU_COUNT];
-    MergeReq merge_req[LSU_STA_COUNT];
+    MergeReq merge_req[DCACHE_STORE_PORTS];
 
     void clear() {
         *this = {};
@@ -137,7 +137,7 @@ struct WBDcacheIO{
     wire<DCACHE_WB_COUNT_BITS> free;
 
     BypassResp bypass_resp[LSU_LDU_COUNT];
-    MergeResp merge_resp[LSU_STA_COUNT];
+    MergeResp merge_resp[DCACHE_STORE_PORTS];
     uint8_t wb_valid_mask = 0;
     uint32_t wb_line_addr[DCACHE_WB_ENTRIES] = {};
 
@@ -149,14 +149,10 @@ struct PendingWrite {
     wire<1>     valid    = false;
     wire<DCACHE_SET_BITS> set_idx  = 0;
     wire<DCACHE_WAY_BITS> way_idx  = 0;
-    wire<DCACHE_OFFSET_BITS> word_off = 0;
-    wire<1>     l2_valid = false;
-    wire<3>     l2_word  = 0;
+    wire<8>     wmask    = 0;
     uint32_t    dbg_addr = 0;
-    uint8_t     dbg_strb = 0;
-    uint64_t    dbg_data = 0;
-    uint8_t     dbg_l2_strb = 0;
-    uint64_t    dbg_l2_data = 0;
+    uint64_t    dbg_bmask = 0;
+    uint8_t     dbg_data[64] = {};
 };
 struct FillWrite {
     wire<1>     valid    = false;
@@ -202,10 +198,10 @@ struct FillOut {
 // The stage-1 -> stage-2 register of the DCache: what stage 1 requested in the last cycle, used at the start of this
 // cycle by the MSHR / write-buffer lookups (comb_outputs_dcache) and the tag / fill array reads (Dcache_Read).
 struct DcacheS1Reg {
-    MSHRFindReq find_req[LSU_LDU_COUNT + LSU_STA_COUNT];
+    MSHRFindReq find_req[LSU_LDU_COUNT + DCACHE_STORE_PORTS];
     BypassReq bypass_req[LSU_LDU_COUNT];
-    MergeReq merge_req[LSU_STA_COUNT];
-    DcacheLineReadReq line_read_req[LSU_LDU_COUNT + LSU_STA_COUNT];
+    MergeReq merge_req[DCACHE_STORE_PORTS];
+    DcacheLineReadReq line_read_req[LSU_LDU_COUNT + DCACHE_STORE_PORTS];
     FillOut fill_out;
 };
 
@@ -269,7 +265,7 @@ private:
     DataBankAccessRecord data_bank_access[DCACHE_BANK_NUM] = {};
 };
 
-void Dcache_Read(DcacheArrays &a, const DcacheLineReadReq read_req[LSU_LDU_COUNT+LSU_STA_COUNT],DcacheLineReadResp resp[LSU_LDU_COUNT+LSU_STA_COUNT], const FillOut &fillout,FillIn &fillin);
-void Dcache_Write(DcacheArrays &a, const PendingWrite pws[LSU_LDU_COUNT+LSU_STA_COUNT], const LruUpdate lru_updates[LSU_LDU_COUNT+LSU_STA_COUNT], const FillWrite &fillwrite);
+void Dcache_Read(DcacheArrays &a, const DcacheLineReadReq read_req[LSU_LDU_COUNT+DCACHE_STORE_PORTS],DcacheLineReadResp resp[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const FillOut &fillout,FillIn &fillin);
+void Dcache_Write(DcacheArrays &a, const PendingWrite pws[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const LruUpdate lru_updates[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const FillWrite &fillwrite);
 
 bool CheckAddr(uint32_t addr1, uint8_t strb1, uint32_t addr2, uint8_t strb2);
