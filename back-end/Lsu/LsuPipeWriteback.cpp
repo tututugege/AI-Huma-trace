@@ -1,5 +1,6 @@
 // The staged LSU: writeback phase functions (see RealLsuPipe.cpp, docs/LSU_PIPE.md).
 #include "LsuPipeInternal.h"
+#include "DseCap.h"
 #include "trace_win.h"
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -127,7 +128,7 @@ void RealLsu::l2_decide() {
   int rawq_free_idx[LD] = {};
   {
     int fn = 0;
-    for (int r = 0; r < LSU_RAWQ_SIZE && fn < LD; r++) {
+    for (int r = 0; r < g_dse.rawq && fn < LD; r++) {
       if (!pcur.rawq[r].v) {
         rawq_free_v[fn] = true;
         rawq_free_idx[fn++] = r;
@@ -180,7 +181,7 @@ void RealLsu::l2_decide() {
                            pcur.rawq[e.rawq_idx].rob_idx == e.uop().rob_idx &&
                            pcur.rawq[e.rawq_idx].rob_flag == e.uop().rob_flag;
     if (!owns_rawq) e.rawq_v = 0;
-    if (owns_rawq) pw.rawq_l2a_reuse |= 1ULL << e.rawq_idx;
+    if (owns_rawq) pw.rawq_l2a_reuse |= (lp::rawq_mask_t)1 << e.rawq_idx;
     const int rawq_slot = owns_rawq ? int(e.rawq_idx) : (rawq_free_v[i] ? rawq_free_idx[i] : -1);
     const bool can_spec = !e.lrsc && (rawq_slot >= 0);
     const CamRes c = stq_cam(pcur, pcur, /*ov=*/0, e, /*full=*/true, /*spec_ok=*/can_spec);
@@ -429,7 +430,7 @@ void RealLsu::lsu2exe() {
     uint32_t old_rob_idx[STA] = {};
     uint32_t old_rob_flag[STA] = {};
     const uint32_t rob_head = in.rob_bcast->head_rob_idx;
-    for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
+    for (int r = 0; r < g_dse.rawq; r++) {
       const PRawEnt &rc = pcur.rawq[r];
       PRawEnt &rn = pnxt.rawq[r];
       if (!rc.v || rc.vio || (pw.rawq_l2a_reuse >> r & 1)) continue;
@@ -444,7 +445,7 @@ void RealLsu::lsu2exe() {
         if (range_rel(rc.paddr, lw, sc.paddr, ld_width(sc.func3), 32) == DISJOINT) continue;
         rn.vio = 1;
         rn.vio_smdp = sc.mdp;
-        mdp_.rawq_trn |= 1ULL << r;
+        mdp_.rawq_trn |= (lp::rawq_mask_t)1 << r;
         const uint32_t age = (uint32_t(rc.rob_idx) - rob_head) & (ROB_NUM - 1);
         if (!has_oldest[k] || age < old_age[k]) {
           has_oldest[k] = true;
@@ -536,7 +537,7 @@ void RealLsu::lsu2exe() {
   // 2b. RawQueue[64]: release entries whose older stores are all translated (registered pcur.stq)
   {
     const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
-    for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
+    for (int r = 0; r < g_dse.rawq; r++) {
       PRawEnt &rn = pnxt.rawq[r];
       if (!rn.v) continue;
       if (rn.vio) {

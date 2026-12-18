@@ -27,6 +27,7 @@
 
 namespace lp {
 typedef unsigned __int128 stq_mask_t;  // one bit per STQ entry (STQ_SIZE may exceed 64 in the EXP-024 write-buffer upper-bound runs)
+typedef unsigned __int128 rawq_mask_t; // one bit per RawQueue entry (up to 128)
 
 constexpr int LD = LSU_LDU_COUNT;      // load pipelines (L1/L2)
 constexpr int NWBP = 2;                // V2 WBP load write-back wake/pick bandwidth (64 -> 2)
@@ -37,7 +38,7 @@ constexpr int RETIRE_PORTS = 4;        // STQ head entries freed per cycle (matc
 constexpr int EPOCH_W = 4;             // per-LDQ-entry request epoch (stale-response filter), never reset
 constexpr int RWAIT_W = 3;             // replay countdown (0..LSU_REPLAY_WAIT_CYCLES)
 static_assert(LSU_REPLAY_WAIT_CYCLES < (1 << RWAIT_W), "replay countdown width");
-static_assert(LDQ_SIZE <= 64 && LSU_RQ_SIZE <= 64 && LSU_RAWQ_SIZE <= 64 && STQ_SIZE <= 128, "queue mask widths");
+static_assert(LDQ_SIZE <= 128 && LSU_RQ_SIZE <= 64 && LSU_RAWQ_SIZE <= 128 && STQ_SIZE <= 128, "queue mask widths");
 static_assert(LSU_WCB_ENTRIES == 4 && LSU_WCB_ENQ_W == RETIRE_PORTS && DCACHE_STORE_PORTS == 1,
               "Opt-4B Micro-WCB invariants");
 
@@ -195,7 +196,7 @@ struct PL1Train {
 // replay register: entry picked by a replay port, re-enters at L1
 struct PRp {
   wire<1> v = 0;
-  wire<LDQ_IDX_WIDTH> ldq = 0;
+  wire<clog2(LDQ_SIZE > STQ_SIZE ? LDQ_SIZE : STQ_SIZE)> ldq = 0;
 };
 
 // Dispatch-to-AGU load metadata entry (freed on AGU acceptance or squash)
@@ -298,7 +299,7 @@ struct PCycle {
   bool fill = false;
   uint32_t fill_addr = 0;
   int mmio_ld = -1;              // ReplayQueue entry whose MMIO response arrived this cycle
-  uint64_t rawq_l2a_reuse = 0;   // RawQueue entries owned & re-checked in L2a this cycle (pure FF-derived)
+  rawq_mask_t rawq_l2a_reuse = 0;   // RawQueue entries owned & re-checked in L2a this cycle (pure FF-derived)
   uint8_t wcb_enq_pop = 0;       // bit rank (0..3): committed STQ head+rank accepted into Micro-WCB this cycle
   bool wcb_drain_hit = false;    // Micro-WCB drain completed (REPLAY_HIT) this cycle
   uint8_t wcb_drain_hit_mask = 0; // per-slot bitmask of Micro-WCB slots freed (HIT) this cycle

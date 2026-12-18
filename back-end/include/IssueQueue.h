@@ -193,17 +193,18 @@ public:
   void comb_begin() {
     const Regs &q = q_;
     if (id_ == IQ_MEM) {
-      Assert(g_dse.iq_mem == IQ_MEM_SIZE && "runtime iq_mem DSE cap unsupported on split IQ_MEM");
-      Assert(q.ld0_count >= 0 && q.ld0_count <= kSplitLd0Size && "IQ_LD0 count out of range");
-      Assert(q.ld1_count >= 0 && q.ld1_count <= kSplitLd1Size && "IQ_LD1 count out of range");
-      Assert(q.sta_count >= 0 && q.sta_count <= kSplitStaSize && "IQ_STA count out of range");
+      const int cap_ld = std::min(kSplitLd0Size, g_dse.iq_ld);
+      const int cap_sta = std::min(kSplitStaSize, g_dse.iq_sta);
+      Assert(q.ld0_count >= 0 && q.ld0_count <= cap_ld && "IQ_LD0 count out of range");
+      Assert(q.ld1_count >= 0 && q.ld1_count <= cap_ld && "IQ_LD1 count out of range");
+      Assert(q.sta_count >= 0 && q.sta_count <= cap_sta && "IQ_STA count out of range");
       Assert(q.ld0_count + q.ld1_count + q.sta_count == q.count && "IQ_MEM split count mismatch");
-      const int eff_ld0 = std::min(kSplitLd0Size, q.ld0_count + ld0_grant_free_prev_);
-      const int eff_ld1 = std::min(kSplitLd1Size, q.ld1_count + ld1_grant_free_prev_);
-      const int eff_sta = std::min(kSplitStaSize, q.sta_count + sta_grant_free_prev_);
-      out.ld0_free_slots = dse_free(kSplitLd0Size, eff_ld0);
-      out.ld1_free_slots = dse_free(kSplitLd1Size, eff_ld1);
-      out.sta_free_slots = dse_free(kSplitStaSize, eff_sta);
+      const int eff_ld0 = std::min(cap_ld, q.ld0_count + ld0_grant_free_prev_);
+      const int eff_ld1 = std::min(cap_ld, q.ld1_count + ld1_grant_free_prev_);
+      const int eff_sta = std::min(cap_sta, q.sta_count + sta_grant_free_prev_);
+      out.ld0_free_slots = dse_free(cap_ld, eff_ld0);
+      out.ld1_free_slots = dse_free(cap_ld, eff_ld1);
+      out.sta_free_slots = dse_free(cap_sta, eff_sta);
       out.free_slots = out.ld0_free_slots + out.ld1_free_slots + out.sta_free_slots;
     } else {
       const int eff_cnt = std::min(size, q.count + grant_free_prev_);
@@ -382,22 +383,24 @@ private:
   // enqueue (returns the number enqueued)
   int enqueue(const IqStoredEntry &inst) {
     if (id_ == IQ_MEM) {
+      const int cap_ld = std::min(kSplitLd0Size, g_dse.iq_ld);
+      const int cap_sta = std::min(kSplitStaSize, g_dse.iq_sta);
       int lo = 0, hi = 0;
       if (inst.sub_iq == 0) {
         Assert(inst.uop.op == UOP_LOAD && "non-LOAD routed to IQ_LD0");
         lo = kSplitLd0Base;
-        hi = kSplitLd0Base + kSplitLd0Size;
-        if (q_.ld0_count >= kSplitLd0Size) return 0;
+        hi = kSplitLd0Base + cap_ld;
+        if (q_.ld0_count >= cap_ld) return 0;
       } else if (inst.sub_iq == 1) {
         Assert(inst.uop.op == UOP_LOAD && "non-LOAD routed to IQ_LD1");
         lo = kSplitLd1Base;
-        hi = kSplitLd1Base + kSplitLd1Size;
-        if (q_.ld1_count >= kSplitLd1Size) return 0;
+        hi = kSplitLd1Base + cap_ld;
+        if (q_.ld1_count >= cap_ld) return 0;
       } else {
         Assert(inst.sub_iq == 2 && inst.uop.op == UOP_STA && "non-STA routed to IQ_STA");
         lo = kSplitStaBase;
-        hi = kSplitStaBase + kSplitStaSize;
-        if (q_.sta_count >= kSplitStaSize) return 0;
+        hi = kSplitStaBase + cap_sta;
+        if (q_.sta_count >= cap_sta) return 0;
       }
       for (int i = lo; i < hi; i++) {
         const size_t w = static_cast<size_t>(i >> 6);

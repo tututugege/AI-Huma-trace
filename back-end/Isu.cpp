@@ -254,7 +254,7 @@ void Isu::issue() {
     q.set_cancel(cn_pregs, n_cn, cn_port_mask, rf_cn);
     if (qi == IQ_MEM) {
       const int demand = in.lsu_awake->rq_active + in.exe2iss->inflight_loads;
-      const int ld_bgt = std::max(0, std::min(LSU_LDU_COUNT, (LSU_RQ_SIZE - 1) - demand));
+      const int ld_bgt = std::max(0, std::min(LSU_LDU_COUNT, (g_dse.rq - 1) - demand));
       // Pre-select static per-bank split purely from registered ld_budget + 1-bit registered toggle
       // (ZERO cross-bank combinational dependency after select):
       //   4 -> (2,2), 3 -> (2,1)/(1,2), 2 -> (1,1), 1 -> (1,0)/(0,1), 0 -> (0,0) + ld_head_bypass.
@@ -263,7 +263,7 @@ void Isu::issue() {
       q.in.ld_budget = ld_bgt;
       q.in.ld0_budget = q_.ld_bgt_tog ? lo_bgt : hi_bgt;
       q.in.ld1_budget = q_.ld_bgt_tog ? hi_bgt : lo_bgt;
-      q.in.ld_head_bypass = (ld_bgt == 0) && (demand < LSU_RQ_SIZE) && static_cast<bool>(in.rob_bcast->head_incomplete_valid);
+      q.in.ld_head_bypass = (ld_bgt == 0) && (demand < g_dse.rq) && static_cast<bool>(in.rob_bcast->head_incomplete_valid);
       q.in.ld_head_rob_idx = in.rob_bcast->head_incomplete_rob_idx;
     }
     q.in.issue_block = in.rob_bcast->flush || in.dec_bcast->mispred;

@@ -2,6 +2,7 @@
 #include "DataPrefetcher.h"
 #include "LsuPipeInternal.h"
 #include "AguPorts.h"
+#include "DseCap.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // AGU arrivals: STD write, STA (va), load (L1 input)
@@ -71,7 +72,7 @@ void RealLsu::exe2lsu() {
   // Allocate ReplayQueue[LSU_RQ_SIZE] slots from registered pcur.ldq empty mask (guaranteed by IQ_MEM credit flow)
   int rq_free_idx[LD] = {};
   int rq_free_n = 0;
-  for (int r = 0; r < LSU_RQ_SIZE && rq_free_n < LD; r++)
+  for (int r = 0; r < g_dse.rq && rq_free_n < LD; r++)
     if (pcur_.ldq[r].st == L_EMPTY) rq_free_idx[rq_free_n++] = r;
   int nl = 0;
   for (int p = 0; p < LSU_AGU_COUNT; p++) {

@@ -136,7 +136,8 @@ struct RobDisIO {
   wire<1> stall = {};
   wire<ROB_IDX_WIDTH> enq_idx = {};
   wire<1> rob_flag = {};
-  int free_cnt = 0;  // free entries; enq_idx is the tail entry
+  int free_cnt = 0;   // free logical entries; enq_idx is the tail entry
+  int free_rows = 0;  // C-ROB free physical rows (equals free_cnt when crob_rows==0)
 };
 
 struct DisRobIO {
@@ -144,6 +145,8 @@ struct DisRobIO {
   Uop uop[DECODE_WIDTH] = {};
   wire<1> valid[DECODE_WIDTH] = {};
   wire<1> dis_fire[DECODE_WIDTH] = {};
+  uint8_t crob_row_off[DECODE_WIDTH] = {};  // C-ROB relative physical row offset for each fired slot
+  int crob_rows_alloc = 0;                  // C-ROB physical rows allocated this cycle
 };
 
 struct RenDisIO {

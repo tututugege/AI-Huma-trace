@@ -103,7 +103,7 @@ void RealLsu::flush() {
     for (int r = 0; r < LSU_RAWQ_SIZE; r++)
       if (pnxt.rawq[r].v && is_younger_rob(pnxt.rawq[r].rob_idx, pnxt.rawq[r].rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag)) {
         pnxt.rawq[r].v = 0;
-        mdp_.rawq_trn &= ~(1ULL << r);
+        mdp_.rawq_trn &= ~((lp::rawq_mask_t)1 << r);
       }
     uint32_t keep = pnxt.stq_count;
     for (uint32_t i = pnxt.stq_ccount; i < pnxt.stq_count; i++) {
@@ -467,7 +467,7 @@ void RealLsu::wake_loads() {
   const stq_mask_t ev_sta = ev_q_.sta, ev_data = ev_q_.data;
   ev_d_.sta = pw.ev_sta;
   ev_d_.data = pw.ev_data;
-  for (int i = 0; i < LSU_RQ_SIZE; i++) {
+  for (int i = 0; i < g_dse.rq; i++) {
     PLdq &e = pnxt.ldq[i];
     // Wake-up runs only on entries already registered as L_RPW (decouples P3 L2b from P13 wake_loads; level fallback below)
     if (pcur.ldq[i].st != L_RPW || e.st != L_RPW) continue;
@@ -550,14 +550,14 @@ void RealLsu::fill_replay_registers() {
   // replay registers: find-first over the RDY mask including this cycle's wake-ups (selected entry re-enters at L1 next cycle)
   for (int r = 0; r < lp_rp_ports; r++) {
     if (pnxt.rp[r].v) continue;
-    for (int k = 0; k < LSU_RQ_SIZE; k++) {  // find-first over the 24-bit RDY vector rotated by rp_ptr
-      const int i = (pnxt.rp_ptr + k) % LSU_RQ_SIZE;
+    for (int k = 0; k < g_dse.rq; k++) {  // find-first over the RDY vector rotated by rp_ptr
+      const int i = (pnxt.rp_ptr + k) % g_dse.rq;
       if (pnxt.ldq[i].st != L_RDY) continue;
       if (pcur.ldq[i].st != L_RDY) continue;  // D: registered RDY bits
       pnxt.ldq[i].st = L_PIPE;
       pnxt.rp[r].v = 1;
       pnxt.rp[r].ldq = i;
-      pnxt.rp_ptr = (i + 1) % LSU_RQ_SIZE;
+      pnxt.rp_ptr = (i + 1) % g_dse.rq;
       break;
     }
   }

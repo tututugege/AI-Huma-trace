@@ -12,19 +12,21 @@ template <int NA, int NP> struct RenDomain {
   reg<PRF_IDX_WIDTH> arch[NA], spec[NA];
   reg<PRF_IDX_WIDTH> free_list[NP];
   reg<PRF_IDX_WIDTH> head, head_commit, tail;
+  int cap_ = NP;
 
-  static int dist(int from, int to) { return to >= from ? to - from : to - from + NP; }
+  int dist(int from, int to) const { return to >= from ? to - from : to - from + cap_; }
   int free_count() const { return dist(head, tail); }
   // identity map of the architectural registers onto tags base + 0..NA-1, the other tags free
-  void reset(int base) {
+  void reset(int base, int cap = NP) {
+    cap_ = cap;
     for (int i = 0; i < NA; i++) arch[i] = spec[i] = base + i;
-    for (int i = NA; i < NP; i++) free_list[i - NA] = base + i;
+    for (int i = NA; i < cap_; i++) free_list[i - NA] = base + i;
     head = head_commit = 0;
-    tail = NP - NA;
+    tail = cap_ - NA;
   }
-  void take() { Assert(head != tail && "Ren: allocate when the free list is empty"); head = (head + 1) % NP; }
-  void reclaim(int old) { free_list[tail] = old; tail = (tail + 1) % NP; }   // an old destination back to the free list
-  void commit_alloc() { Assert(head_commit != head && "Ren: commit reclaim when no pending spec allocation"); head_commit = (head_commit + 1) % NP; }
+  void take() { Assert(head != tail && "Ren: allocate when the free list is empty"); head = (head + 1) % cap_; }
+  void reclaim(int old) { free_list[tail] = old; tail = (tail + 1) % cap_; }   // an old destination back to the free list
+  void commit_alloc() { Assert(head_commit != head && "Ren: commit reclaim when no pending spec allocation"); head_commit = (head_commit + 1) % cap_; }
   void restore_arch() { std::memcpy(spec, arch, sizeof(spec)); head = head_commit; }   // a flush
 };
 

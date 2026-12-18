@@ -4,10 +4,11 @@
 #include "IO.h"
 #include "InstructionBuffer.h"
 #include "config.h"
+#include "DseCap.h"
 
 class SimContext;
 
-static_assert(FTQ_SIZE <= 64, "FTQ indices fit the 64-bit masks of the PMU / recovery");
+static_assert(FTQ_SIZE <= 128, "FTQ indices fit uint8_t counters");
 
 struct BackIn;
 
@@ -61,7 +62,7 @@ public:
   // Read-only registered views for FrontCore (no combinational path from back_top into front_top)
   uint8_t total_count() const { return static_cast<uint8_t>((q_.bpu_ptr - q_.comm_ptr) & (FTQ_SIZE - 1)); }
   uint8_t fa_count() const { return static_cast<uint8_t>((q_.bpu_ptr - q_.ifu_ptr) & (FTQ_SIZE - 1)); }
-  bool ftq_full() const { return total_count() >= (FTQ_SIZE - 1) || fa_count() >= 15; }
+  bool ftq_full() const { return total_count() >= (g_dse.ftq - 1) || fa_count() >= 15; }
   bool fa_empty() const { return q_.ifu_ptr == q_.bpu_ptr; }
   bool fa_head_fresh() const { return q_.fresh_v && !fa_empty() && (q_.fresh_slot == q_.ifu_ptr); }
   bool s2_empty() const { return q_.pd_ptr == q_.s2_ptr; }

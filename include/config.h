@@ -3,6 +3,25 @@
 #include "base_types.h"
 #include "debug_config.h"
 
+#ifdef G0_WINDOW_SUPER
+#define CFG_ROB_NUM 512
+#define CFG_PRF_NUM 512
+#define CFG_IQ_INT_SIZE 48
+#define CFG_IQ_LD_SIZE 32
+#define CFG_IQ_STA_SIZE 32
+#define CFG_STD_IQ_SIZE 32
+#define CFG_LDQ_SIZE 128
+#ifdef G0_STQ128
+#define CONFIG_STQ_SIZE 128
+#else
+#define CONFIG_STQ_SIZE 64
+#endif
+#define CFG_LSU_RQ_SIZE 48
+#define CFG_LSU_RAWQ_SIZE 128
+#define CFG_DCACHE_MSHR 32
+#define CFG_FTQ_SIZE 128
+#endif
+
 // Register width of the core (64: rv64; 32 = rv32 only on branch rv32-legacy); set by the build (-DXLEN=64) and by the RTL package generator.
 #ifndef XLEN
 #define XLEN 64
@@ -330,7 +349,10 @@ constexpr int IDU_INST_BUFFER_SIZE = CFG_IBUF_SIZE;
 constexpr int DISBUF_SIZE = 16;  // 16-entry ring dispatch buffer between Rename and Dispatch (pure FF dis2ren.ready)
 static_assert(is_power_of_two_u64(DISBUF_SIZE) && DISBUF_SIZE >= 2 * DECODE_WIDTH,
               "DISBUF_SIZE must be a power of two >= 2 * DECODE_WIDTH");
-constexpr int FTQ_SIZE = 64;
+#ifndef CFG_FTQ_SIZE
+#define CFG_FTQ_SIZE 64
+#endif
+constexpr int FTQ_SIZE = CFG_FTQ_SIZE;
 static_assert(is_power_of_two_u64(FTQ_SIZE), "FTQ_SIZE must be a power of two");
 
 // ============================================================
@@ -375,8 +397,14 @@ constexpr uint64_t OP_MASK_FPQ = OP_MASK_FMA | OP_MASK_FMISC | OP_MASK_FDIV;   /
 //   IQ_LD1 [IQ_LD_SIZE .. 2*IQ_LD_SIZE-1]                 -> AGU 1 (LD-only), AGU 3 (shared LD>STA)
 //   IQ_STA [2*IQ_LD_SIZE .. 2*IQ_LD_SIZE+IQ_STA_SIZE-1]   -> AGU 4 (STA-only), AGU 3 / AGU 2 (shared when free)
 constexpr int IQ_LD_BANKS = 2;
-constexpr int IQ_LD_SIZE = 20;
-constexpr int IQ_STA_SIZE = 24;
+#ifndef CFG_IQ_LD_SIZE
+#define CFG_IQ_LD_SIZE 20
+#endif
+#ifndef CFG_IQ_STA_SIZE
+#define CFG_IQ_STA_SIZE 24
+#endif
+constexpr int IQ_LD_SIZE = CFG_IQ_LD_SIZE;
+constexpr int IQ_STA_SIZE = CFG_IQ_STA_SIZE;
 constexpr int IQ_LD_ENQ_WIDTH = 4;
 constexpr int IQ_STA_ENQ_WIDTH = 4;
 constexpr int IQ_MEM_ENQ_WIDTH = 6;   // total load dispatch width per cycle (matches LDQ_ACTIVE = 6)
@@ -396,7 +424,10 @@ static_assert(CFG_LD_PORTS == 4 && CFG_STA_PORTS == 3 && LSU_AGU_SHARED == 2,
 #endif
 // Two INT+BR issue queues (IQ_INT: ports 0, 1, 4; IQ_INT1: ports 2, 3, 5), 32 slots and 4 enqueue lanes each.
 // Dispatch steers CSR/DIV to IQ_INT, I2F to IQ_INT1, and balances BR and remaining INT uops via a 1-FF alternating toggle.
-constexpr int IQ_INT_SIZE = 32;
+#ifndef CFG_IQ_INT_SIZE
+#define CFG_IQ_INT_SIZE 32
+#endif
+constexpr int IQ_INT_SIZE = CFG_IQ_INT_SIZE;
 // Per-IQ enqueue (dispatch write-port) width per cycle; default = about the IQ issue-port count (EXP-014).
 constexpr int IQ_INT_ENQ_WIDTH = 4;
 #ifndef CFG_STD_IQ_ENQ_WIDTH

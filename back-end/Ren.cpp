@@ -11,15 +11,15 @@
 
 // FP free list invariant: free slots + tags held by in-flight instructions == the managed pool (no move elimination here)
 static void fp_freelist_sanity(const Ren::FpDomain &f) {
-  Assert(f.dist(f.head, f.tail) + f.dist(f.head_commit, f.head) == FPRF_NUM - FP_ARF_NUM &&
+  Assert(f.dist(f.head, f.tail) + f.dist(f.head_commit, f.head) == g_dse.fprf - FP_ARF_NUM &&
          "Ren: FP free slots + pending spec must equal the managed pool (FP register leak)");
 }
 
 void Ren::init() {
   Regs &r = q_;
   r = Regs{};
-  r.x.reset(0);
-  r.f.reset(FP_TAG_BASE);
+  r.x.reset(0, g_dse.prf);
+  r.f.reset(FP_TAG_BASE, g_dse.fprf);
   for (int i = 0; i < PRF_NUM; i++) r.arch_cnt[i] = i < ARF_NUM + 1 ? 1 : 0;
   fp_freelist_sanity(r.f);
 }
@@ -45,9 +45,9 @@ void Ren::comb_rename() {
   const Regs &q = q_;
   fp_freelist_sanity(q.f);
   out.ren2rob.walking = q.walk_active;
-  int left[2] = {dse_free(q.x.free_count() - (PRF_NUM - g_dse.prf), 0), dse_free(q.f.free_count() - (FPRF_NUM - g_dse.fprf), 0)};
+  int left[2] = {q.x.free_count(), q.f.free_count()};
   int next[2] = {q.x.head, q.f.head};
-  int log_left = ROB_NUM - q.ren_log_used;
+  int log_left = dse_free(g_dse.rob, q.ren_log_used);
   bool stall = q.walk_active;
   bool stall_rob = false, stall_preg = false;
   for (int i = 0; i < DECODE_WIDTH; i++) {
@@ -74,7 +74,7 @@ void Ren::comb_rename() {
       if (!stall) {
         if (left[fp] > 0) {
           alloc_reg_[i] = fp ? q.f.free_list[next[1]] : q.x.free_list[next[0]];
-          next[fp] = (next[fp] + 1) % (fp ? FPRF_NUM : PRF_NUM);
+          next[fp] = (next[fp] + 1) % (fp ? g_dse.fprf : g_dse.prf);
           left[fp]--;
           out.ren2dis.valid[i] = true;
         } else {

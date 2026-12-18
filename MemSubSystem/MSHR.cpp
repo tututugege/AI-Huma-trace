@@ -200,7 +200,7 @@ void MSHR::comb_inputs_dcache()
             bool is_new_alloc = false;
 
             if (entry_idx < 0 && (int)d.mshr_count < g_dse.mshr) {
-                for(int j=0;j<DCACHE_MSHR_ENTRIES;j++){
+                for(int j=0;j<g_dse.mshr;j++){
                     if(!d.mshr_entries[j].valid){
                         entry_idx = j;
                         is_new_alloc = true;

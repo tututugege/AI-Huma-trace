@@ -177,8 +177,8 @@ private:
     bool ssit_st_v[kN] = {};
     uint8_t ssit_st_id[kN] = {};
     uint8_t next_ssid = 0;
-    uint64_t trn = 0;       // flagged violators (LDQ bit mask)
-    uint64_t rawq_trn = 0;  // LSU_RAWQ: flagged violators (RawQueue bit mask)
+    uint64_t trn = 0;            // flagged violators (LDQ bit mask)
+    lp::rawq_mask_t rawq_trn = 0;  // LSU_RAWQ: flagged violators (RawQueue bit mask)
     uint64_t fb_v = 0;      // flagged confidence feedbacks (LDQ bit mask)
     uint64_t fb_hit = 0;    // 1 = true overlap (+3), 0 = false wait (-1)
     PendWr pend_wr{};       // stage-1 picked update (selected in cal)

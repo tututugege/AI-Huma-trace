@@ -32,6 +32,15 @@ public:
       return eval_blks || s3_ovr || rmw_enq || bt_wb_enq || s0_idle || s0_busy || s0_issued;
     }
   } bpu_s3_stats;
+  struct CRobStats {
+    int rows = 0, policy = 0, row_commit = 0;
+    uint64_t dispatched_insts = 0, allocated_rows = 0, paired_rows = 0, single_rows = 0;
+    uint64_t sum_row_occ = 0, sum_uop_occ = 0, cycles = 0, row_full_cycles = 0;
+    void reset() {
+      dispatched_insts = allocated_rows = paired_rows = single_rows = 0;
+      sum_row_occ = sum_uop_occ = cycles = row_full_cycles = 0;
+    }
+  } crob_stats;
   Pmu pmu;  // event counters + analysis (PMU=1)
   PerfCount() { pmu.init_from_env(); }
 
@@ -42,6 +51,7 @@ public:
     commit_load_num = 0;
     commit_store_num = 0;
     bpu_s3_stats = {};
+    crob_stats.reset();
     pmu.reset();
   }
 
@@ -81,6 +91,18 @@ public:
                (unsigned long long)s.aftb_wr_conflict, (unsigned long long)s.aftb_wr_drop,
                (unsigned long long)s.aftb_ff_enq, (unsigned long long)s.aftb_cm_enq);
       }
+    }
+    if (crob_stats.rows > 0 && crob_stats.allocated_rows > 0) {
+      const auto &cs = crob_stats;
+      const double eff = (double)cs.dispatched_insts / (double)cs.allocated_rows;
+      const double avg_row = cs.cycles ? (double)cs.sum_row_occ / (double)cs.cycles : 0.0;
+      const double avg_uop = cs.cycles ? (double)cs.sum_uop_occ / (double)cs.cycles : 0.0;
+      const double full_pct = cs.cycles ? 100.0 * (double)cs.row_full_cycles / (double)cs.cycles : 0.0;
+      printf("CROB_STATS rows=%d pol=%d rc=%d disp_inst=%llu alloc_rows=%llu paired=%llu single=%llu eff=%.4f avg_row=%.2f avg_uop=%.2f full_pct=%.2f\n",
+             cs.rows, cs.policy, cs.row_commit,
+             (unsigned long long)cs.dispatched_insts, (unsigned long long)cs.allocated_rows,
+             (unsigned long long)cs.paired_rows, (unsigned long long)cs.single_rows,
+             eff, avg_row, avg_uop, full_pct);
     }
     pmu.report(commit_num);
   }

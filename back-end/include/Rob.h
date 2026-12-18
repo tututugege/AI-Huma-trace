@@ -59,12 +59,22 @@ public:
 
   // Registers (q): read by the comb phases, updated only by seq (the RTL's rob_entry always_ff: enqueue, write-back,
   // branch clear, commit clear, flush).
+  struct CRobRow {
+    uint8_t n_uops = 0;
+    uint8_t live = 0;
+    int u_idx[2] = {-1, -1};
+  };
   struct Regs {
     RobStoredEntry entry[ROB_BANK_NUM][ROB_LINE_NUM];
     // head entry, number of valid entries, wrap flag of the head
     int c_head = 0, c_count = 0; bool c_hflag = false;
     bool head_inst_valid = false;  // ROB_INST_WORD SRAM read valid for current c_head (registered head_q read)
     int stall_cycle = 0;   // cycles without a commit (deadlock watchdog)
+    // Stage-2 Compressed ROB (C-ROB) physical row tracking (active when g_dse.crob_rows > 0)
+    CRobRow crow[ROB_NUM];
+    int crow_head = 0, crow_count = 0;
+    int entry_row[ROB_NUM] = {};
+    uint8_t entry_slot[ROB_NUM] = {};
     RobStoredEntry &cent(int idx) { return entry[idx % ROB_BANK_NUM][idx / ROB_BANK_NUM]; }
     const RobStoredEntry &cent(int idx) const { return entry[idx % ROB_BANK_NUM][idx / ROB_BANK_NUM]; }
   };
@@ -89,5 +99,8 @@ private:
   } cw_;
   Regs q_;
   bool is_empty() const { return q_.c_count == 0; }
-  bool is_full() const { return q_.c_count >= g_dse.rob; }
+  bool is_full() const {
+    if (g_dse.crob_rows > 0) return q_.crow_count >= g_dse.crob_rows || q_.c_count >= g_dse.rob;
+    return q_.c_count >= g_dse.rob;
+  }
 };

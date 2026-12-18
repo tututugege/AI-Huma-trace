@@ -24,6 +24,7 @@ private:
 
   // per slot (PMU): its uops fit the issue queues (evaluated up to the first slot that does not fire)
   bool fit_[DECODE_WIDTH];
+  bool rob_blk_[DECODE_WIDTH] = {};  // slot blocked by ROB / C-ROB free capacity mid-group
   // PMU only (EXP-014): the issue queue that stopped this slot in comb_dispatch (-1: none) and whether it was its enqueue
   // width (true) or a lack of free entries (false)
   int iq_blk[DECODE_WIDTH];

@@ -43,7 +43,7 @@ void Dispatch::pmu_slots(PmuVec &e, bool recovering, bool recovering_by_flush, i
       const InstType type = decode_inst_type(q.inst_r[i]->type);
       const bool serial = (is_CSR(type) || type == AMO) && (!in.rob2dis->empty || fired_before);
       if (in.rob2dis->stall) cause = PMU_SLOT_BE_FLUSH_WAIT;
-      else if (!in.rob2dis->ready) cause = PMU_SLOT_BE_ROB_FULL;
+      else if (!in.rob2dis->ready || (g_dse.crob_rows > 0 && rob_blk_[i])) cause = PMU_SLOT_BE_ROB_FULL;
       else if (serial) cause = PMU_SLOT_BE_SERIAL;
       else if (!out.dis2rob.valid[i] && is_load(q.inst_r[i]) && !iq_blk_width[i]) cause = PMU_SLOT_BE_LDQ_FULL;
       else if (!out.dis2rob.valid[i] && is_store(q.inst_r[i])) cause = PMU_SLOT_BE_STQ_FULL;

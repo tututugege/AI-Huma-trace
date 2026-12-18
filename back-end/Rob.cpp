@@ -84,6 +84,7 @@ void count_commit(SimContext *ctx, const Uop &u) {
       std::cout << "[front-door] restore program committed: " << std::dec << ctx->perf.commit_num << " instructions, "
                 << ctx->perf.cycle << " cycles; measuring from here" << std::endl;
       ctx->perf.commit_num = ctx->perf.commit_load_num = ctx->perf.commit_store_num = 0;
+      ctx->perf.crob_stats.reset();
       ctx->perf.pmu.reset();
       ctx->perf.cycle_base = ctx->perf.cycle;
       if (ctx->ckpt_warmup_commit_target == 0) ctx->perf.perf_start = true;
@@ -109,6 +110,12 @@ void Rob::init() {
   q_.c_head = q_.c_count = 0;
   q_.c_hflag = false;
   q_.head_inst_valid = false;
+  for (int i = 0; i < ROB_NUM; i++) {
+    q_.crow[i] = {};
+    q_.entry_row[i] = 0;
+    q_.entry_slot[i] = 0;
+  }
+  q_.crow_head = q_.crow_count = 0;
 }
 
 // Dispatch/CSR handshake: ready/empty, stall when a flush-type instruction heads the ROB, and the top-down
@@ -177,6 +184,37 @@ void Rob::commit() {
     } else if (h_alone) {
       single = (h.flush_self || rob_is_complete(h)) && !(rob_is_fence(h) && in.lsu2rob->committed_store_pending) &&
                !((h.illegal_inst || h_priv_ill) && !q.head_inst_valid);
+    } else if (g_dse.crob_rows > 0 && g_dse.crob_row_commit == 1) {
+      // Row-granular atomic C-ROB commit (up to COMMIT_WIDTH total uops across contiguous complete rows;
+      // allows head uop to commit alone if slot-1 became a late flush/exception to guarantee forward progress)
+      const uint32_t ftq_head = ftq->ftq_head();
+      const int R = g_dse.crob_rows;
+      int r_off = 0;
+      while (r_off < q.crow_count) {
+        const auto &row = q.crow[(q.crow_head + r_off) % R];
+        int rem_u = 0;
+        for (int s = 0; s < row.n_uops; s++) if (row.live & (1u << s)) rem_u++;
+        if (rem_u == 0 || n + rem_u > COMMIT_WIDTH || n + rem_u > q.c_count) break;
+        bool row_ok = true;
+        bool u0_ok = false, u1_needs_alone = false;
+        for (int k = 0; k < rem_u; k++) {
+          const Uop &u = q.cent((q.c_head + n + k) % ROB_NUM).uop;
+          const bool ftq_bad = ((n + k) > 0) && (((u->ftq_idx - ftq_head) & (FTQ_SIZE - 1)) >= COMMIT_WIDTH);
+          const bool alone = rob_is_flush_inst(u) || rob_is_fence(u) || rob_is_wfi(u);
+          if (!rob_is_complete(u) || alone || ftq_bad) {
+            row_ok = false;
+            if (k == 1 && (alone || ftq_bad)) u1_needs_alone = true;
+            break;
+          }
+          if (k == 0) u0_ok = true;
+        }
+        if (!row_ok) {
+          if (r_off == 0 && rem_u == 2 && u0_ok && u1_needs_alone) n += 1;
+          break;
+        }
+        n += rem_u;
+        r_off++;
+      }
     } else {
       const uint32_t ftq_head = ftq->ftq_head();
       for (int k = 0; k < COMMIT_WIDTH && k < q.c_count; k++) {
@@ -210,6 +248,7 @@ void Rob::commit() {
   out.rob2dis.enq_idx = tail;
   out.rob2dis.rob_flag = q.c_hflag ^ (q.c_head + q.c_count >= ROB_NUM);
   out.rob2dis.free_cnt = dse_free(g_dse.rob, q.c_count);
+  out.rob2dis.free_rows = (g_dse.crob_rows > 0) ? dse_free(g_dse.crob_rows, q.crow_count) : out.rob2dis.free_cnt;
 
   cw_.stall_cycle = (n > 0 ? 0 : q.stall_cycle) + 1;
   if (cw_.stall_cycle > 50000) {
@@ -329,7 +368,22 @@ void Rob::branch(int head, int count, int &c_count) {
   const int keep = (bidx - head + ROB_NUM) % ROB_NUM + 1;  // entries up to and including the branch
   Assert(keep <= count && "ROB: mispredicted branch outside the valid range");
   q_.cent(bidx).uop.ftq_is_last = true;   // everything after the branch in its fetch block is flushed
-  for (int k = keep; k < count; k++) q_.cent((head + k) % ROB_NUM).valid = false;
+  for (int k = keep; k < count; k++) {
+    const int idx = (head + k) % ROB_NUM;
+    q_.cent(idx).valid = false;
+    if (g_dse.crob_rows > 0) {
+      q_.crow[q_.entry_row[idx]].live &= static_cast<uint8_t>(~(1u << q_.entry_slot[idx]));
+    }
+  }
+  if (g_dse.crob_rows > 0) {
+    const int R = g_dse.crob_rows;
+    while (q_.crow_count > 0) {
+      const int tail_r = (q_.crow_head + q_.crow_count - 1) % R;
+      if (q_.crow[tail_r].live != 0) break;
+      q_.crow[tail_r] = {};
+      q_.crow_count--;
+    }
+  }
   c_count = keep;  // commit is blocked in a mispredict cycle, so the head does not move
 }
 
@@ -338,6 +392,13 @@ void Rob::fire(int &c_count) {
   if (!out.rob2dis.ready) return;
   if (out.rob_bcast.flush) return;   // the flush of this cycle empties the ROB anyway; what dispatch fires now (CFG_FLUSH_REG delays the flush reaching it) must not register with the trace bridge, which has just rewound (flush() overrides the enqueue)
   int m = 0;
+  const int R = g_dse.crob_rows;
+  const int base_r = (R > 0) ? ((q_.crow_head + q_.crow_count) % R) : 0;
+  if (R > 0 && in.dis2rob->crob_rows_alloc > 0) {
+    for (int r = 0; r < in.dis2rob->crob_rows_alloc; r++) {
+      q_.crow[(base_r + r) % R] = {};
+    }
+  }
   for (int i = 0; i < DECODE_WIDTH; i++) {
     if (!in.dis2rob->dis_fire[i]) continue;
     const int idx = (out.rob2dis.enq_idx + m) % ROB_NUM;
@@ -346,9 +407,33 @@ void Rob::fire(int &c_count) {
     e.valid = true;
     e.uop = in.dis2rob->uop[i];
     e.uop.cplt_mask = 0;
+    if (R > 0) {
+      const int r = (base_r + in.dis2rob->crob_row_off[i]) % R;
+      auto &row = q_.crow[r];
+      const uint8_t s = row.n_uops++;
+      Assert(s < 2 && "C-ROB: >2 uops packed into 1 physical row");
+      row.live |= static_cast<uint8_t>(1u << s);
+      row.u_idx[s] = idx;
+      q_.entry_row[idx] = r;
+      q_.entry_slot[idx] = s;
+    }
     tbhook::on_dispatch((uint64_t)e.uop->dbg.inst_idx, e.uop->dbg.pc, e.uop->dbg.instruction, idx, ilen_of(e.uop->is_rvc));
     if (ROBTR_ON()) std::fprintf(stderr, "ROBTR %llu fire idx=%d type=%d pc=%llx\n", (unsigned long long)ctx->perf.cycle, idx, (int)rob_type(e.uop), (unsigned long long)e.uop->dbg.pc);
     m++;
+  }
+  if (R > 0 && in.dis2rob->crob_rows_alloc > 0) {
+    if (!ctx->is_ckpt || ctx->perf.perf_start) {
+      auto &cs = ctx->perf.crob_stats;
+      cs.rows = R; cs.policy = g_dse.crob_policy; cs.row_commit = g_dse.crob_row_commit;
+      cs.dispatched_insts += m;
+      cs.allocated_rows += in.dis2rob->crob_rows_alloc;
+      for (int r = 0; r < in.dis2rob->crob_rows_alloc; r++) {
+        if (q_.crow[(base_r + r) % R].n_uops == 2) cs.paired_rows++;
+        else cs.single_rows++;
+      }
+    }
+    q_.crow_count += in.dis2rob->crob_rows_alloc;
+    Assert(q_.crow_count <= R && "C-ROB: physical row overflow");
   }
   c_count += m;
   Assert(c_count <= ROB_NUM && "ROB: overflow");
@@ -362,15 +447,41 @@ void Rob::flush(int &c_head, int &c_count, bool &c_hflag) {
     for (int j = 0; j < ROB_LINE_NUM; j++) q_.entry[i][j].valid = false;
   c_head = c_count = 0;
   c_hflag = false;
+  if (g_dse.crob_rows > 0) {
+    q_.crow_head = 0;
+    q_.crow_count = 0;
+  }
 }
 
 // The clock edge: the commit decided by comb_commit, then the write-backs, the mispredict recovery, the enqueue and the
 // flush of this cycle (the RTL's rob_entry always_ff and pointer registers).
 void Rob::seq() {
   const int head = q_.c_head, count = q_.c_count;
+  if (g_dse.crob_rows > 0 && (!ctx->is_ckpt || ctx->perf.perf_start)) {
+    auto &cs = ctx->perf.crob_stats;
+    cs.rows = g_dse.crob_rows; cs.policy = g_dse.crob_policy; cs.row_commit = g_dse.crob_row_commit;
+    cs.cycles++;
+    cs.sum_row_occ += q_.crow_count;
+    cs.sum_uop_occ += q_.c_count;
+    if (q_.crow_count >= g_dse.crob_rows) cs.row_full_cycles++;
+  }
   int c_head = head, c_count = count;
   bool c_hflag = q_.c_hflag;
-  for (int k = 0; k < cw_.n; k++) q_.cent((head + k) % ROB_NUM).valid = false;
+  for (int k = 0; k < cw_.n; k++) {
+    const int idx = (head + k) % ROB_NUM;
+    q_.cent(idx).valid = false;
+    if (g_dse.crob_rows > 0) {
+      q_.crow[q_.entry_row[idx]].live &= static_cast<uint8_t>(~(1u << q_.entry_slot[idx]));
+    }
+  }
+  if (g_dse.crob_rows > 0 && cw_.n > 0) {
+    const int R = g_dse.crob_rows;
+    while (q_.crow_count > 0 && q_.crow[q_.crow_head].live == 0) {
+      q_.crow[q_.crow_head] = {};
+      q_.crow_head = (q_.crow_head + 1) % R;
+      q_.crow_count--;
+    }
+  }
   if (cw_.n > 0) {
     c_head = (head + cw_.n) % ROB_NUM;
     if (head + cw_.n >= ROB_NUM) c_hflag = !c_hflag;
@@ -390,9 +501,7 @@ void Rob::seq() {
 // PMU (EXP-013): same "oldest incomplete instruction" as ready(); also the number of valid entries.
 bool Rob::pmu_head_incomplete(Uop &out, int &occupied_entries) const {
   const Regs &q = q_;
-  occupied_entries = 0;
-  for (int l = 0; l < ROB_LINE_NUM; l++)
-    for (int i = 0; i < ROB_BANK_NUM; i++) occupied_entries += q.entry[i][l].valid ? 1 : 0;
+  occupied_entries = q.c_count;
   if (head_incomplete_ < 0) return false;   // (comb_commit's scan of this cycle)
   out = q.cent(head_incomplete_).uop;
   return true;

@@ -7,16 +7,16 @@ void RealLsu::cal() {
   pw = {};
   mdp_.apply_pending();
   {  // single-port registered Store Set update (priority: violation train > confidence feedback); dead entries dropped
-    for (int i = 0; i < LSU_RQ_SIZE; i++) {
+    for (int i = 0; i < g_dse.rq; i++) {
       if (pcur.ldq[i].st == L_EMPTY) mdp_.fb_v &= ~(1ULL << i);
     }
     bool trained = false;
-    for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
-      if (!pcur.rawq[r].v) mdp_.rawq_trn &= ~(1ULL << r);
+    for (int r = 0; r < g_dse.rawq; r++) {
+      if (!pcur.rawq[r].v) mdp_.rawq_trn &= ~((lp::rawq_mask_t)1 << r);
     }
-    for (int r = 0; r < LSU_RAWQ_SIZE && mdp_.rawq_trn; r++) {
+    for (int r = 0; r < g_dse.rawq && mdp_.rawq_trn; r++) {
       if (mdp_.rawq_trn >> r & 1) {
-        mdp_.rawq_trn &= ~(1ULL << r);
+        mdp_.rawq_trn &= ~((lp::rawq_mask_t)1 << r);
         mdp_.pend_wr = {MemDepPred::PendKind::TRAIN, static_cast<uint16_t>(pcur.rawq[r].mdp),
                         static_cast<uint16_t>(pcur.rawq[r].vio_smdp), false};
         trained = true;
@@ -24,7 +24,7 @@ void RealLsu::cal() {
       }
     }
     if (!trained) {
-      for (int i = 0; i < LSU_RQ_SIZE && mdp_.fb_v; i++) {
+      for (int i = 0; i < g_dse.rq && mdp_.fb_v; i++) {
         if (mdp_.fb_v >> i & 1) {
           mdp_.fb_v &= ~(1ULL << i);
           mdp_.pend_wr = {MemDepPred::PendKind::FB, static_cast<uint16_t>(pcur.ldq[i].mdp), 0,

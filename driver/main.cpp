@@ -298,6 +298,7 @@ int main(int argc, char *argv[]) {
   std::cout << "[CONFIG][IRQ] seed=" << config.irq_seed
             << " assertion_delay=" << config.irq_delay_min << ".."
             << config.irq_delay_max << " cycles" << std::endl;
+  g0_env_init();
   cpu.init();
 
   // --- D. start the simulation ---

@@ -2,12 +2,27 @@
 #include "Rob.h"
 #include "BackPorts.h"
 #include "config.h"
+#include "DseCap.h"
 #include "util.h"
 
 namespace {
 inline bool is_br_inst(const Uop &inst) {
   const InstType t = decode_inst_type(inst->type);
   return t == BR || t == JAL || t == JALR;
+}
+inline bool crob_is_alone(const Uop &inst) {
+  const InstType t = decode_inst_type(inst->type);
+  return t == CSR || t == ECALL || t == MRET || t == SRET || t == SFENCE_VMA ||
+         t == FENCE_I || t == FENCE || t == EBREAK || t == WFI || t == AMO ||
+         inst.illegal_inst || inst.page_fault_inst;
+}
+inline bool crob_can_pair(const Uop &prev, const Uop &cur, int policy) {
+  if (crob_is_alone(prev) || crob_is_alone(cur)) return false;
+  if (is_br_inst(prev)) return false;  // branch/jump always ends its physical row (row-granular recovery)
+  if (policy >= 2 && prev->ftq_idx != cur->ftq_idx) return false;
+  if (policy == 3 && is_store(prev) && is_store(cur)) return false;
+  if (policy == 4 && (is_load(prev) || is_store(prev)) && (is_load(cur) || is_store(cur))) return false;
+  return true;
 }
 inline bool is_int_steer_inst(const Uop &inst) {
   if (is_eliminated_move(inst)) return false;
@@ -158,9 +173,15 @@ void Dispatch::comb_dispatch() {
     }
   }
   bool stalled = false, fired = false;
+  int cur_row_cnt = 0;
+  int rows_used = 0;
+  Uop open_row_uop{};
+  out.dis2rob.crob_rows_alloc = 0;
   for (int i = 0; i < DECODE_WIDTH; i++) {
     out.dis2rob.dis_fire[i] = false;
+    out.dis2rob.crob_row_off[i] = 0;
     fit_[i] = true;
+    rob_blk_[i] = false;
     if (out.dis2rob.valid[i]) wake(i);   // (a slot that waits keeps them in the stage register)
     if (!q.inst_valid[i] || stalled) continue;
     Uop &u = out.dis2rob.uop[i];
@@ -224,12 +245,29 @@ void Dispatch::comb_dispatch() {
       }
     }
 
-    bool fire = out.dis2rob.valid[i] && fit_[i] && in.rob2dis->ready && !global_flush && rob_used < in.rob2dis->free_cnt;
+    const bool crob_on = (g_dse.crob_rows > 0);
+    const bool crob_pairs = crob_on && (cur_row_cnt == 1) && crob_can_pair(open_row_uop, u, g_dse.crob_policy);
+    const int need_rows = crob_pairs ? 0 : 1;
+    const bool rob_room = (rob_used < in.rob2dis->free_cnt) &&
+                          (!crob_on || (rows_used + need_rows <= in.rob2dis->free_rows));
+    if (!rob_room) rob_blk_[i] = true;
+    bool fire = out.dis2rob.valid[i] && fit_[i] && in.rob2dis->ready && !global_flush && rob_room;
     rob_used++;
     if ((is_CSR(type) || type == AMO) && (!in.rob2dis->empty || fired)) fire = false;   // serializing (CSR, xRET, ECALL, EBREAK, AMO)
     if (!fire) { stalled = true; continue; }
 
     out.dis2rob.dis_fire[i] = true;
+    if (crob_on) {
+      if (crob_pairs) {
+        out.dis2rob.crob_row_off[i] = static_cast<uint8_t>(rows_used - 1);
+        cur_row_cnt = 0;
+      } else {
+        out.dis2rob.crob_row_off[i] = static_cast<uint8_t>(rows_used);
+        rows_used++;
+        cur_row_cnt = 1;
+        open_row_uop = u;
+      }
+    }
     fired = true;
     u->expect_mask = expect;
     for (int k = 0; k < cnt; k++) {
@@ -249,6 +287,7 @@ void Dispatch::comb_dispatch() {
            "split IQ_MEM enqueue width exceeded");
     if (type == AMO || type == WFI) stalled = true;  // exclusive issue slot
   }
+  out.dis2rob.crob_rows_alloc = rows_used;
   out.dis2ren.ready = (DISBUF_SIZE - q.disbuf_cnt) >= DECODE_WIDTH;
 
   // the LSQ allocation requests of the fired loads and stores (the LSU reads the rest from the pool by id)
