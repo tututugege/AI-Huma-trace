@@ -3,7 +3,7 @@
 #   build/<name>.bin        - AI-Huma raw binary (fm_spike64, trace-model, rtl/core_tb)
 #   build/<name>_spike.elf  - Native Spike ELF (HTIF tohost, CLINT/PLIC platform)
 
-RISCV_PREFIX ?= $HOME/LLM-RTL2Model/tools/bin/riscv64-unknown-elf-
+RISCV_PREFIX ?= riscv64-unknown-elf-
 CC      := $(RISCV_PREFIX)gcc
 OBJCOPY := $(RISCV_PREFIX)objcopy
 OBJDUMP := $(RISCV_PREFIX)objdump
