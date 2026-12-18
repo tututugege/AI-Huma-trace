@@ -106,6 +106,12 @@ struct MemRouteBlockState {
   bool ptw_l2_reissue = false;
   bool ic_dirty_evict_seen = false;
   bool ic_wait_wb = false;
+  // 1-cycle registered PTW response & wakeup outputs (severs dcache/l2 -> mem_route -> ptw)
+  bool ptw_event_valid_q = false;
+  uint64_t ptw_event_data_q = 0;
+  uint32_t ptw_event_addr_q = 0;
+  uint32_t ptw_event_req_id_q = 0;
+  bool ptw_wakeup_walk_q = false;
 };
 
 // Comb phases in this block's own ports (MemSubsystem::init binds them; scripts/comb/modules.py checks them):
@@ -146,6 +152,11 @@ public:
   bool ic_dirty_snoop_ = false;
   bool ic_enter_wait_wb_ = false;
   bool ic_wb_done_ = false;
+  bool ptw_event_valid_d_ = false;
+  uint64_t ptw_event_data_d_ = 0;
+  uint32_t ptw_event_addr_d_ = 0;
+  uint32_t ptw_event_req_id_d_ = 0;
+  bool ptw_wakeup_walk_d_ = false;
   const Regs &q() const { return q_; }
   MemRouteIn in;
   MemRouteOut out;

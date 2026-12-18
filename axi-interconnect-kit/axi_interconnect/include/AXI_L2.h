@@ -25,7 +25,7 @@
 
 #include "AXI_Interconnect_IO.h"
 #include "BingoHw.h"
-#include "Bop.h"
+#include "BopHw.h"
 #include "SimDDR_IO.h"
 #include "axi_mmio_map.h"
 #include <array>
@@ -415,13 +415,12 @@ private:
   uint32_t up_rd_rr_ = 0;
 
   // Embedded L2 prefetchers (BOP + Bingo 4KB)
-  std::unique_ptr<Bop> bop_;
+  BopHw bop_;
   BingoHw bingo_;
-  std::deque<uint32_t> bop_q_;
   std::deque<uint32_t> ext_pf_q_;
   bool ext_pf_in_v_ = false;
   uint32_t ext_pf_in_addr_ = 0;
-  // Per-cycle prefetcher event accumulators (fed to BOP + BingoHw::tick once per cycle)
+  // Per-cycle prefetcher event accumulators (captured into 1-cycle *_q_ FFs before BOP/Bingo)
   bool pf_ev_trig_v_ = false;
   bool pf_ev_trig_pf_ = false;
   bool pf_ev_trig_bop_pf_ = false;
@@ -433,6 +432,16 @@ private:
   bool pf_ev_evict_v_ = false;
   uint32_t pf_ev_evict_line_ = 0;
   bool pf_ev_bingo_sent_ = false;
+  // Wave 3B (W4): 1-cycle registered event stage between banks and {BopHw, BingoHw}
+  bool pf_ev_trig_v_q_ = false;
+  bool pf_ev_trig_pf_q_ = false;
+  bool pf_ev_trig_bop_pf_q_ = false;
+  uint32_t pf_ev_trig_line_q_ = 0;
+  uint16_t pf_ev_trig_pch_q_ = 0;
+  bool pf_ev_fill_v_q_ = false;
+  bool pf_ev_fill_pf_q_ = false;
+  uint32_t pf_ev_fill_line_q_ = 0;
+  bool pf_ev_bingo_sent_q_ = false;
 
   uint32_t bank_of(uint32_t addr) const { return (addr >> 6) & bank_mask_; }
   uint32_t set_of(uint32_t addr) const { return (addr >> set_shift_) & set_mask_; }
@@ -465,9 +474,10 @@ private:
                              const WriteMasterPort_t write_ports[NUM_WRITE_MASTERS]);
   void step_downstream_ddr();
   void step_downstream_mmio();
-  // Start-of-cycle downstream state snapshot for decoupled AR/AW launch & stale_drop cleanup
+  // Start-of-cycle downstream state snapshot for decoupled AR/AW launch, stale_drop & W16b B-queue check
   DnArCur snap_dn_ar_{};
   DnWrCur snap_dn_wr_{};
+  uint32_t snap_up_b_cnt_[NUM_WRITE_MASTERS]{};
 };
 
 } // namespace axi_interconnect

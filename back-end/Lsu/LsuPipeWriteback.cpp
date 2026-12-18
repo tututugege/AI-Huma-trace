@@ -445,22 +445,36 @@ void RealLsu::lsu2exe() {
         rn.vio = 1;
         rn.vio_smdp = sc.mdp;
         mdp_.rawq_trn |= 1ULL << r;
-        const uint32_t age = (uint32_t(rc.rob_idx) - rob_head) & (ROB_NUM - 1);
-        if (!has_oldest[k] || age < old_age[k]) {
-          has_oldest[k] = true;
-          old_age[k] = age;
-          old_rob_idx[k] = rc.rob_idx;
-          old_rob_flag[k] = rc.rob_flag;
+        const bool killed_r = in.rob_bcast->flush ||
+            (in.dec_bcast->mispred && is_younger_rob(rc.rob_idx, rc.rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag));
+        if (!killed_r) {
+          const uint32_t age = (uint32_t(rc.rob_idx) - rob_head) & (ROB_NUM - 1);
+          if (!has_oldest[k] || age < old_age[k]) {
+            has_oldest[k] = true;
+            old_age[k] = age;
+            old_rob_idx[k] = rc.rob_idx;
+            old_rob_flag[k] = rc.rob_flag;
+          }
         }
         break;
       }
     }
+    // W10A: 2-stage registered violation delivery (s3_q -> vio_req_q) matching lp_rawq pure-FF vio_req_q output
+    bool vpend = false;
     for (int k = 0; k < STA; k++) {
-      if (!has_oldest[k]) continue;
-      out.lsu2exe.vio_req[k].valid = 1;
-      out.lsu2exe.vio_req[k].rob_idx = old_rob_idx[k];
-      out.lsu2exe.vio_req[k].rob_flag = old_rob_flag[k];
+      const auto &pv = pcur.vio_s1[k];
+      out.lsu2exe.vio_req[k] = pv;
+      if (pv.valid && !in.rob_bcast->flush &&
+          !(in.dec_bcast->mispred && is_younger_rob(pv.rob_idx, pv.rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
+        vpend = true;
+      }
+      if (has_oldest[k]) {
+        pnxt.vio_s1[k].valid = 1;
+        pnxt.vio_s1[k].rob_idx = old_rob_idx[k];
+        pnxt.vio_s1[k].rob_flag = old_rob_flag[k];
+      }
     }
+    pnxt.vio_pending = vpend ? 1 : 0;
   }
   bool busy[LD] = {};
   for (int p = 0; p < LD; p++) {  // 1. the completions registered in L3 own their load port

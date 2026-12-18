@@ -259,6 +259,8 @@ struct LsuPipeState {
   wire<1> sc_req_v = 0;                     // V2: 1-cycle pre-registered pending SC request
   wire<STQ_IDX_WIDTH> sc_req_idx = 0;       // V2: STQ index of pre-registered SC request
   PStaChk sta_chk[STA];                     // EXP-077: 1-cycle registered post-DTLB 32-bit PA violation check
+  LsuVioReq vio_s1[STA] = {};               // W10A: stage-1 registered RawQueue violation (matches lp_rawq s3_q)
+  wire<1> vio_pending = 0;                  // W10A: stage-2 pure-FF violation pending (matches lp_rawq |vio_req_q)
   PLdMeta ldmeta[LDQ_SIZE];                 // Dispatch-to-AGU load metadata[64]
   PRawEnt rawq[LSU_RAWQ_SIZE];              // Decoupled RAW violation check queue[64]
 };

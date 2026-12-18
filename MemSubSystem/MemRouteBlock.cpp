@@ -66,6 +66,11 @@ void MemRouteBlock::init() {
   ic_dirty_snoop_ = false;
   ic_enter_wait_wb_ = false;
   ic_wb_done_ = false;
+  ptw_event_valid_d_ = false;
+  ptw_event_data_d_ = 0;
+  ptw_event_addr_d_ = 0;
+  ptw_event_req_id_d_ = 0;
+  ptw_wakeup_walk_d_ = false;
 }
 void MemRouteBlock::comb_response() {
   const Regs &q = q_;
@@ -73,8 +78,19 @@ void MemRouteBlock::comb_response() {
   out.icache_resp->resp_valid = out.icache_resp->resp_retry = out.icache_resp->resp_miss = false;
   out.icache_resp->resp_l2_stale = false;
   out.lsu_resp->clear_valid();
-  out.ptw_events->valid = false;
-  out.wakeup->walk = false;
+  // Pure-FF registered PTW event & wakeup outputs (1-cycle cut on dcache/l2 -> mem_route -> ptw)
+  out.ptw_events->valid = q.ptw_event_valid_q;
+  out.ptw_events->owner = Owner::PTW_WALK;
+  out.ptw_events->data = q.ptw_event_data_q;
+  out.ptw_events->replay = 0;
+  out.ptw_events->req_addr = q.ptw_event_addr_q;
+  out.ptw_events->req_id = q.ptw_event_req_id_q;
+  out.wakeup->walk = q.ptw_wakeup_walk_q;
+  ptw_event_valid_d_ = false;
+  ptw_event_data_d_ = 0;
+  ptw_event_addr_d_ = 0;
+  ptw_event_req_id_d_ = 0;
+  ptw_wakeup_walk_d_ = false;
   wait_walk_ = -1;
   ptw_l2_acc_ = false;
   ptw_l2_done_ = false;
@@ -149,15 +165,13 @@ void MemRouteBlock::comb_response() {
         // Instruction data is committed functional memory: uncommitted ROB stores have not reached DCache yet.
         out.icache_resp->resp_data = tbhook::mem_read_committed(q.issued_tags.req_addr);
       } else {
-        out.ptw_events->valid = true;
-        out.ptw_events->owner = owner;
+        ptw_event_valid_d_ = true;
         // Page table entries are architectural (committed) memory: uncommitted ROB stores have not reached DCache yet.
-        out.ptw_events->data = tbhook::mem_read_committed(q.issued_tags.req_addr);
+        ptw_event_data_d_ = tbhook::mem_read_committed(q.issued_tags.req_addr);
         // an Sv39 PTE is 8 bytes (aligned): the second word is in the same line
-        out.ptw_events->data |= static_cast<uint64_t>(tbhook::mem_read_committed(q.issued_tags.req_addr + 4)) << 32;
-        out.ptw_events->replay = 0;
-        out.ptw_events->req_addr = q.issued_tags.req_addr;
-        out.ptw_events->req_id = q.issued_tags.req_id;
+        ptw_event_data_d_ |= static_cast<uint64_t>(tbhook::mem_read_committed(q.issued_tags.req_addr + 4)) << 32;
+        ptw_event_addr_d_ = q.issued_tags.req_addr;
+        ptw_event_req_id_d_ = q.issued_tags.req_id;
       }
     } else if (replay == ReplayType::CONFLICT) {
       const bool resp_retry = in.dcache_resp->resp_ports.load_resps[LSU_LDU_COUNT - 1].retry;
@@ -200,7 +214,7 @@ void MemRouteBlock::comb_response() {
             }
           } else {
             // MSHR/fill coherence collision: retry PTW after fill & discard speculative parallel L2 read
-            out.wakeup->walk = true;
+            ptw_wakeup_walk_d_ = true;
             if (ptw_l2_enable_ && q.ptw_l2_busy) {
               ptw_l2_mark_discard_ = true;
             }
@@ -212,7 +226,7 @@ void MemRouteBlock::comb_response() {
       out.icache_resp->resp_valid = (owner == Owner::ICACHE);
       out.icache_resp->resp_miss = (owner == Owner::ICACHE);
       if (in.dcache_resp->mshr_fill) {
-        out.wakeup->walk = (owner == Owner::PTW_WALK);
+        ptw_wakeup_walk_d_ |= (owner == Owner::PTW_WALK);
       } else {
         wait_walk_ = (owner == Owner::PTW_WALK);   // the walker waits for the fill (seq)
       }
@@ -248,13 +262,11 @@ void MemRouteBlock::comb_response() {
       } else if (!q.probe_active && !q.ptw_wait_wb) {
         // 4-color L1D coherence probe finished with 4-color miss & no dirty-evict race: deliver fresh L2 PTE!
         ptw_l2_done_ = true;
-        out.ptw_events->valid = true;
-        out.ptw_events->owner = Owner::PTW_WALK;
-        out.ptw_events->data = tbhook::mem_read_committed(q.ptw_l2_addr);
-        out.ptw_events->data |= static_cast<uint64_t>(tbhook::mem_read_committed(q.ptw_l2_addr + 4)) << 32;
-        out.ptw_events->replay = 0;
-        out.ptw_events->req_addr = q.ptw_l2_addr;
-        out.ptw_events->req_id = q.ptw_l2_req_id;
+        ptw_event_valid_d_ = true;
+        ptw_event_data_d_ = tbhook::mem_read_committed(q.ptw_l2_addr);
+        ptw_event_data_d_ |= static_cast<uint64_t>(tbhook::mem_read_committed(q.ptw_l2_addr + 4)) << 32;
+        ptw_event_addr_d_ = q.ptw_l2_addr;
+        ptw_event_req_id_d_ = q.ptw_l2_req_id;
       }
     }
     if (!discard_now && !ptw_l2_done_ && !ptw_l2_cancel_ && !ptw_l2_drop_stale_ &&
@@ -265,7 +277,7 @@ void MemRouteBlock::comb_response() {
     }
   }
   if (in.dcache_resp->mshr_fill) {
-    out.wakeup->walk |= q.ptw_wait.walk;
+    ptw_wakeup_walk_d_ |= (q.ptw_wait.walk != 0);
   }
 }
 
@@ -331,7 +343,7 @@ void MemRouteBlock::comb_request() {
     req_step_ = 0;
     req_id_used_ = q.next_req_id;
   } else if (in.ptw_walk_req->valid && q.issued_tags.owner != Owner::PTW_WALK &&
-             !(ptw_l2_enable_ && q.ptw_l2_busy)) {
+             !(ptw_l2_enable_ && q.ptw_l2_busy) && !q.ptw_wakeup_walk_q && !q.ptw_event_valid_q) {
     ptw_owner = Owner::PTW_WALK;
     ptw_addr = in.ptw_walk_req->addr;
     req_c0_ = static_cast<uint8_t>((ptw_addr >> 12) & 3u);
@@ -529,5 +541,10 @@ void MemRouteBlock::seq() {
       if (ptw_l2_mark_discard_) q_.ptw_l2_discard = true;
     }
   }
+  q_.ptw_event_valid_q = ptw_event_valid_d_;
+  q_.ptw_event_data_q = ptw_event_data_d_;
+  q_.ptw_event_addr_q = ptw_event_addr_d_;
+  q_.ptw_event_req_id_q = ptw_event_req_id_d_;
+  q_.ptw_wakeup_walk_q = ptw_wakeup_walk_d_;
   q_.next_req_id = req_id;
 }

@@ -162,6 +162,7 @@ void Rob::commit() {
 
   const bool mispred = in.dec_bcast->mispred;
   const bool ren_walking = static_cast<bool>(in.ren2rob->walking);
+  const bool vio_pend = static_cast<bool>(in.lsu2rob->vio_pending);
   const bool intr = csr_state().interrupt_req();
   const uint8_t cur_priv = static_cast<uint8_t>(csr_state().status.privilege);
   const xlen_t cur_mstatus = csr_state().status.mstatus;
@@ -174,6 +175,8 @@ void Rob::commit() {
     h_priv_ill = rob_is_priv_illegal(h, cur_priv, cur_mstatus);
     if (intr) {
       single = true;  // the interrupt is taken on the head instruction (it retires with it)
+    } else if (vio_pend) {
+      // W10A: pause commit 1 cycle while registered vio_req_q marks flush_self in ROB
     } else if (h_alone) {
       single = (h.flush_self || rob_is_complete(h)) && !(rob_is_fence(h) && in.lsu2rob->committed_store_pending) &&
                !((h.illegal_inst || h_priv_ill) && !q.head_inst_valid);

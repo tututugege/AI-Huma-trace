@@ -556,10 +556,12 @@ struct LsuRobIO {
     std::bitset<ROB_NUM> miss_mask;
   } tma;
   wire<1> committed_store_pending;
+  wire<1> vio_pending;  // W10A: pure-FF mirror of |vio_req_q[*].valid (1c commit guard so flush_self latches first)
 
   LsuRobIO() {
     tma.miss_mask.reset();
     committed_store_pending = 0;
+    vio_pending = 0;
   }
 };
 
