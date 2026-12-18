@@ -17,7 +17,7 @@ namespace bpuf {
 
 // Fixed geometry (BTB-X btbx_8k_u256_opt; sourced from config.h)
 constexpr int FTB_SLOTS     = 4;
-constexpr int FTB_S0_N      = BPU_FTB0_SETS * BPU_FTB0_WAYS;  // 64 sets x 4 ways = 256 FF uFTB (106b + 1b valid)
+constexpr int FTB_S0_N      = BPU_FTB0_SETS * BPU_FTB0_WAYS;  // 32 sets x 8 ways = 256 Compact 2-Slot FF uFTB
 constexpr int FTB_S0_W      = BPU_FTB0_WAYS;
 constexpr int FTB_S0_TAGB   = BPU_FTB0_TAGB;
 constexpr int FTB_S0_TGTB   = BPU_FTB0_TGTB;
@@ -258,15 +258,17 @@ struct PlruArray {
   }
 };
 
-// Set-associative FTB table (used for S0 uFTB FF and S1/S2 Main FTB 2-Bank 1RW)
+// Set-associative FTB table (used for S0 uFTB FF and S1/S2 Main FTB 4-Bank 1RW)
 struct FtbTab {
   int N = 0, W = 1, S = 1, set_bits = 0, tag_bits = 14, tgt_bits = 0;
   std::vector<FtbEnt> e;
   PlruArray plru;
+  std::vector<uint8_t> rrpv;
   FtbWrBypass wrb;
 
   struct LookupMeta {
     bool hit = false;
+    uint32_t set = 0;
     uint8_t way = 0;
     FtbEnt ent{};
   };
@@ -278,6 +280,7 @@ struct FtbTab {
     tgt_bits = tgtb;
     e.assign(static_cast<size_t>(S) * W, FtbEnt{});
     plru.init(S, W);
+    rrpv.assign(static_cast<size_t>(S) * W, 3);
     wrb.reset();
   }
 
@@ -304,12 +307,13 @@ struct FtbTab {
       if (!en.valid && inv_w < 0) inv_w = w;
       if (en.valid && en.tag == t) {
         out = en;
-        if (meta_out) { meta_out->hit = true; meta_out->way = static_cast<uint8_t>(w); meta_out->ent = en; }
+        if (meta_out) { meta_out->hit = true; meta_out->set = s; meta_out->way = static_cast<uint8_t>(w); meta_out->ent = en; }
         return true;
       }
     }
     if (meta_out) {
       meta_out->hit = false;
+      meta_out->set = s;
       meta_out->way = (inv_w >= 0) ? static_cast<uint8_t>(inv_w) : plru.victim(s);
       meta_out->ent = FtbEnt{};
     }
@@ -933,6 +937,8 @@ struct BpuFtb {
 
   struct S0AftbInfo {
     bool uftb_hit = false;
+    uint32_t uftb_set = 0;
+    uint8_t uftb_way = 0;
     bool aftb_hit = false;
     bool aftb_used = false;
     uint8_t aftb_way = 0;
@@ -949,14 +955,20 @@ struct BpuFtb {
     g.next = bnd;
     S0AftbInfo info{};
     FtbEnt u_ent{}, a_ent{};
-    info.uftb_hit = ftb0_.lookup(base, u_ent);
+    FtbTab::LookupMeta u_meta{};
+    info.uftb_hit = ftb0_.lookup(base, u_ent, &u_meta);
+    if (info.uftb_hit) {
+      info.uftb_set = u_meta.set;
+      info.uftb_way = u_meta.way;
+    }
     if (ah_src && ah_src->valid) {
       info.aftb_hit = aftb_.match_set(base, ah_src->aftb_set, a_ent, info.aftb_way, info.aftb_inv_v, info.aftb_inv_way);
     }
+    // AFTB_PRIO=1: full 4-slot AFTB wins over Compact 2-Slot uFTB whenever AFTB hits
     bool have = false;
     FtbEnt ent{};
-    if (info.uftb_hit) { have = true; ent = u_ent; }
-    else if (info.aftb_hit) { have = true; ent = a_ent; info.aftb_used = true; }
+    if (info.aftb_hit) { have = true; ent = a_ent; info.aftb_used = true; }
+    else if (info.uftb_hit) { have = true; ent = u_ent; }
     if (info_out) *info_out = info;
     if (!have) return g;
     g.hit = true;
@@ -1199,39 +1211,121 @@ struct BpuFtb {
     return true;
   }
 
-  // FastWarm direct uFTB mirror (cycle-accurate execution uses W0/C0 pre-decoded uftb_step in BPU_pipe.h)
-  void mirror_ent_to_ftb0(pc_t base, const FtbEnt &main_ent, bool has_taken) {
-    FtbEnt u{};
-    u.tag = ftb0_.tag(base);
-    bool any_v = false, has_off0 = false;
-    for (int k = 0; k < FTB_SLOTS; k++) {
-      if (!main_ent.s[k].valid) continue;
-      u.s[k] = main_ent.s[k];
-      if (u.s[k].offset == 0) has_off0 = true;
-      any_v = true;
+  // Compact 2-Slot uFTB payload builder (retains original slot index k for exact Skew-TAGE alignment,
+  // stores 1-bit bias = ctr>=2 normalized as ctr in {0, 2} to match bpu_uftb.sv bit-for-bit!)
+  static bool build_uftb_ent(const FtbEnt &src, uint16_t tag, const FtbEnt *existing,
+                             bool pref_v, uint8_t pref_off, bool has_taken,
+                             FtbEnt &dst, bool &skip_write) {
+    dst = FtbEnt{};
+    dst.valid = true;
+    dst.tag = tag;
+    skip_write = false;
+    auto copy_slot_bias = [&](int k) {
+      dst.s[k] = src.s[k];
+      dst.s[k].ctr = (src.s[k].ctr >= 2) ? 2 : 0;
+    };
+    auto pick_best = [&](int exclude_k, bool prefer_existing) -> int {
+      if (prefer_existing && existing && existing->valid) {
+        int best = -1, best_score = -1;
+        for (int k = 0; k < FTB_SLOTS; k++) {
+          if (k == exclude_k || !existing->s[k].valid || !src.s[k].valid) continue;
+          const int sc = (src.s[k].type != BR_DIRECT ? 100 : int(src.s[k].ctr) * 16) + (15 - int(src.s[k].offset));
+          if (sc > best_score) { best_score = sc; best = k; }
+        }
+        if (best >= 0) return best;
+      }
+      int best = -1, best_score = -1;
+      for (int k = 0; k < FTB_SLOTS; k++) {
+        if (k == exclude_k || !src.s[k].valid) continue;
+        const int sc = (src.s[k].type != BR_DIRECT ? 100 : int(src.s[k].ctr) * 16) + (15 - int(src.s[k].offset));
+        if (sc > best_score) { best_score = sc; best = k; }
+      }
+      return best;
+    };
+    if (!has_taken) {
+      if (!existing || !existing->valid) return false;
+      // Only refresh if pref_off matches a slot currently kept in uFTB; never clobber a taken slot with a NT branch!
+      bool match_existing = !pref_v;
+      if (pref_v) {
+        for (int k = 0; k < FTB_SLOTS; k++) {
+          if (existing->s[k].valid && existing->s[k].offset == pref_off) { match_existing = true; break; }
+        }
+      }
+      if (!match_existing) {
+        skip_write = true;
+        return false;
+      }
+      bool any_v = false, has_off0 = false;
+      int cnt = 0;
+      for (int k = 0; k < FTB_SLOTS; k++) {
+        if (existing->s[k].valid && src.s[k].valid && cnt < 2) {
+          copy_slot_bias(k);
+          if (dst.s[k].offset == 0) has_off0 = true;
+          any_v = true;
+          cnt++;
+        }
+      }
+      dst.carried = has_off0 && src.carried;
+      return any_v;
     }
-    u.carried = has_off0 && main_ent.carried;
+    int k1 = -1;
+    if (pref_v) {
+      for (int k = 0; k < FTB_SLOTS; k++) {
+        if (src.s[k].valid && src.s[k].offset == pref_off) { k1 = k; break; }
+      }
+    }
+    if (k1 < 0) k1 = pick_best(-1, false);
+    if (k1 < 0) return false;
+    copy_slot_bias(k1);
+    bool has_off0 = (dst.s[k1].offset == 0);
+    const int k2 = pick_best(k1, true);
+    if (k2 >= 0) {
+      copy_slot_bias(k2);
+      if (dst.s[k2].offset == 0) has_off0 = true;
+    }
+    dst.carried = has_off0 && src.carried;
+    return true;
+  }
+
+  // FastWarm direct uFTB mirror (cycle-accurate execution uses W0/C0 pre-decoded uftb_step in BPU_pipe.h)
+  void mirror_ent_to_ftb0(pc_t base, const FtbEnt &main_ent, bool has_taken,
+                          bool pref_v = false, uint8_t pref_off = 0) {
     const uint32_t s = ftb0_.index(base);
-    const uint16_t tg = u.tag;
+    const uint16_t tg = ftb0_.tag(base);
     int hit = -1;
     for (int w = 0; w < ftb0_.W; w++) {
       if (ftb0_.e[s * ftb0_.W + w].valid && ftb0_.e[s * ftb0_.W + w].tag == tg) { hit = w; break; }
     }
+    FtbEnt u{};
+    bool skip_wr = false;
+    const FtbEnt *ex = (hit >= 0) ? &ftb0_.e[s * ftb0_.W + hit] : nullptr;
+    const bool any_v = build_uftb_ent(main_ent, tg, ex, pref_v, pref_off, has_taken, u, skip_wr);
+    if (skip_wr) return;
     if (hit >= 0) {
       if (any_v) {
         u.valid = true;
         ftb0_.e[s * ftb0_.W + hit] = u;
-        ftb0_.touch_lru(s, hit);
+        ftb0_.rrpv[s * ftb0_.W + hit] = 0;
       } else {
         ftb0_.e[s * ftb0_.W + hit].valid = false;
       }
     } else if (has_taken && any_v) {
       int vic = -1;
       for (int w = 0; w < ftb0_.W; w++) if (!ftb0_.e[s * ftb0_.W + w].valid) { vic = w; break; }
-      if (vic < 0) vic = ftb0_.plru.victim(s);
+      if (vic < 0) {
+        uint8_t max_r = 0;
+        for (int w = 0; w < ftb0_.W; w++) max_r = std::max(max_r, ftb0_.rrpv[s * ftb0_.W + w]);
+        const uint8_t delta = static_cast<uint8_t>(3u - max_r);
+        for (int w = 0; w < ftb0_.W; w++) {
+          uint8_t r = static_cast<uint8_t>(ftb0_.rrpv[s * ftb0_.W + w] + delta);
+          ftb0_.rrpv[s * ftb0_.W + w] = r;
+          if (vic < 0 && r >= 3) vic = w;
+        }
+        if (vic < 0) vic = 0;
+      }
       u.valid = true;
       ftb0_.e[s * ftb0_.W + vic] = u;
-      ftb0_.touch_lru(s, vic);
+      ftb0_.rrpv[s * ftb0_.W + vic] = 0;
     }
   }
 
@@ -1393,8 +1487,15 @@ struct BpuFtb {
       else { ftb1_.touch_lru(s, hit); main_ent = &en; }
     }
     bool any_taken = false;
-    for (int i = 0; i < ev.nbr; i++) if (ev.br[i].actual_dir) any_taken = true;
-    if (main_ent) mirror_ent_to_ftb0(ev.start, *main_ent, any_taken);
+    bool pref_v = false;
+    uint8_t pref_off = 0;
+    for (int i = 0; i < ev.nbr; i++) {
+      if (ev.br[i].actual_dir) {
+        any_taken = true;
+        if (!pref_v) { pref_v = true; pref_off = ev.br[i].offset; }
+      }
+    }
+    if (main_ent) mirror_ent_to_ftb0(ev.start, *main_ent, any_taken, pref_v, pref_off);
     if (main_ent && ev.ah_v && ev.nbr > 0) {
       const FtbBlkIdx aix = make_ahead_index(ev.ah_key_base, ev.start, ev.ah_key_ex_fh, ev.ex_fh);
       const ExTageIdx aex = make_ahead_ex_tage_index(ev.ah_key_base, ev.start, ev.ah_key_ex_fh, ah_ex_tage_.S, ev.ex_fh);

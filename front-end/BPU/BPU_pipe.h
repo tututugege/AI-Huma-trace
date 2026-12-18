@@ -294,8 +294,19 @@ class BpuPipe {
       pc_t base = 0;
       FtbEnt ent{};
       bool has_taken = false;
+      bool is_fastfill = false;
+      bool is_ah_cold = false;
+      uint8_t pref_off = 0;
     } uftb_wr_q{};
-    // W0/C0 pre-decoded uFTB write & clear pipeline registers (matches bpu_uftb.sv btbx_u256_opt bit-for-bit)
+    // 1-cycle delayed S0->S1 uFTB read-hit touch register for EXCL3 2-bit SRRIP (0 S0 critical path!)
+    struct UftbRdPipe {
+      bool valid = false;
+      bool ah_cold = false;
+      bool aftb_hit = false;
+      uint32_t set = 0;
+      uint8_t way = 0;
+    } uftb_rd_q{};
+    // W0/C0 pre-decoded Compact 2-Slot uFTB write & clear pipeline registers (matches bpu_uftb.sv bit-for-bit)
     struct UftbClrPipe {
       bool valid = false;
       pc_t base = 0;
@@ -304,15 +315,16 @@ class BpuPipe {
     struct UftbW1Pipe {
       bool fire = false;
       uint32_t set = 0;
-      uint8_t woh = 0;
+      uint8_t way = 0;
       uint16_t tag = 0;
       FtbEnt ent{};
-      uint8_t plru = 0;
+      uint8_t ins_rrpv = 0;
+      uint8_t rrpv_age_delta = 0;
     } uftb_w1_q{};
     struct UftbC1Pipe {
       bool fire = false;
       uint32_t set = 0;
-      uint8_t woh = 0;
+      uint8_t way = 0;
       uint8_t smask = 0;
       bool kill_way = false;
       bool kill_car = false;
@@ -344,7 +356,12 @@ class BpuPipe {
     bool st_eval = false, st_s3_ovr = false, st_s2_ovr = false;
     bool st_bt_flip = false, st_sc_flip = false, st_loop_flip = false;
     bool st_s0_issued = false, st_s0_ah_v = false, st_s0_ah_cold = false;
-    bool st_s0_uftb_hit = false, st_s0_aftb_hit = false, st_s0_aftb_only = false, st_s0_both_miss = false;
+    bool st_s0_uftb_hit = false, st_s0_ah_cold_uhit = false, st_s0_aftb_hit = false, st_s0_aftb_only = false, st_s0_both_miss = false;
+    bool uftb_rd_hit = false;
+    bool uftb_rd_ah_cold = false;
+    bool uftb_rd_aftb_hit = false;
+    uint32_t uftb_rd_set = 0;
+    uint8_t uftb_rd_way = 0;
     bool st_s0_aftb_false_hit = false;
     bool st_s1_ovr = false, st_s2_ovr_miss = false, st_s2_ovr_hit = false;
     bool st_aftb_wr_done = false, st_aftb_wr_conflict = false;
@@ -360,6 +377,8 @@ class BpuPipe {
     bool do_clr_ftb0 = false;
     pc_t clr_ftb0_base = 0, clr_ftb0_pc = 0;
     bool do_fast_ftb0 = false;
+    bool fast_ftb0_ah_cold = false;
+    uint8_t fast_ftb0_pref_off = 0;
     pc_t fast_ftb0_base = 0;
     FtbEnt fast_ftb0_ent{};
     bool do_clr_wr = false;
@@ -395,7 +414,12 @@ class BpuPipe {
       st_eval = st_s3_ovr = st_s2_ovr = false;
       st_bt_flip = st_sc_flip = st_loop_flip = false;
       st_s0_issued = st_s0_ah_v = st_s0_ah_cold = false;
-      st_s0_uftb_hit = st_s0_aftb_hit = st_s0_aftb_only = st_s0_both_miss = false;
+      st_s0_uftb_hit = st_s0_ah_cold_uhit = st_s0_aftb_hit = st_s0_aftb_only = st_s0_both_miss = false;
+      uftb_rd_hit = false;
+      uftb_rd_ah_cold = false;
+      uftb_rd_aftb_hit = false;
+      uftb_rd_set = 0;
+      uftb_rd_way = 0;
       st_s0_aftb_false_hit = false;
       st_s1_ovr = st_s2_ovr_miss = st_s2_ovr_hit = false;
       st_aftb_wr_done = st_aftb_wr_conflict = false;
@@ -405,6 +429,8 @@ class BpuPipe {
       do_ftb1_wr = false;
       next_ftb1_wb = FtbWrBuf{};
       do_clr_ftb0 = do_fast_ftb0 = do_clr_wr = do_clr_rd = false;
+      fast_ftb0_ah_cold = false;
+      fast_ftb0_pref_off = 0;
       next_clr_t1_v = false;
       next_clr_pend_v = false;
       next_train_pipe = TrainPipeEnt{};
@@ -600,7 +626,7 @@ class BpuPipe {
     uint64_t bt_wb_enq = 0, bt_wb_drop = 0, bt_wb_wr = 0;
     uint64_t s0_idle = 0, s0_busy = 0;
     uint64_t s0_issued = 0, s0_ah_v = 0, s0_ah_cold = 0;
-    uint64_t s0_uftb_hit = 0, s0_aftb_hit = 0, s0_aftb_only = 0, s0_both_miss = 0;
+    uint64_t s0_uftb_hit = 0, s0_ah_cold_uhit = 0, s0_aftb_hit = 0, s0_aftb_only = 0, s0_both_miss = 0;
     uint64_t s0_aftb_false_hit = 0;
     uint64_t s1_ovr = 0, s2_ovr_miss = 0, s2_ovr_hit = 0;
     uint64_t aftb_wr_enq = 0, aftb_wr_done = 0, aftb_wr_conflict = 0, aftb_wr_drop = 0;
@@ -739,6 +765,12 @@ class BpuPipe {
       t.st_s0_ah_v = b.ah_v;
       t.st_s0_ah_cold = !b.ah_v;
       t.st_s0_uftb_hit = ainfo.uftb_hit;
+      t.st_s0_ah_cold_uhit = !b.ah_v && ainfo.uftb_hit;
+      t.uftb_rd_hit = ainfo.uftb_hit;
+      t.uftb_rd_ah_cold = !b.ah_v;
+      t.uftb_rd_aftb_hit = ainfo.aftb_hit;
+      t.uftb_rd_set = ainfo.uftb_set;
+      t.uftb_rd_way = ainfo.uftb_way;
       t.st_s0_aftb_hit = ainfo.aftb_hit;
       t.st_s0_aftb_only = !ainfo.uftb_hit && ainfo.aftb_hit;
       t.st_s0_both_miss = !b.g.hit;
@@ -786,6 +818,8 @@ class BpuPipe {
       t.rec.ck = d.blk->ck; t.rec.base = d.blk->base; t.rec.id = seq0; t.rec.epoch = epoch0; t.rec.valid = true;
       if (d.s2_meta.ftb.hit && !d.blk->s0_g_hit && d.out.taken) {
         t.do_fast_ftb0 = true;
+        t.fast_ftb0_ah_cold = !d.blk->ah_v;
+        t.fast_ftb0_pref_off = d.out.slot;
         t.fast_ftb0_base = d.blk->base;
         t.fast_ftb0_ent = d.s2_meta.ftb.ent;
       }
@@ -920,6 +954,8 @@ class BpuPipe {
       std::memcpy(n.ah_pipe.key_ex_fh, ob.ck.ex_fh, sizeof n.ah_pipe.key_ex_fh);
       if (d.sc_patch && s3_blk.ftb_hit && !ob.s0_g_hit && d.ovr_out.taken && !s3_blk.s2_out_taken) {
         t.do_fast_ftb0 = true;
+        t.fast_ftb0_ah_cold = !ob.ah_v;
+        t.fast_ftb0_pref_off = d.ovr_out.slot;
         t.fast_ftb0_base = ob.base;
         t.fast_ftb0_ent = s3_blk.ftb_ent;
       }
@@ -1220,6 +1256,7 @@ class BpuPipe {
     if (t.st_s0_ah_v) sd.s0_ah_v++;
     if (t.st_s0_ah_cold) sd.s0_ah_cold++;
     if (t.st_s0_uftb_hit) sd.s0_uftb_hit++;
+    if (t.st_s0_ah_cold_uhit) sd.s0_ah_cold_uhit++;
     if (t.st_s0_aftb_hit) sd.s0_aftb_hit++;
     if (t.st_s0_aftb_only) sd.s0_aftb_only++;
     if (t.st_s0_both_miss) sd.s0_both_miss++;
@@ -1236,93 +1273,155 @@ class BpuPipe {
       st_.clr_t1_base = t.clr_rd_base;
       st_.clr_t1_pc = t.clr_rd_pc;
     }
-    // ---- uFTB W0/C0 pre-decode -> W1/C1 apply ----
+    // ---- Compact 2-Slot uFTB (32x8w) W0/C0 pre-decode -> W1/C1/RD apply (EXCL3 4-tier 2b-SRRIP) ----
+    auto apply_rd_rrpv = [](uint8_t cur_r, bool ah_cold, bool aftb_hit) -> uint8_t {
+      // 4-tier 2b-RRPV: 0=ah_cold VIP, 1=AFTB-miss VIP, 2=fresh FF, 3=redundant AFTB-hit victim
+      if (ah_cold) return 0;
+      if (!aftb_hit) return (cur_r == 0) ? 0 : 1;
+      return (cur_r == 0) ? 0 : 3; // protect dual-use ah_cold(0), demote redundant non-cold to victim(3)
+    };
     State::UftbW1Pipe w1_d{};
     {
       const uint32_t wr_s = ftb_.ftb0_.index(st_.uftb_wr_q.base);
       const uint16_t wr_tg = ftb_.ftb0_.tag(st_.uftb_wr_q.base);
       bool v_cur[FTB_S0_W];
       uint16_t t_cur[FTB_S0_W];
+      uint8_t r_cur[FTB_S0_W];
       for (int w = 0; w < FTB_S0_W; w++) {
         v_cur[w] = ftb_.ftb0_.e[wr_s * FTB_S0_W + w].valid;
         t_cur[w] = ftb_.ftb0_.e[wr_s * FTB_S0_W + w].tag;
+        r_cur[w] = ftb_.ftb0_.rrpv[wr_s * FTB_S0_W + w];
       }
-      uint8_t pb = ftb_.ftb0_.plru.bits[wr_s];
       if (st_.uftb_c1_q.fire && st_.uftb_c1_q.kill_way && st_.uftb_c1_q.set == wr_s) {
-        for (int w = 0; w < FTB_S0_W; w++) if ((st_.uftb_c1_q.woh >> w) & 1u) v_cur[w] = false;
+        v_cur[st_.uftb_c1_q.way] = false;
+      }
+      if (st_.uftb_rd_q.valid && st_.uftb_rd_q.set == wr_s) {
+        r_cur[st_.uftb_rd_q.way] = apply_rd_rrpv(r_cur[st_.uftb_rd_q.way], st_.uftb_rd_q.ah_cold, st_.uftb_rd_q.aftb_hit);
       }
       if (st_.uftb_w1_q.fire && st_.uftb_w1_q.set == wr_s) {
-        for (int w = 0; w < FTB_S0_W; w++) {
-          if ((st_.uftb_w1_q.woh >> w) & 1u) { v_cur[w] = true; t_cur[w] = st_.uftb_w1_q.tag; }
+        v_cur[st_.uftb_w1_q.way] = true;
+        t_cur[st_.uftb_w1_q.way] = st_.uftb_w1_q.tag;
+        if (st_.uftb_w1_q.rrpv_age_delta > 0) {
+          for (int w = 0; w < FTB_S0_W; w++) {
+            r_cur[w] = static_cast<uint8_t>(std::min<int>(3, int(r_cur[w]) + int(st_.uftb_w1_q.rrpv_age_delta)));
+          }
         }
-        pb = st_.uftb_w1_q.plru;
+        r_cur[st_.uftb_w1_q.way] = st_.uftb_w1_q.ins_rrpv;
       }
-      const uint8_t vic = ((pb & 1u) == 0) ? ((pb & 2u) ? 1u : 0u) : ((pb & 4u) ? 3u : 2u);
       bool hit_f = false, inv_f = false;
-      uint8_t sel_w = vic;
+      uint8_t sel_w = 0;
+      uint8_t age_delta = 0;
       for (int w = 0; w < FTB_S0_W; w++) if (!inv_f && !v_cur[w]) { inv_f = true; sel_w = static_cast<uint8_t>(w); }
       for (int w = 0; w < FTB_S0_W; w++) if (!hit_f && v_cur[w] && t_cur[w] == wr_tg) { hit_f = true; sel_w = static_cast<uint8_t>(w); }
-      bool any_v = false, has_off0 = false;
-      FtbEnt u{};
-      u.valid = true;
-      u.tag = wr_tg;
-      for (int k = 0; k < FTB_SLOTS; k++) {
-        if (st_.uftb_wr_q.ent.s[k].valid) {
-          u.s[k] = st_.uftb_wr_q.ent.s[k];
-          if (u.s[k].offset == 0) has_off0 = true;
-          any_v = true;
+
+      const bool is_cold_prio = st_.uftb_wr_q.is_ah_cold;
+      const uint8_t base_ins_rrpv = is_cold_prio ? 0u : 2u;
+      uint8_t new_rrpv = base_ins_rrpv;
+
+      if (!hit_f && !inv_f) {
+        uint8_t max_r = 0;
+        for (int w = 0; w < FTB_S0_W; w++) if (r_cur[w] > max_r) max_r = r_cur[w];
+        age_delta = static_cast<uint8_t>(3u - max_r);
+        for (int w = 0; w < FTB_S0_W; w++) {
+          if (r_cur[w] + age_delta >= 3) { sel_w = static_cast<uint8_t>(w); break; }
+        }
+      } else if (hit_f) {
+        if (!is_cold_prio && !st_.uftb_wr_q.is_fastfill) {
+          // Steady-state commit hit updates payload in-place without promoting RRPV
+          new_rrpv = r_cur[sel_w];
+        } else {
+          new_rrpv = st_.uftb_wr_q.has_taken ? std::min<uint8_t>(r_cur[sel_w], base_ins_rrpv) : r_cur[sel_w];
         }
       }
-      u.carried = has_off0 && st_.uftb_wr_q.ent.carried;
-      w1_d.fire = st_.uftb_wr_q.valid && any_v && (hit_f || st_.uftb_wr_q.has_taken);
+
+      FtbEnt ex_buf{};
+      const FtbEnt *existing_ptr = nullptr;
+      if (hit_f) {
+        if (st_.uftb_w1_q.fire && st_.uftb_w1_q.set == wr_s && st_.uftb_w1_q.way == sel_w) {
+          existing_ptr = &st_.uftb_w1_q.ent;
+        } else {
+          ex_buf = ftb_.ftb0_.e[wr_s * FTB_S0_W + sel_w];
+          if (st_.uftb_c1_q.fire && st_.uftb_c1_q.set == wr_s && st_.uftb_c1_q.way == sel_w) {
+            if (st_.uftb_c1_q.kill_way) ex_buf.valid = false;
+            for (int k = 0; k < FTB_SLOTS; k++) if ((st_.uftb_c1_q.smask >> k) & 1u) ex_buf.s[k].valid = false;
+            if (st_.uftb_c1_q.kill_car) ex_buf.carried = false;
+          }
+          existing_ptr = &ex_buf;
+        }
+      }
+      FtbEnt u{};
+      bool skip_wr = false;
+      const bool any_v = BpuFtb::build_uftb_ent(
+          st_.uftb_wr_q.ent, wr_tg, existing_ptr,
+          true, st_.uftb_wr_q.pref_off, st_.uftb_wr_q.has_taken, u, skip_wr);
+      w1_d.fire = st_.uftb_wr_q.valid && any_v && !skip_wr && (hit_f || st_.uftb_wr_q.has_taken);
       w1_d.set = wr_s;
-      w1_d.woh = static_cast<uint8_t>(1u << sel_w);
+      w1_d.way = sel_w;
       w1_d.tag = wr_tg;
       w1_d.ent = u;
-      uint8_t pn = pb;
-      if (sel_w < 2) { pn |= 1u; if (sel_w == 0) pn |= 2u; else pn &= ~2u; }
-      else           { pn &= ~1u; if (sel_w == 2) pn |= 4u; else pn &= ~4u; }
-      w1_d.plru = pn;
+      w1_d.ins_rrpv = new_rrpv;
+      w1_d.rrpv_age_delta = age_delta;
     }
     State::UftbC1Pipe c1_d{};
     {
       const uint32_t clr_s = ftb_.ftb0_.index(st_.uftb_clr_q.base);
       const uint16_t clr_tg = ftb_.ftb0_.tag(st_.uftb_clr_q.base);
+      auto get_eff_ent = [&](int w) -> FtbEnt {
+        if (st_.uftb_w1_q.fire && st_.uftb_w1_q.set == clr_s && st_.uftb_w1_q.way == w) {
+          return st_.uftb_w1_q.ent;
+        }
+        FtbEnt e = ftb_.ftb0_.e[clr_s * FTB_S0_W + w];
+        if (st_.uftb_c1_q.fire && st_.uftb_c1_q.set == clr_s && st_.uftb_c1_q.way == w) {
+          if (st_.uftb_c1_q.kill_way) e.valid = false;
+          for (int k = 0; k < FTB_SLOTS; k++) if ((st_.uftb_c1_q.smask >> k) & 1u) e.s[k].valid = false;
+          if (st_.uftb_c1_q.kill_car) e.carried = false;
+        }
+        return e;
+      };
       bool clr_f = false;
       uint8_t clr_w = 0;
+      FtbEnt ce{};
       for (int w = 0; w < FTB_S0_W; w++) {
-        const FtbEnt &e = ftb_.ftb0_.e[clr_s * FTB_S0_W + w];
-        if (!clr_f && e.valid && e.tag == clr_tg) { clr_f = true; clr_w = static_cast<uint8_t>(w); }
+        const FtbEnt e = get_eff_ent(w);
+        if (!clr_f && e.valid && e.tag == clr_tg) { clr_f = true; clr_w = static_cast<uint8_t>(w); ce = e; }
       }
-      const FtbEnt &ce = ftb_.ftb0_.e[clr_s * FTB_S0_W + clr_w];
       uint8_t smask = 0;
       bool any_rem = false;
-      for (int k = 0; k < FTB_SLOTS; k++) {
-        if (ce.s[k].valid && ce.s[k].offset == st_.uftb_clr_q.off) smask |= static_cast<uint8_t>(1u << k);
-        else if (ce.s[k].valid) any_rem = true;
+      if (clr_f) {
+        for (int k = 0; k < FTB_SLOTS; k++) {
+          if (ce.s[k].valid && ce.s[k].offset == st_.uftb_clr_q.off) smask |= static_cast<uint8_t>(1u << k);
+          else if (ce.s[k].valid) any_rem = true;
+        }
       }
       c1_d.fire = st_.uftb_clr_q.valid && clr_f && (smask != 0);
       c1_d.set = clr_s;
-      c1_d.woh = static_cast<uint8_t>(1u << clr_w);
+      c1_d.way = clr_w;
       c1_d.smask = smask;
       c1_d.kill_way = !any_rem;
       c1_d.kill_car = !any_rem || (st_.uftb_clr_q.off == 0);
     }
     if (st_.uftb_c1_q.fire) {
-      for (int w = 0; w < FTB_S0_W; w++) {
-        if (((st_.uftb_c1_q.woh >> w) & 1u) == 0) continue;
-        if (st_.uftb_w1_q.fire && st_.uftb_w1_q.set == st_.uftb_c1_q.set && ((st_.uftb_w1_q.woh >> w) & 1u)) continue;
-        FtbEnt &e = ftb_.ftb0_.e[st_.uftb_c1_q.set * FTB_S0_W + w];
+      const uint8_t cw = st_.uftb_c1_q.way;
+      if (!(st_.uftb_w1_q.fire && st_.uftb_w1_q.set == st_.uftb_c1_q.set && st_.uftb_w1_q.way == cw)) {
+        FtbEnt &e = ftb_.ftb0_.e[st_.uftb_c1_q.set * FTB_S0_W + cw];
         if (st_.uftb_c1_q.kill_way) e.valid = false;
         for (int k = 0; k < FTB_SLOTS; k++) if ((st_.uftb_c1_q.smask >> k) & 1u) e.s[k].valid = false;
         if (st_.uftb_c1_q.kill_car) e.carried = false;
       }
     }
+    if (st_.uftb_rd_q.valid) {
+      uint8_t &rv = ftb_.ftb0_.rrpv[st_.uftb_rd_q.set * FTB_S0_W + st_.uftb_rd_q.way];
+      rv = apply_rd_rrpv(rv, st_.uftb_rd_q.ah_cold, st_.uftb_rd_q.aftb_hit);
+    }
     if (st_.uftb_w1_q.fire) {
-      ftb_.ftb0_.plru.bits[st_.uftb_w1_q.set] = st_.uftb_w1_q.plru;
-      for (int w = 0; w < FTB_S0_W; w++) {
-        if ((st_.uftb_w1_q.woh >> w) & 1u) ftb_.ftb0_.e[st_.uftb_w1_q.set * FTB_S0_W + w] = st_.uftb_w1_q.ent;
+      if (st_.uftb_w1_q.rrpv_age_delta > 0) {
+        for (int w = 0; w < FTB_S0_W; w++) {
+          uint8_t &rv = ftb_.ftb0_.rrpv[st_.uftb_w1_q.set * FTB_S0_W + w];
+          rv = static_cast<uint8_t>(std::min<int>(3, int(rv) + int(st_.uftb_w1_q.rrpv_age_delta)));
+        }
       }
+      ftb_.ftb0_.rrpv[st_.uftb_w1_q.set * FTB_S0_W + st_.uftb_w1_q.way] = st_.uftb_w1_q.ins_rrpv;
+      ftb_.ftb0_.e[st_.uftb_w1_q.set * FTB_S0_W + st_.uftb_w1_q.way] = st_.uftb_w1_q.ent;
     }
 
     if (t.cp.valid) ftb_.apply_commit_ftb_meta(t.cp);
@@ -1384,17 +1483,31 @@ class BpuPipe {
     }
     ftb_.ah_ex_tage_.try_rst(t.ah1_ex_tbl_busy);
 
+    st_.uftb_rd_q.valid = t.uftb_rd_hit;
+    st_.uftb_rd_q.ah_cold = t.uftb_rd_ah_cold;
+    st_.uftb_rd_q.aftb_hit = t.uftb_rd_aftb_hit;
+    st_.uftb_rd_q.set = t.uftb_rd_set;
+    st_.uftb_rd_q.way = t.uftb_rd_way;
+
     st_.uftb_w1_q = w1_d;
     st_.uftb_c1_q = c1_d;
-    st_.uftb_wr_q.valid = t.cp.valid || t.do_fast_ftb0;
+    st_.uftb_wr_q = State::UftbWrPipe{};
     if (t.cp.valid) {
+      st_.uftb_wr_q.valid = true;
       st_.uftb_wr_q.base = t.cp.ev.start;
       st_.uftb_wr_q.ent = t.cp.ftb1_ent;
       st_.uftb_wr_q.has_taken = t.cp.ev_has_taken && !t.cp_rc_ah_v;
+      st_.uftb_wr_q.is_fastfill = false;
+      st_.uftb_wr_q.is_ah_cold = !t.cp_rc_ah_v;
+      st_.uftb_wr_q.pref_off = (t.cp.ev.nbr > 0) ? t.cp.ev.br[0].offset : 0;
     } else if (t.do_fast_ftb0) {
+      st_.uftb_wr_q.valid = true;
       st_.uftb_wr_q.base = t.fast_ftb0_base;
       st_.uftb_wr_q.ent = t.fast_ftb0_ent;
       st_.uftb_wr_q.has_taken = true;
+      st_.uftb_wr_q.is_fastfill = true;
+      st_.uftb_wr_q.is_ah_cold = t.fast_ftb0_ah_cold;
+      st_.uftb_wr_q.pref_off = t.fast_ftb0_pref_off;
     }
     st_.uftb_clr_q.valid = false;
     if (t.do_clr_ftb0) {
