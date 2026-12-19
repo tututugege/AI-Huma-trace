@@ -24,23 +24,27 @@ struct FrontRedirect {        // a back-end mispredict / flush: refetch from add
   pc_t rf_pc;
   wire<1> rf_is_rvc;          // the mispredicted branch is a 16-bit instruction
 };
-struct BpuTrain {             // one committing instruction
-  wire<1> valid;
-  pc_t base_pc;
-  wire<1> is_rvc;             // a 16-bit instruction
-  wire<1> pred_dir;
-  wire<1> actual_dir;
-  br_type_t br_type;
-  target_addr_t target;
-  wire<1> alt_pred;
-  pcpn_t pcpn;
-  uint16_t blk_id;
-  wire<1> ftq_is_last;
+struct BpuTrainPkt {          // single needing-train branch/cycle drained from FTQ train_ptr
+  wire<1> valid = false;
+  pc_t base_pc = 0;
+  wire<1> is_rvc = false;     // a 16-bit instruction
+  wire<1> pred_dir = false;
+  wire<1> actual_dir = false;
+  br_type_t br_type = 0;
+  target_addr_t target = 0;
+  uint16_t blk_id = 0;
+};
+struct BpuArchBlk {           // single committed FTQ block/cycle for architectural GHR/RAS update
+  wire<1> taken_valid = false;
+  uint8_t hsym = 0;           // 3-bit history symbol of the block's sole taken branch
+  uint8_t ras_op = 0;         // 0=none, 1=push (CALL/ICALL), 2=pop (RET)
+  target_addr_t ras_val = 0;  // return address (end_pc + ilen) when ras_op == 1
 };
 struct FrontTopIn {
   FrontCtrl ctrl;
   FrontRedirect redirect;
-  BpuTrain train[COMMIT_WIDTH];
+  BpuTrainPkt train;
+  BpuArchBlk arch;
 };
 
 struct FrontTopOut {
@@ -52,7 +56,6 @@ struct FrontTopOut {
   inst_word_t instructions[BACKEND_FETCH_WIDTH];
   wire<1> predict_dir[BACKEND_FETCH_WIDTH];
   fetch_addr_t predict_next_fetch_address;
-  PredMetaT<BACKEND_FETCH_WIDTH> meta;
   wire<1> page_fault_inst[BACKEND_FETCH_WIDTH];
   wire<1> pf_inst_hi[BACKEND_FETCH_WIDTH] = {};
   wire<1> inst_valid[BACKEND_FETCH_WIDTH];
@@ -127,7 +130,6 @@ struct PtabOut {
   wire<1> predict_dir[FETCH_WIDTH];
   fetch_addr_t predict_next_fetch_address;
   pc_t predict_base_pc[FETCH_WIDTH];
-  PredMeta meta;
 };
 
 struct InstFifoEntry {

@@ -140,6 +140,7 @@ void SimCpu::cycle() {
   front.core->ctrl.finish();
   f2b.comb();
   back.pre->comb_accept_front();
+  back.pre->comb_train();
   back.idu->comb_decode();
   mem_subsystem.wb_.comb_axi_to_dcache();
   mem_subsystem.mshr_.comb_axi_to_dcache();
@@ -147,7 +148,6 @@ void SimCpu::cycle() {
   mem_subsystem.mem_route_block.comb_response();
   back.lsu->comb_outputs();
   back.rob->comb_commit();
-  back.pre->comb_commit_info();
   back.lsu->comb_writeback();
   back.dis->comb_alloc();
   back.exu->comb_exec();

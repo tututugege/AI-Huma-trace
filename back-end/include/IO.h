@@ -44,7 +44,6 @@ struct FrontPreIO {
   wire<1> valid[BACKEND_FETCH_WIDTH] = {};
   wire<1> predict_dir[BACKEND_FETCH_WIDTH] = {};
 
-  PredMetaT<BACKEND_FETCH_WIDTH> meta = {};
   wire<XLEN> predict_next_fetch_address[BACKEND_FETCH_WIDTH] = {};
   wire<1> page_fault_inst[BACKEND_FETCH_WIDTH] = {};
   wire<1> pf_inst_hi[BACKEND_FETCH_WIDTH] = {};
@@ -81,25 +80,22 @@ struct FtqPc {
   wire<XLEN> next_pc = {};
 };
 
-// what the BPU training needs of a committing instruction besides its uop (the return / call classification)
-struct RobCommitExtra {
-  wire<AREG_IDX_WIDTH> src1_areg{};
-  wire<32> imm{};
-};
-
-struct FtqCommitInfoResp {
-  wire<XLEN> pc{};
-  wire<1> is_rvc{};
-  wire<1> pred_taken{};
-  wire<1> alt_pred{};
-  pcpn_t pcpn{};
-  wire<8> ps_info{};  // statistics only (BPA_STATS)
-  uint16_t blk_id{};  // FTQ block sequence id (used by BPU_FTB=1 for exact block-based training)
-  wire<1> ftq_is_last{};
-};
-
-struct FtqCommitInfoIO {
-  FtqCommitInfoResp resp[COMMIT_WIDTH] = {};
+// Single-branch/cycle FTQ train_ptr drain output + single-block/cycle arch history/RAS update (EXP-109)
+struct FtqTrainIO {
+  // Single needing-train branch/cycle directly into BPU T0
+  wire<1> valid = false;
+  wire<XLEN> base_pc = 0;
+  wire<1> is_rvc = false;
+  wire<1> pred_dir = false;
+  wire<1> actual_dir = false;
+  uint8_t br_type = 0;
+  wire<XLEN> target = 0;
+  uint16_t blk_id = 0;
+  // Single committed block/cycle architectural GHR & RAS update
+  wire<1> arch_taken_valid = false;
+  uint8_t arch_hsym = 0;
+  uint8_t arch_ras_op = 0;
+  wire<XLEN> arch_ras_val = 0;
 };
 
 struct PreIssueIO {
@@ -122,7 +118,6 @@ struct RobCommitIO {
   };
 
   RobCommitEntry commit_entry[COMMIT_WIDTH] = {};
-  RobCommitExtra commit_extra[COMMIT_WIDTH] = {};   // per committing slot: what the BPU training needs besides the uop
 };
 
 struct RobDisIO {
@@ -285,10 +280,12 @@ struct ExuIdIO {
       ftq_idx; // FTQ index of mispredicting branch, for tail recovery
   wire<4> ftq_off;  // BPA_REPAIR: slot of the mispredicting branch in its fetch block
   wire<3> br_type;  // BPA_REPAIR: its type (BR_* encoding of the BPU)
+  wire<1> br_taken; // EXP-109: actual direction of the mispredicting branch (for FTQ in-place end_taken)
 
   ExuIdIO() {
     ftq_off = 0;
     br_type = 0;
+    br_taken = false;
     mispred = {};
     redirect_pc = {};
     redirect_rob_idx = {};

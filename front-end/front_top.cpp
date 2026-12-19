@@ -224,7 +224,11 @@ void FrontControl::finish() {
   }
   fo.ftq_s0.ifu_pop = out.fetch_addr_read_enable;
 
-  // Unified FTQ-64 S2 fill (prediction + ftq_meta written once at s2_ptr) & S3 pure-FF in-place patch
+  // Unified FTQ-64 S2 fill (prediction + blk_id written once at s2_ptr) & S3 pure-FF in-place patch / can_skip_mask
+  if (bpu_output.s3_valid && !out.global_reset && !out.global_refetch) {
+    fo.ftq_s2.s3_valid = true;
+    fo.ftq_s2.s3_can_skip_mask = bpu_output.s3_can_skip_mask;
+  }
   if (out.pipe_dec.sc_patch && !out.global_reset && !out.global_refetch) {
     fo.ftq_s2.sc_patch_en = true;
     fo.ftq_s2.sc_next_pc = out.pipe_dec.sc_out.next;
@@ -239,18 +243,33 @@ void FrontControl::finish() {
       fo.ftq_s2.pred_dir[i] = bpu_output.out_pred_dir[i];
       fo.ftq_s2.slot_pc[i] = bpu_output.out_pred_base_pc + (i * SLOT_BYTES);
     }
-    fo.ftq_s2.meta = bpu_output.meta;
-    fo.ftq_s2.meta.mask();
+    fo.ftq_s2.blk_id = bpu_output.out_blk_id;
     fpr_ptab(fo.ftq_s2);
   }
 
   // Unified FTQ-64 Predecode in-place update + direct delivery to Front2Back (no front2back_fifo)
   if (out.fifo_read_enable) {
+    auto classify_slot_kind = [](inst_word_t inst, bool pf) -> uint8_t {
+      if (pf) return BR_NONCTL;
+      const uint32_t op = inst & 0x7fu;
+      const uint32_t rd = (inst >> 7) & 0x1fu;
+      const uint32_t rs1 = (inst >> 15) & 0x1fu;
+      const uint32_t imm = (inst >> 20) & 0xfffu;
+      if (op == 0x63u) return BR_DIRECT;
+      if (op == 0x6fu) return (rd == 1u) ? BR_CALL : BR_JAL;
+      if (op == 0x67u) return (rs1 == 1u && rd == 0u && imm == 0u) ? BR_RET : ((rd == 1u) ? BR_ICALL : BR_IDIRECT);
+      return BR_NONCTL;
+    };
     bool no_taken = true;
     int nslots = 0;
+    uint16_t br_mask = 0;
+    uint8_t end_off = 0;
+    bool end_taken = false;
     for (int i = 0; i < FETCH_WIDTH; i++) {
       const bool v = no_taken && fifo_head.inst_valid[i];
-      if (v && checker_out.predict_dir_corrected[i]) no_taken = false;
+      const bool tk = v && checker_out.predict_dir_corrected[i];
+      if (tk) { no_taken = false; end_taken = true; }
+      const uint8_t sk = classify_slot_kind(fifo_head.instructions[i], fifo_head.page_fault_inst[i]);
       fo.inst_valid[i] = v;
       fo.instructions[i] = fifo_head.instructions[i];
       fo.pc[i] = grp_ptab.predict_base_pc[i];
@@ -260,17 +279,21 @@ void FrontControl::finish() {
       fo.predict_dir[i] = checker_out.predict_dir_corrected[i];
       fo.ftq_pd.slot_pc[i] = grp_ptab.predict_base_pc[i];
       fo.ftq_pd.is_rvc[i] = fifo_head.is_rvc[i];
-      fo.ftq_pd.pred_dir[i] = v && checker_out.predict_dir_corrected[i];
-      if (v) nslots = i + 1;
+      fo.ftq_pd.pred_dir[i] = tk;
+      fo.ftq_pd.slot_kind[i] = sk;
+      if (v && sk != BR_NONCTL) br_mask |= static_cast<uint16_t>(1u << i);
+      if (v) { nslots = i + 1; end_off = static_cast<uint8_t>(i); }
     }
     fo.FIFO_valid = (nslots > 0);
     fo.ftq_idx = ftq ? ftq->pd_idx() : 0;
     fo.predict_next_fetch_address = checker_out.predict_next_fetch_address_corrected;
-    fo.meta.assign_prefix(grp_ptab.meta);
     fo.ftq_pd.fire = true;
     fo.ftq_pd.flush = predecode_flush;
     fo.ftq_pd.empty_blk = (nslots == 0);
     fo.ftq_pd.next_pc = checker_out.predict_next_fetch_address_corrected;
+    fo.ftq_pd.br_mask = br_mask;
+    fo.ftq_pd.end_off = end_off;
+    fo.ftq_pd.end_taken = end_taken;
   }
 
   // PMU frontend delivery split (EXP-025): how many instructions of this cycle's fetch group the back end gets, and why the other slots are empty
@@ -338,8 +361,6 @@ void InstPort::comb_read() {
       out.grp_ptab.predict_dir[i] = pe.pred_taken_mask[i];
       out.grp_ptab.predict_base_pc[i] = pe.slot_pc[i];
     }
-    out.grp_ptab.meta.assign_prefix(ftq->pd_meta());
-    out.grp_ptab.meta.mask();
   }
   out.fifo_in.reset = global_reset;
   out.fifo_in.refetch = global_refetch;
@@ -501,19 +522,18 @@ void bpuf::BpuPipe::comb_front() {
   bpu_input.pd = in.rd->q.pd;
   bpu_input.refetch_address = in.in->redirect.valid ? in.in->redirect.address : in.rd->q.predecode_refetch_address;
   bpu_input.icache_read_ready = !bpu_stall;
-  for (int i = 0; i < COMMIT_WIDTH; i++) {
-    bpu_input.in_update_base_pc[i] = in.in->train[i].base_pc;
-    bpu_input.in_update_is_rvc[i] = in.in->train[i].is_rvc;
-    bpu_input.in_upd_valid[i] = in.in->train[i].valid;
-    bpu_input.in_actual_dir[i] = in.in->train[i].actual_dir;
-    bpu_input.in_actual_br_type[i] = in.in->train[i].br_type;
-    bpu_input.in_actual_targets[i] = in.in->train[i].target;
-    bpu_input.in_pred_dir[i] = in.in->train[i].pred_dir;
-    bpu_input.in_alt_pred[i] = in.in->train[i].alt_pred;
-    bpu_input.in_pcpn[i] = in.in->train[i].pcpn;
-    bpu_input.in_blk_id[i] = in.in->train[i].blk_id;
-    bpu_input.in_ftq_is_last[i] = in.in->train[i].ftq_is_last;
-  }
+  bpu_input.train_valid = in.in->train.valid;
+  bpu_input.train_pc = in.in->train.base_pc;
+  bpu_input.train_is_rvc = in.in->train.is_rvc;
+  bpu_input.train_actual_dir = in.in->train.actual_dir;
+  bpu_input.train_br_type = in.in->train.br_type;
+  bpu_input.train_target = in.in->train.target;
+  bpu_input.train_pred_dir = in.in->train.pred_dir;
+  bpu_input.train_blk_id = in.in->train.blk_id;
+  bpu_input.arch_taken_valid = in.in->arch.taken_valid;
+  bpu_input.arch_hsym = in.in->arch.hsym;
+  bpu_input.arch_ras_op = in.in->arch.ras_op;
+  bpu_input.arch_ras_val = in.in->arch.ras_val;
 
   out.bpu_seq_txn.valid = true;
   out.bpu_seq_txn.reset = in.in->ctrl.reset;

@@ -10,22 +10,25 @@ struct FTQEntry {
 
   wire<XLEN> slot_pc[BACKEND_FETCH_WIDTH];
   wire<1> slot_rvc[BACKEND_FETCH_WIDTH];
-  wire<XLEN> next_pc; // Predicted Target of the block
+  wire<XLEN> next_pc; // Predicted Target of the block (or mispred_target)
   wire<1> pred_taken_mask[BACKEND_FETCH_WIDTH];
+
+  // BPU block metadata (matches ftq_bpu.sv: id_q + kind_q)
+  uint16_t blk_id = 0;
+  uint8_t slot_kind[BACKEND_FETCH_WIDTH] = {};
+
+  // EXP-109 in-place training metadata (+21 bit/entry: need_train_mask[16] + end_off[4] + end_taken[1])
+  uint16_t need_train_mask = 0;
+  uint8_t end_off = 0;
+  wire<1> end_taken = false;
 
   FTQEntry() {
     for (int i = 0; i < BACKEND_FETCH_WIDTH; i++) {
       slot_pc[i] = 0;
       slot_rvc[i] = false;
       pred_taken_mask[i] = false;
+      slot_kind[i] = 0;
     }
     next_pc = 0;
   }
-};
-
-// Prediction/training sideband metadata that backend execution path does not
-// need to random-read. This payload is consumed in FIFO order with FTQ blocks.
-struct FTQTrainMetaEntry {
-  PredMetaT<BACKEND_FETCH_WIDTH> meta = {};
-  wire<1> mid_pred[BACKEND_FETCH_WIDTH] = {}; // For future use (mid-block prediction)
 };
