@@ -336,7 +336,12 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
     }
     WalkRegs pre[DTLB_WALK_SLOTS];
     for (int i = 0; i < DTLB_WALK_SLOTS; ++i) pre[i] = cur[i];
-    bool alloc_done = false;
+    bool miss0[8]{};
+    bool any_match[8]{};
+    // Pass 1: TLB lookup + fault_pending consumption (1:1 with parallel RTL tlb_mmu_core.sv).
+    // A fault_pending slot only matches requests with identical access/privilege context so a
+    // mismatched-type access (e.g., LOAD on a STORE-faulting page) cannot steal/drop the fault
+    // or livelock behind it.
     for (int pi = 0; pi < n; ++pi) {
       if (!req[pi].valid) { resp[pi] = Resp{}; continue; }
       const Req &r = req[pi];
@@ -358,47 +363,55 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
         continue;
       }
       out.result = Result::RETRY;
-      // Match against post-drain/issue snapshot `pre` (1:1 with parallel RTL tlb_mmu_core.sv)
-      int match = -1;
+      miss0[pi] = true;
+      int fp_match = -1;
       for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
-        if (pre[i].active && page_of(pre[i].v_addr) == page_of(r.vaddr) && pre[i].satp == c.satp) {
-          match = i;
+        if (!pre[i].active || page_of(pre[i].v_addr) != page_of(r.vaddr) || pre[i].satp != c.satp) continue;
+        if (pre[i].fault_pending) {
+          const bool same_ctx = (pre[i].type == r.type) && (pre[i].eff_priv == c.eff_priv) &&
+                                (pre[i].sum == c.sum) && (pre[i].mxr == c.mxr);
+          if (!same_ctx) continue;
+          any_match[pi] = true;
+          if (fp_match < 0 && cur[i].active && cur[i].fault_pending) fp_match = i;
+        } else {
+          any_match[pi] = true;
         }
       }
-      if (match >= 0) {
-        if (cur[match].active && cur[match].fault_pending) {
-          const bool same_ctx = (cur[match].type == r.type) && (cur[match].eff_priv == c.eff_priv) &&
-                                (cur[match].sum == c.sum) && (cur[match].mxr == c.mxr);
-          cur[match] = {};
-          if (same_ctx) out.result = Result::FAULT;
-        }
-      } else if (!alloc_done) {
-        int free_s = -1, fault_s = -1;
-        for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
-          if (!cur[i].active) {
-            if (free_s < 0) free_s = i;
-          } else if (cur[i].fault_pending && fault_s < 0) {
-            fault_s = i;
-          }
-        }
-        const int dst = (free_s >= 0) ? free_s : fault_s;
-        if (dst >= 0) {
-          cur[dst] = {};
-          cur[dst].active = true;
-          cur[dst].req_sent = false;
-          cur[dst].fault_pending = false;
-          cur[dst].v_addr = r.vaddr;
-          cur[dst].type = r.type;
-          cur[dst].satp = c.satp;
-          cur[dst].eff_priv = c.eff_priv;
-          cur[dst].mxr = c.mxr;
-          cur[dst].sum = c.sum;
-          alloc_done = true;
-          new_alloc_valid_ = true;
-          new_alloc_vaddr_ = r.vaddr;
-        }
+      if (fp_match >= 0) {
+        cur[fp_match] = {};
+        out.result = Result::FAULT;
       }
       resp[pi] = out;
+    }
+    // Pass 2: pick at most 1 unmatched miss lane to allocate into a free (or fault_pending) slot.
+    for (int pi = 0; pi < n; ++pi) {
+      if (!miss0[pi] || any_match[pi]) continue;
+      const Req &r = req[pi];
+      const Ctx c = context(r.type);
+      int free_s = -1, fault_s = -1;
+      for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
+        if (!cur[i].active) {
+          if (free_s < 0) free_s = i;
+        } else if (cur[i].fault_pending && fault_s < 0) {
+          fault_s = i;
+        }
+      }
+      const int dst = (free_s >= 0) ? free_s : fault_s;
+      if (dst >= 0) {
+        cur[dst] = {};
+        cur[dst].active = true;
+        cur[dst].req_sent = false;
+        cur[dst].fault_pending = false;
+        cur[dst].v_addr = r.vaddr;
+        cur[dst].type = r.type;
+        cur[dst].satp = c.satp;
+        cur[dst].eff_priv = c.eff_priv;
+        cur[dst].mxr = c.mxr;
+        cur[dst].sum = c.sum;
+        new_alloc_valid_ = true;
+        new_alloc_vaddr_ = r.vaddr;
+      }
+      break;
     }
     for (int i = 0; i < DTLB_WALK_SLOTS; ++i) walks_next_[i] = cur[i];
     rr_issue_next_ = rr;
