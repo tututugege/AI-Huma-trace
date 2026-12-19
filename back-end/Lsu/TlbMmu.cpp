@@ -264,6 +264,147 @@ TlbMmu::Resp TlbMmu::translate_one(const Req &r, const Ctx &c, WalkRegs &w) {
 // (a response that has arrived is still taken), then n request ports in order (the DTLB first takes a walk response
 // that has arrived for its walk; invalid ports get RETRY).
 void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
+  new_alloc_valid_ = false;
+  new_alloc_vaddr_ = 0;
+  if (kind_ == Kind::DTLB) {
+    WalkRegs cur[DTLB_WALK_SLOTS];
+    for (int i = 0; i < DTLB_WALK_SLOTS; ++i) cur[i] = walks_next_valid_ ? walks_next_[i] : walks_[i];
+    int rr = walks_next_valid_ ? rr_issue_next_ : rr_issue_;
+
+    // Unconditionally consume any incoming PTW response (prevents HoL deadlock across walk slots).
+    auto drain_port_resp = [&](bool drop_fault) {
+      const PtwWalkPortCombOut &p = port();
+      if (!p.resp_valid) return;
+      const PtwWalkResp wr = p.resp;
+      consume();
+      for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
+        if (!cur[i].active || !cur[i].req_sent || cur[i].fault_pending) continue;
+        if (page_of(wr.vaddr) != page_of(cur[i].v_addr)) continue;
+        const bool is_pf = (pf_page_ != ~vaddr_t(0)) && ((cur[i].v_addr >> 12) == pf_page_);
+        if (wr.fault) {
+          if (drop_fault || is_pf) {
+            if (is_pf) pf_page_ = ~vaddr_t(0);
+            cur[i] = {};
+          } else {
+            cur[i].fault_pending = true;
+          }
+        } else {
+          const bool perm_ok = check_perm(static_cast<uint8_t>(wr.leaf_pte & 0xFF), cur[i].type, cur[i].eff_priv, cur[i].sum, cur[i].mxr);
+          if (perm_ok) {
+            refill_ = make_refill(cur[i].v_addr, sv_asid(cur[i].satp), wr);
+            cur[i] = {};
+          } else if (drop_fault || is_pf) {
+            if (is_pf) pf_page_ = ~vaddr_t(0);
+            cur[i] = {};
+          } else {
+            cur[i].fault_pending = true;
+          }
+        }
+        return;
+      }
+    };
+
+    if (flush) {
+      flush_ = true;
+      for (int i = 0; i < DTLB_WALK_SLOTS; ++i) cur[i] = {};
+      refill_ = {};
+      drop_walk();
+      walk_req->sfence_flush = true;
+    }
+    if (cancel) {
+      drain_port_resp(true);
+      for (int i = 0; i < DTLB_WALK_SLOTS; ++i) cur[i] = {};
+      drop_walk();
+    }
+    // W3a: issue one registered pending walk purely from walks_q (round-robin across slots).
+    if (!flush && !cancel) {
+      drain_port_resp(false);
+      if (port().req_ready) {
+        for (int k = 0; k < DTLB_WALK_SLOTS; ++k) {
+          const int i = (rr + k) % DTLB_WALK_SLOTS;
+          if (cur[i].active && !cur[i].req_sent && !cur[i].fault_pending) {
+            PtwWalkReq q{};
+            q.vaddr = cur[i].v_addr;
+            q.satp = cur[i].satp;
+            send(q);
+            cur[i].req_sent = true;
+            rr = (i + 1) % DTLB_WALK_SLOTS;
+            break;
+          }
+        }
+      }
+    }
+    WalkRegs pre[DTLB_WALK_SLOTS];
+    for (int i = 0; i < DTLB_WALK_SLOTS; ++i) pre[i] = cur[i];
+    bool alloc_done = false;
+    for (int pi = 0; pi < n; ++pi) {
+      if (!req[pi].valid) { resp[pi] = Resp{}; continue; }
+      const Req &r = req[pi];
+      const Ctx c = context(r.type);
+      Resp out;
+      out.valid = true;
+      out.result = Result::OK;
+      if (c.eff_priv == 3 || !sv_enabled(c.satp)) { out.paddr = identity_pa(r.vaddr); resp[pi] = out; continue; }
+      out.result = Result::FAULT;
+      if (!va_canonical(r.vaddr)) { resp[pi] = out; continue; }
+      const uint16_t asid = sv_asid(c.satp);
+      const TlbEntry *hit = refill_.valid && entry_matches(refill_.entry, r.vaddr, asid) ? &refill_.entry : lookup(r.vaddr, asid);
+      if (hit) {
+        if (tlb_repl() && hit != &refill_.entry) touch_.push_back(int(hit - entries_.data()));
+        if (!check_perm(static_cast<uint8_t>(hit->perm), r.type, c.eff_priv, c.sum, c.mxr)) { resp[pi] = out; continue; }
+        out.result = Result::OK;
+        out.paddr = compose_paddr(r.vaddr, *hit);
+        resp[pi] = out;
+        continue;
+      }
+      out.result = Result::RETRY;
+      // Match against post-drain/issue snapshot `pre` (1:1 with parallel RTL tlb_mmu_core.sv)
+      int match = -1;
+      for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
+        if (pre[i].active && page_of(pre[i].v_addr) == page_of(r.vaddr) && pre[i].satp == c.satp) {
+          match = i;
+        }
+      }
+      if (match >= 0) {
+        if (cur[match].active && cur[match].fault_pending) {
+          const bool same_ctx = (cur[match].type == r.type) && (cur[match].eff_priv == c.eff_priv) &&
+                                (cur[match].sum == c.sum) && (cur[match].mxr == c.mxr);
+          cur[match] = {};
+          if (same_ctx) out.result = Result::FAULT;
+        }
+      } else if (!alloc_done) {
+        int free_s = -1, fault_s = -1;
+        for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
+          if (!cur[i].active) {
+            if (free_s < 0) free_s = i;
+          } else if (cur[i].fault_pending && fault_s < 0) {
+            fault_s = i;
+          }
+        }
+        const int dst = (free_s >= 0) ? free_s : fault_s;
+        if (dst >= 0) {
+          cur[dst] = {};
+          cur[dst].active = true;
+          cur[dst].req_sent = false;
+          cur[dst].fault_pending = false;
+          cur[dst].v_addr = r.vaddr;
+          cur[dst].type = r.type;
+          cur[dst].satp = c.satp;
+          cur[dst].eff_priv = c.eff_priv;
+          cur[dst].mxr = c.mxr;
+          cur[dst].sum = c.sum;
+          alloc_done = true;
+          new_alloc_valid_ = true;
+          new_alloc_vaddr_ = r.vaddr;
+        }
+      }
+      resp[pi] = out;
+    }
+    for (int i = 0; i < DTLB_WALK_SLOTS; ++i) walks_next_[i] = cur[i];
+    rr_issue_next_ = rr;
+    walks_next_valid_ = true;
+    return;
+  }
   if (flush) {
     flush_ = true;
     walk_next_ = {};
@@ -336,6 +477,9 @@ void TlbMmu::seq() {
     touch_.clear();
     walk_ = {};
     walk_next_valid_ = false;
+    for (int i = 0; i < DTLB_WALK_SLOTS; ++i) walks_[i] = {};
+    walks_next_valid_ = false;
+    rr_issue_ = 0;
     refill_ = {};
     flush_ = false;
     return;
@@ -351,5 +495,10 @@ void TlbMmu::seq() {
   if (walk_next_valid_) {
     walk_ = walk_next_;
     walk_next_valid_ = false;
+  }
+  if (walks_next_valid_) {
+    for (int i = 0; i < DTLB_WALK_SLOTS; ++i) walks_[i] = walks_next_[i];
+    rr_issue_ = rr_issue_next_;
+    walks_next_valid_ = false;
   }
 }

@@ -93,9 +93,20 @@ public:
   void comb_begin(const PortIn &in) {
     d = q_;
     d.l2_op = {};
+    // 1RW STLB SRAM write-pending buffer (1-cycle registered refill, strictly mutually exclusive with STLB reads).
+    if (q_.stlb_wr_pend.valid) {
+      d.l2_op.wr_stlb   = true;
+      d.l2_op.wr_global = q_.stlb_wr_pend.global;
+      d.l2_op.wr_root   = q_.stlb_wr_pend.root;
+      d.l2_op.wr_vpn    = q_.stlb_wr_pend.vpn;
+      d.l2_op.wr_ppn    = q_.stlb_wr_pend.ppn;
+      d.l2_op.wr_perm   = q_.stlb_wr_pend.perm;
+      d.stlb_wr_pend.valid = false;
+    }
     reset_outputs(comb_);
     apply_port_inputs(in);
     select_walk_owner();
+    schedule_dtlb_stlb_rd();
     refresh_outputs();
   }
 
@@ -104,11 +115,15 @@ public:
     apply_grant(in);
     apply_events(in);
     apply_wakeups(in);
+    apply_dtlb_stlb_and_resp();
     refresh_outputs();
     // (after the outputs: the flush shows only from the next cycle on)
     for (size_t i = 0; i < kClientCount; i++)
       if (in.walk_client_flush[i]) flush_walk_client_state(d, static_cast<Client>(i));
-    if (in.sfence_flush) d.l2_op.flush_all = true;
+    if (in.sfence_flush) {
+      d.l2_op.flush_all = true;
+      d.stlb_wr_pend.valid = false;
+    }
   }
 
   void seq() {
@@ -199,6 +214,25 @@ private:
     uint8_t wr_perm = 0;
   };
 
+  struct DtlbQEntry {
+    bool valid = false;
+    bool stlb_rd_issued = false;
+    bool stlb_checked = false;
+    bool in_ptw = false;
+    bool resp_ready = false;
+    PtwWalkReq req = {};
+    PtwWalkResp resp = {};
+  };
+
+  struct StlbWrPend {
+    bool valid = false;
+    bool global = false;
+    uint32_t root = 0;
+    uint32_t vpn = 0;
+    uint32_t ppn = 0;
+    uint8_t perm = 0;
+  };
+
   struct State {
     std::array<WalkClientState, kClientCount> walk_clients{};
     WalkState walk_state = WalkState::IDLE;
@@ -211,6 +245,12 @@ private:
     bool walk_req_id_valid = false;
     size_t walk_req_id = 0;
     L2TlbOp l2_op{};
+    std::array<DtlbQEntry, DTLB_WALK_SLOTS> dtlb_q{};
+    int walk_dtlb_slot = -1;
+    uint8_t dtlb_ptw_rr = 0;
+    uint8_t dtlb_resp_rr = 0;
+    StlbWrPend stlb_wr_pend{};
+    bool itlb_stlb_rd_this_cyc = false;
   };
 
   static size_t client_idx(Client c) { return static_cast<size_t>(c); }
@@ -225,43 +265,124 @@ private:
   static void reset_outputs(CombOut &out) { out = {}; }
 
   void apply_port_inputs(const PortIn &in) {
-    for (size_t i = 0; i < kClientCount; i++) {
-      const Client client = static_cast<Client>(i);
-      auto &walk_state = d.walk_clients[i];
-      if (in.walk_clients[i].resp_consumed) {
-        walk_state.resp_valid = false;
+    // DTLB: multi-slot queue (decoupled STLB lookup + PTW queue)
+    const size_t di = client_idx(Client::DTLB);
+    if (in.walk_clients[di].resp_consumed) {
+      d.walk_clients[di].resp_valid = false;
+    }
+    if (in.walk_clients[di].req_valid) {
+      for (int s = 0; s < DTLB_WALK_SLOTS; ++s) {
+        if (!d.dtlb_q[s].valid) {
+          d.dtlb_q[s] = {};
+          d.dtlb_q[s].valid = true;
+          d.dtlb_q[s].req = in.walk_clients[di].req;
+          break;
+        }
       }
-      if (in.walk_clients[i].req_valid) {
-        send_walk_req(client, in.walk_clients[i].req);
-      }
+    }
+    // ITLB: standard 1-slot client
+    const size_t ii = client_idx(Client::ITLB);
+    if (in.walk_clients[ii].resp_consumed) {
+      d.walk_clients[ii].resp_valid = false;
+    }
+    if (in.walk_clients[ii].req_valid) {
+      send_walk_req(Client::ITLB, in.walk_clients[ii].req);
     }
   }
 
   void select_walk_owner() {
+    d.itlb_stlb_rd_this_cyc = false;
     if (d.walk_active || d.walk_state != WalkState::IDLE) {
       return;
     }
 
-    auto grant_walk_owner = [&](Client owner) {
-      auto &wc = d.walk_clients[client_idx(owner)];
+    auto start_dtlb_ptw = [&]() -> bool {
+      for (int k = 0; k < DTLB_WALK_SLOTS; ++k) {
+        const int s = (static_cast<int>(d.dtlb_ptw_rr) + k) % DTLB_WALK_SLOTS;
+        if (d.dtlb_q[s].valid && d.dtlb_q[s].stlb_checked && !d.dtlb_q[s].in_ptw && !d.dtlb_q[s].resp_ready) {
+          d.dtlb_ptw_rr = static_cast<uint8_t>((s + 1) % DTLB_WALK_SLOTS);
+          d.dtlb_q[s].in_ptw = true;
+          d.walk_dtlb_slot = s;
+          d.walk_clients[client_idx(Client::DTLB)].req = d.dtlb_q[s].req;
+          d.walk_owner = Client::DTLB;
+          d.walk_active = true;
+          // PWC lookup (already missed STLB/SP)
+          const uint32_t own_vpn = static_cast<uint32_t>((d.dtlb_q[s].req.vaddr >> 12) & 0x7FFFFFFu);
+          const uint32_t own_root = static_cast<uint32_t>(d.dtlb_q[s].req.satp & 0xFFFFFu);
+          const uint16_t vpn2 = static_cast<uint16_t>((own_vpn >> 18) & 0x1FFu);
+          const uint16_t vpn1 = static_cast<uint16_t>((own_vpn >> 9) & 0x1FFu);
+          bool pwc_hit = false;
+          for (size_t i = 0; i < kPwcEntries; ++i) {
+            const auto &e = pwc_[i];
+            if (e.valid && e.is_l1 && e.root == own_root && e.vpn2 == vpn2 && e.vpn1 == vpn1) {
+              d.walk_l1_pte = static_cast<uint64_t>(e.ppn) << 10;
+              d.walk_level = 0;
+              d.walk_state = WalkState::L2_REQ;
+              pwc_hit = true;
+              break;
+            }
+          }
+          if (!pwc_hit) {
+            for (size_t i = 0; i < kPwcEntries; ++i) {
+              const auto &e = pwc_[i];
+              if (e.valid && !e.is_l1 && e.root == own_root && e.vpn2 == vpn2) {
+                d.walk_l1_pte = static_cast<uint64_t>(e.ppn) << 10;
+                d.walk_level = 1;
+                d.walk_state = WalkState::L2_REQ;
+                pwc_hit = true;
+                break;
+              }
+            }
+          }
+          if (!pwc_hit) {
+            d.walk_l1_pte = 0;
+            d.walk_level = 2;
+            d.walk_state = WalkState::L1_REQ;
+          }
+          d.walk_rr_next = Client::ITLB;
+          return true;
+        }
+      }
+      return false;
+    };
+
+    auto start_itlb_ptw = [&]() -> bool {
+      // ITLB STLB read needs 1RW STLB SRAM port free (no pending STLB write this cycle).
+      if (q_.stlb_wr_pend.valid) return false;
+      auto &wc = d.walk_clients[client_idx(Client::ITLB)];
+      if (!wc.req_pending) return false;
       wc.req_pending = false;
       wc.req_inflight = true;
-      d.walk_owner = owner;
+      d.walk_dtlb_slot = -1;
+      d.walk_owner = Client::ITLB;
       d.walk_active = true;
       d.walk_state = WalkState::STLB_LK;
       d.walk_l1_pte = 0;
-      d.walk_level = 2;   // Sv39: three levels
-      d.walk_rr_next = (owner == Client::DTLB) ? Client::ITLB
-                                                  : Client::DTLB;
+      d.walk_level = 2;
+      d.walk_rr_next = Client::DTLB;
+      d.itlb_stlb_rd_this_cyc = true;
+      return true;
     };
 
-    const Client first = d.walk_rr_next;
-    const Client second = (first == Client::DTLB) ? Client::ITLB
-                                                  : Client::DTLB;
-    if (d.walk_clients[client_idx(first)].req_pending) {
-      grant_walk_owner(first);
-    } else if (d.walk_clients[client_idx(second)].req_pending) {
-      grant_walk_owner(second);
+    if (d.walk_rr_next == Client::DTLB) {
+      if (!start_dtlb_ptw()) start_itlb_ptw();
+    } else {
+      if (!start_itlb_ptw()) start_dtlb_ptw();
+    }
+  }
+
+  void schedule_dtlb_stlb_rd() {
+    // 1RW STLB SRAM read port: mutually exclusive with q_.stlb_wr_pend write and ITLB STLB read.
+    if (q_.stlb_wr_pend.valid || d.itlb_stlb_rd_this_cyc) return;
+    // Wait if a previously issued STLB read has not been checked yet (single 1RW read pipeline stage).
+    for (int s = 0; s < DTLB_WALK_SLOTS; ++s) {
+      if (q_.dtlb_q[s].valid && q_.dtlb_q[s].stlb_rd_issued && !q_.dtlb_q[s].stlb_checked) return;
+    }
+    for (int s = 0; s < DTLB_WALK_SLOTS; ++s) {
+      if (d.dtlb_q[s].valid && !d.dtlb_q[s].stlb_rd_issued && !d.dtlb_q[s].stlb_checked) {
+        d.dtlb_q[s].stlb_rd_issued = true;
+        break;
+      }
     }
   }
 
@@ -269,8 +390,20 @@ private:
     reset_outputs(out);
     for (size_t i = 0; i < kClientCount; i++) {
       const auto &walk_state = state.walk_clients[i];
-      out.walk_clients[i].req_ready =
-          !walk_state.req_pending && !walk_state.req_inflight;
+      if (i == client_idx(Client::DTLB)) {
+        int used = 0;
+        bool has_unrd = false;
+        for (int s = 0; s < DTLB_WALK_SLOTS; ++s) {
+          if (state.dtlb_q[s].valid) {
+            used++;
+            if (!state.dtlb_q[s].stlb_rd_issued) has_unrd = true;
+          }
+        }
+        out.walk_clients[i].req_ready = (used < DTLB_WALK_SLOTS) && !has_unrd;
+      } else {
+        out.walk_clients[i].req_ready =
+            !walk_state.req_pending && !walk_state.req_inflight;
+      }
       out.walk_clients[i].resp_valid = walk_state.resp_valid;
       out.walk_clients[i].resp = walk_state.resp;
     }
@@ -364,24 +497,46 @@ private:
     const bool x = (pte & PTE_X) != 0;
 
     auto publish_fault = [&]() {
-      wc.req_inflight = false;
-      wc.resp_valid = true;
-      wc.resp = {};
-      wc.resp.fault = true;
-      wc.resp.vaddr = wc.req.vaddr;
+      if (d.walk_owner == Client::DTLB && d.walk_dtlb_slot >= 0) {
+        auto &qe = d.dtlb_q[d.walk_dtlb_slot];
+        qe.in_ptw = false;
+        qe.resp_ready = true;
+        qe.resp = {};
+        qe.resp.fault = true;
+        qe.resp.vaddr = qe.req.vaddr;
+        d.walk_dtlb_slot = -1;
+      } else {
+        wc.req_inflight = false;
+        wc.resp_valid = true;
+        wc.resp = {};
+        wc.resp.fault = true;
+        wc.resp.vaddr = wc.req.vaddr;
+      }
       d.walk_active = false;
       d.walk_state = WalkState::IDLE;
       d.walk_req_id_valid = false;
       d.walk_req_id = 0;
     };
     auto publish_leaf = [&](uint8_t leaf_level) {
-      wc.req_inflight = false;
-      wc.resp_valid = true;
-      wc.resp = {};
-      wc.resp.fault = false;
-      wc.resp.vaddr = wc.req.vaddr;
-      wc.resp.leaf_pte = pte;
-      wc.resp.leaf_level = leaf_level;
+      if (d.walk_owner == Client::DTLB && d.walk_dtlb_slot >= 0) {
+        auto &qe = d.dtlb_q[d.walk_dtlb_slot];
+        qe.in_ptw = false;
+        qe.resp_ready = true;
+        qe.resp = {};
+        qe.resp.fault = false;
+        qe.resp.vaddr = qe.req.vaddr;
+        qe.resp.leaf_pte = pte;
+        qe.resp.leaf_level = leaf_level;
+        d.walk_dtlb_slot = -1;
+      } else {
+        wc.req_inflight = false;
+        wc.resp_valid = true;
+        wc.resp = {};
+        wc.resp.fault = false;
+        wc.resp.vaddr = wc.req.vaddr;
+        wc.resp.leaf_pte = pte;
+        wc.resp.leaf_level = leaf_level;
+      }
       d.walk_active = false;
       d.walk_state = WalkState::IDLE;
       d.walk_req_id_valid = false;
@@ -404,14 +559,23 @@ private:
         } else {
           const uint32_t own_vpn = static_cast<uint32_t>((wc.req.vaddr >> 12) & 0x7FFFFFFu);
           const uint32_t own_root = static_cast<uint32_t>(wc.req.satp & 0xFFFFFu);
-          d.l2_op.wr_stlb = (level == 0);
-          d.l2_op.wr_sp = (level > 0);
-          d.l2_op.wr_global = (pte & PTE_G) != 0;
-          d.l2_op.wr_level = level;
-          d.l2_op.wr_root = own_root;
-          d.l2_op.wr_vpn = own_vpn;
-          d.l2_op.wr_ppn = static_cast<uint32_t>(ppn & 0xFFFFFu);
-          d.l2_op.wr_perm = static_cast<uint8_t>(pte & 0xFFu);
+          if (level == 0) {
+            // Queue 4KB STLB SRAM write into 1-cycle wr_pend buffer (0-conflict 1RW SRAM arbitration).
+            d.stlb_wr_pend.valid  = true;
+            d.stlb_wr_pend.global = (pte & PTE_G) != 0;
+            d.stlb_wr_pend.root   = own_root;
+            d.stlb_wr_pend.vpn    = own_vpn;
+            d.stlb_wr_pend.ppn    = static_cast<uint32_t>(ppn & 0xFFFFFu);
+            d.stlb_wr_pend.perm   = static_cast<uint8_t>(pte & 0xFFu);
+          } else {
+            d.l2_op.wr_sp     = true;
+            d.l2_op.wr_global = (pte & PTE_G) != 0;
+            d.l2_op.wr_level  = level;
+            d.l2_op.wr_root   = own_root;
+            d.l2_op.wr_vpn    = own_vpn;
+            d.l2_op.wr_ppn    = static_cast<uint32_t>(ppn & 0xFFFFFu);
+            d.l2_op.wr_perm   = static_cast<uint8_t>(pte & 0xFFu);
+          }
           publish_leaf(level);
         }
       } else if (level == 0) {
@@ -486,6 +650,10 @@ private:
     s.req_pending = false;
     s.req_inflight = false;
     s.resp_valid = false;
+    if (client == Client::DTLB) {
+      for (auto &qe : state.dtlb_q) qe = {};
+      state.walk_dtlb_slot = -1;
+    }
 
     if (state.walk_active && state.walk_owner == client) {
       if (state.walk_state == WalkState::L1_WAIT_RESP ||
@@ -502,7 +670,7 @@ private:
   }
 
   static uint16_t stlb_index(uint32_t vpn) {
-    return static_cast<uint16_t>(((vpn & 0xFFu) ^ ((vpn >> 9) & 0xFFu)) & (kStlbSets - 1));
+    return static_cast<uint16_t>(((vpn & 0x1FFu) ^ ((vpn >> 9) & 0x1FFu)) & (kStlbSets - 1));
   }
 
   static uint8_t plru_update(uint8_t p, uint8_t way) {
@@ -604,6 +772,70 @@ private:
     // 4. Full miss: start 3-level walk from L2
     d.walk_level = 2;
     d.walk_state = WalkState::L1_REQ;
+  }
+
+  void apply_dtlb_stlb_and_resp() {
+    // 1. Check the single DTLB slot whose 1RW STLB SRAM read completed at posedge (q_.dtlb_q[s].stlb_rd_issued && !stlb_checked).
+    for (int s = 0; s < DTLB_WALK_SLOTS; ++s) {
+      if (q_.dtlb_q[s].valid && q_.dtlb_q[s].stlb_rd_issued && !q_.dtlb_q[s].stlb_checked &&
+          d.dtlb_q[s].valid && !d.dtlb_q[s].stlb_checked) {
+        auto &qe = d.dtlb_q[s];
+        qe.stlb_checked = true;
+        const uint32_t own_vpn = static_cast<uint32_t>((qe.req.vaddr >> 12) & 0x7FFFFFFu);
+        const uint32_t own_root = static_cast<uint32_t>(qe.req.satp & 0xFFFFFu);
+        const uint16_t vpn2 = static_cast<uint16_t>((own_vpn >> 18) & 0x1FFu);
+        const uint16_t vpn1 = static_cast<uint16_t>((own_vpn >> 9) & 0x1FFu);
+        const uint16_t idx = stlb_index(own_vpn);
+        bool hit = false;
+        for (size_t w = 0; w < kStlbWays; ++w) {
+          const auto &e = stlb_[idx][w];
+          if (e.valid && e.vpn == own_vpn && (e.global || e.root == own_root)) {
+            d.l2_op.touch_plru = true;
+            d.l2_op.touch_set = idx;
+            d.l2_op.touch_way = static_cast<uint8_t>(w);
+            qe.resp_ready = true;
+            qe.resp = {};
+            qe.resp.fault = false;
+            qe.resp.vaddr = qe.req.vaddr;
+            qe.resp.leaf_pte = (static_cast<uint64_t>(e.ppn) << 10) | static_cast<uint64_t>(e.perm);
+            qe.resp.leaf_level = 0;
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) {
+          for (size_t i = 0; i < kSpEntries; ++i) {
+            const auto &e = sp_cam_[i];
+            if (e.valid && (e.global || e.root == own_root) && e.vpn2 == vpn2 &&
+                (e.level == 2 || e.vpn1 == vpn1)) {
+              qe.resp_ready = true;
+              qe.resp = {};
+              qe.resp.fault = false;
+              qe.resp.vaddr = qe.req.vaddr;
+              qe.resp.leaf_pte = (static_cast<uint64_t>(e.ppn) << 10) | static_cast<uint64_t>(e.perm);
+              qe.resp.leaf_level = e.level;
+              hit = true;
+              break;
+            }
+          }
+        }
+        break;
+      }
+    }
+    // 2. Deliver one ready response to DTLB if output port is free (round-robin across slots).
+    auto &wc = d.walk_clients[client_idx(Client::DTLB)];
+    if (!wc.resp_valid) {
+      for (int k = 0; k < DTLB_WALK_SLOTS; ++k) {
+        const int s = (static_cast<int>(d.dtlb_resp_rr) + k) % DTLB_WALK_SLOTS;
+        if (d.dtlb_q[s].valid && d.dtlb_q[s].resp_ready) {
+          d.dtlb_resp_rr = static_cast<uint8_t>((s + 1) % DTLB_WALK_SLOTS);
+          wc.resp_valid = true;
+          wc.resp = d.dtlb_q[s].resp;
+          d.dtlb_q[s] = {};
+          break;
+        }
+      }
+    }
   }
 
   void apply_l2tlb_seq(const L2TlbOp &op) {
