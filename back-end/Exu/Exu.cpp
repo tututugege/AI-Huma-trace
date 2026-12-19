@@ -147,21 +147,25 @@ void Exu::ready() {
     reqs[n++] = std0_borrow_s1 ? mk_req(IQ_STD_PORT_BASE, 0) : mk_req(IQ_STD_PORT_BASE + 1, 1);
     Assert(n == N_INT_RD);
 
-    int granted_row[PRF_BANK_NUM][PRF_BANK_RD_PORTS];
     int n_granted[PRF_BANK_NUM] = {};
+    bool prev_granted = false;
     for (int r = 0; r < N_INT_RD; r++) {
-      if (!reqs[r].valid) continue;
-      const int b = reqs[r].preg & (PRF_BANK_NUM - 1);
-      const int row = reqs[r].preg / PRF_BANK_NUM;
-      bool hit = false;
-      for (int k = 0; k < n_granted[b]; k++)
-        if (granted_row[b][k] == row) { hit = true; break; }
-      if (!hit) {
-        if (n_granted[b] < PRF_BANK_RD_PORTS) {
-          granted_row[b][n_granted[b]++] = row;
-          hit = true;
-        }
+      if (!reqs[r].valid) {
+        prev_granted = false;
+        continue;
       }
+      // Same-uop src1 == src2 dedup only (ALU/BRU dual-source pairs r = 2*k, 2*k+1 for k < ALU_NUM)
+      const bool same_uop_dup =
+          (r < 2 * ALU_NUM) && ((r & 1) != 0) && reqs[r - 1].valid && (reqs[r - 1].preg == reqs[r].preg);
+      const int b = reqs[r].preg & (PRF_BANK_NUM - 1);
+      bool hit = false;
+      if (same_uop_dup) {
+        hit = prev_granted;
+      } else if (n_granted[b] < PRF_BANK_RD_PORTS) {
+        n_granted[b]++;
+        hit = true;
+      }
+      prev_granted = hit;
       if (!hit) {
         Assert(q_.rr_q.iss_entry[reqs[r].owner_port].rf_park && "PRF bank cancel on non-parked uop");
         rf_cn |= (1u << reqs[r].owner_port);
