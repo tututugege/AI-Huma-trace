@@ -28,6 +28,7 @@ void BackTop::init() {
   exu->ftq = pre.get();
   rob->ftq = pre.get();
   // the modules' outputs that are the back end's interface (kept here)
+  pre->out.ftq_train = &out.ftq_train;
   lsu->out.lsu2dcache = &out.lsu2dcache;
   lsu->out.peripheral_req = &out.peripheral_req;
   lsu->out.commit_store = &out.commit_store;
@@ -71,7 +72,6 @@ void BackTop::init() {
   rob->in.top_in = &in;
   rob->in.lsu2rob = &lsu->out.lsu2rob;
   rob->in.pre2front = &pre->out.pre2front;
-  rob->in.ftq_commit_info = &pre->out.ftq_commit_info;
   rob->in.idu_br_latch = &idu->q().br_latch;
   rob->in.ren2rob = &rename->out.ren2rob;
   rob->out.top_out = &out;

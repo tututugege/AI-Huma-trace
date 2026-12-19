@@ -26,7 +26,7 @@ constexpr int FTB_S1_W      = BPU_FTB1_WAYS;
 constexpr int FTB_S1_TAGB   = BPU_FTB1_TAGB;
 constexpr int FTB_FAR_HI_N  = BPU_FAR_HI_N;                   // 16 x 18b upper VA (target[38:21]) FarHi FF pool
 constexpr int FTB_ITT_N     = 512;   // Ahead ITT: 4 tables x 512 (2-bank 1RW)
-constexpr int FTB_BRQ_N     = 16;
+constexpr int FTB_BRQ_N     = 4;     // 4-entry 1-lane T0 buffer (absorbs 2-bank 1RW u_rec conflicts; 0 8-lane muxes)
 constexpr int FTB_REC_N     = 512;
 constexpr uint16_t FTB_TAGE_TAG_MASK = 0x3ffu;
 constexpr int AFTB_SETS  = BPU_AFTB_SETS;
@@ -601,8 +601,6 @@ struct FtbTrkBr {
   uint8_t type = BR_NONCTL;
   bool actual_dir = false;
   bool pred_dir = false;
-  bool alt_pred = false;
-  uint8_t pcpn = TN;
   pc_t target = 0;
 };
 
@@ -653,8 +651,6 @@ struct FtbBrqEnt {
   uint8_t type = BR_NONCTL;
   bool actual_dir = false;
   bool pred_dir = false;
-  bool alt_pred = false;
-  uint8_t pcpn = TN;
   pc_t target = 0;
 };
 
@@ -1023,16 +1019,9 @@ struct BpuFtb {
     }
     const AhDirIttOut &eff_di = *di_ptr;
     o.next = bnd;
-    for (int i = 0; i < FW; i++) {
-      o.meta.pcpn[i] = TN;
-      o.meta.alt_pred[i] = false;
-    }
     if (!r.ftb_hit) return;
 
     bool dirs[FTB_SLOTS] = {};
-    bool slot_alt[FTB_SLOTS] = {};
-    uint8_t slot_pcpn[FTB_SLOTS] = {};
-    bool slot_ualt[FTB_SLOTS] = {};
     for (int k = 0; k < FTB_SLOTS; k++) {
       bool ah_alt = (r.ent.s[k].ctr >= 2), ah_ualt = false;
       const bool ah_dir = eff_ah_v ? resolve_ah_dir(eff_di.s[k], r.ent.s[k].ctr, ah_alt, ah_ualt)
@@ -1045,11 +1034,6 @@ struct BpuFtb {
         if (am.pcpn >= EX_TN) am.prov_cnt = r.ent.s[k].ctr;
       }
       dirs[k] = ah_dir;
-      slot_alt[k] = ah_alt;
-      slot_pcpn[k] = (eff_ah_v && eff_di.s[k].pcpn < EX_TN)
-                         ? static_cast<uint8_t>(std::min<int>(eff_di.s[k].pcpn, TN - 1))
-                         : static_cast<uint8_t>(TN);
-      slot_ualt[k] = ah_ualt;
     }
     const bool itt_hit = eff_ah_v && eff_di.itt_hit;
     const target_addr_t itt_tgt = eff_di.itt_tgt;
@@ -1071,9 +1055,6 @@ struct BpuFtb {
       if (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES >= bnd) continue;
       const int off = sl.offset;
       o.dir[off] = slot_tk[k];
-      o.meta.alt_pred[off] = slot_alt[k];
-      o.meta.pcpn[off] = slot_pcpn[k];
-      o.meta.ps_info[off] = ps_pack(sl.type, (br_ind(sl.type) && itt_hit) ? 4 : (sl.type == BR_RET && rcnt > 0 ? 7 : 1), slot_ualt[k]);
     }
   }
 
@@ -1094,11 +1075,13 @@ struct BpuFtb {
                     const LoopPredHw::S2Update &s3_loop_bypass,
                     MainOutT &s3_out, BackTage::Meta &bt_meta_out,
                     uint8_t &sc_pred_mask_out, uint8_t &sc_low_conf_mask_out,
+                    uint16_t &can_skip_mask_out,
                     LoopPredHw::S2Update &loop_upd_out, S2LateStats &lstat) const {
     s3_out = s2_out;
     bt_meta_out = BackTage::Meta{};
     sc_pred_mask_out = 0;
     sc_low_conf_mask_out = 0x0fu;
+    can_skip_mask_out = 0;
     loop_upd_out = LoopPredHw::S2Update{};
     lstat = S2LateStats{};
     if (!ftb_hit || !bt_raw.valid || !sc_raw.valid) return false;
@@ -1190,11 +1173,47 @@ struct BpuFtb {
 
     sc_pred_mask_out = pm;
     sc_low_conf_mask_out = lm;
+    // Strict per-slot saturation mask (EXP-109): FTB1 hit + slot ctr saturated + ExTAGE/BackTAGE/SC/ITT saturated
+    uint16_t cskip = 0;
+    for (int k = 0; k < FTB_SLOTS; k++) {
+      const FtbSlot &sl = dec_ent.s[k];
+      if (!sl.valid || sl.offset >= FW) continue;
+      const pc_t bpc = (sl.offset == 0 && sl.carried)
+                           ? (base - SLOT_BYTES)
+                           : (base + static_cast<pc_t>(sl.offset) * SLOT_BYTES);
+      if (bpc >= bnd) continue;
+      bool skip = false;
+      if (sl.type == BR_DIRECT) {
+        const bool pdir = dirs[k];
+        const bool ftb_sat = pdir ? (sl.ctr == 3) : (sl.ctr == 0);
+        const auto &am = s2_ah_meta.ex_tage.s[k];
+        const bool ex_sat = !eff_ah_v || (
+            (am.pred == pdir) &&
+            ((am.pcpn >= EX_TN) ||
+             ((pdir ? (am.prov_cnt == 7) : (am.prov_cnt == 0)) &&
+              ((pdir == am.alt) || (am.prov_u == 3)))));
+        const auto &btm = bt_meta_out.s[k];
+        const bool bt_sat = !btm.hit || (pdir ? (btm.prov_cnt == 7) : (btm.prov_cnt == 0));
+        const bool sp = ((pm >> k) & 1u) != 0;
+        const bool lc = ((lm >> k) & 1u) != 0;
+        const bool sc_sat = !lc && (sp == pdir);
+        const bool lp_sat = !loop_upd_out.t[k].valid;
+        skip = ftb_sat && ex_sat && bt_sat && sc_sat && lp_sat;
+      } else if (br_ind(sl.type)) {
+        const auto &im = s2_ah_meta.itt;
+        const bool itt_sat = !eff_ah_v ||
+            (im.hit && (im.conf == 3) && (((im.u_mask >> im.hit_k) & 1u) != 0));
+        skip = (sl.ctr == 3) && itt_sat;
+      } else {
+        skip = (sl.ctr == 3);
+      }
+      if (skip) cskip |= static_cast<uint16_t>(1u << sl.offset);
+    }
+    can_skip_mask_out = cskip;
     if (!any_flip) return false;
 
     bool slot_tk[FTB_SLOTS] = {};
     s3_out = MainOutT{};
-    s3_out.meta = s2_out.meta;
     eval_ent(base, bnd, dec_ent, true, dirs, itt_hit, itt_tgt, rcnt, rtop, s3_out, slot_tk);
     if (s3_out.taken) {
       for (int k = 0; k < FTB_SLOTS; k++) {

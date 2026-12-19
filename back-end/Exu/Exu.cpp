@@ -81,6 +81,7 @@ void Exu::begin_cycle() {
   out.exu2id.ftq_idx = 0;
   out.exu2id.ftq_off = 0;
   out.exu2id.br_type = 0;
+  out.exu2id.br_taken = false;
 }
 
 // Reserve port 1 write-back two cycles before DIV finishes (ISS -> RR -> EX) and wake consumers one cycle before completion.
@@ -452,12 +453,14 @@ void Exu::exec() {
   out.exu2id.redirect_rob_flag = mispred ? (*oldest)->rob_flag : 0;
   out.exu2id.ftq_idx = mispred ? (*oldest)->ftq_idx : 0;
   out.exu2id.ftq_off = mispred ? (*oldest)->ftq_offset : 0;
+  out.exu2id.br_taken = false;
   if (mispred) {   // type of the mispredicted branch in the BPU's encoding (0 cond, 1 call, 2 ret, 3 indirect, 5 jal, 6 indirect call)
     const auto &u = *oldest;
     int t = 0;
     if (u->type == JAL) t = (oldest->dest_en && u->dest_areg == 1) ? 1 : 5;
     else if (u->type == JALR) t = (u->src1_areg == 1 && u->dest_areg == 0 && u->imm == 0) ? 2 : (u->dest_areg == 1) ? 6 : 3;
     out.exu2id.br_type = t;
+    out.exu2id.br_taken = (u->type == JAL || u->type == JALR) ? true : static_cast<bool>(u.br_taken);
   }
 }
 

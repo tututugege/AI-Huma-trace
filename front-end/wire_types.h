@@ -51,36 +51,6 @@ using instruction_fifo_size_t =
 static constexpr int instruction_fifo_size_t_BITS =
     ceil_log2_u32(INSTRUCTION_FIFO_SIZE + 1);
 
-// Prediction/training metadata that travels with a fetch group from the BPU
-// through PTAB and the front2back FIFO to the back end (all lanes of one group).
-template <int N>
-struct PredMetaT {
-  wire<1> alt_pred[N];
-  pcpn_t pcpn[N];
-  wire<16> blk_id[N];  // BPA_REPAIR: sequence number of the fetch block (key of the BPU's checkpoint record)
-  wire<8> ps_info[N];  // statistics only (BPA_STATS, docs/BPU_ACC.md): predicted type / target source / use-alt of the slot; no consumer in the pipeline
-
-  // Copy the first M lanes of a narrower bundle; the other lanes keep their value.
-  template <int M>
-  void assign_prefix(const PredMetaT<M> &s) {
-    static_assert(M <= N, "source bundle wider than destination");
-    for (int i = 0; i < M; i++) {
-      alt_pred[i] = s.alt_pred[i];
-      pcpn[i] = s.pcpn[i];
-      ps_info[i] = s.ps_info[i];
-      blk_id[i] = s.blk_id[i];
-    }
-  }
-
-  // Fields are stored at their declared hardware widths.
-  void mask() {
-    constexpr uint32_t kPcpnMask = (1u << pcpn_t_BITS) - 1u;
-    for (int i = 0; i < N; i++) {
-      pcpn[i] = static_cast<pcpn_t>(pcpn[i] & kPcpnMask);
-    }
-  }
-};using PredMeta = PredMetaT<FETCH_WIDTH>;
-
 // Unified FTQ-64 frontend write requests (applied in FtqIbuf::seq() at the clock edge)
 struct FtqFrontS0Req {
   wire<1> wr_en = false;
@@ -94,11 +64,13 @@ struct FtqFrontS2Req {
   pc_t slot_pc[FETCH_WIDTH] = {};
   wire<1> pred_dir[FETCH_WIDTH] = {};
   fetch_addr_t next_pc = 0;
-  PredMeta meta{};
-  // S3 late-override in-place FTQ patch (pure-FF from r_s3_q at S3)
+  uint16_t blk_id = 0;
+  // S3 late-override in-place FTQ patch & saturated-hit train-skip mask (pure-FF from r_s3_q at S3)
   wire<1> sc_patch_en = false;
   wire<1> sc_pred_dir[FETCH_WIDTH] = {};
   fetch_addr_t sc_next_pc = 0;
+  wire<1> s3_valid = false;
+  uint16_t s3_can_skip_mask = 0;
 };
 
 struct FtqFrontPdReq {
@@ -109,6 +81,10 @@ struct FtqFrontPdReq {
   wire<1> is_rvc[FETCH_WIDTH] = {};
   wire<1> pred_dir[FETCH_WIDTH] = {};
   fetch_addr_t next_pc = 0;
+  uint8_t slot_kind[FETCH_WIDTH] = {};
+  uint16_t br_mask = 0;
+  uint8_t end_off = 0;
+  wire<1> end_taken = false;
 };
 
 

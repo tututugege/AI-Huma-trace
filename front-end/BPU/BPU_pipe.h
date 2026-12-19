@@ -150,7 +150,6 @@ struct MainOut {
   uint8_t cghr_n = 0, cghr_bits = 0, sc_br_bwd = 0;
   bool rvc = false, carried = false;
   bool dir[FW] = {};
-  PredMeta meta;
 };
 
 struct Blk {
@@ -178,6 +177,7 @@ struct S3Blk {
   bool valid = false, s3_ovr = false, ftb_hit = false, s2_out_taken = false, s2_ah_self0 = false;
   uint16_t rec_id = 0;
   uint8_t sc_pred_mask = 0, sc_low_conf_mask = 0x0fu;
+  uint16_t can_skip_mask = 0;
   Blk blk{};
   FtbEnt ftb_ent{};
   MainOut s3_out{};
@@ -203,7 +203,7 @@ struct Decision {
 };
 
 // MODULE front.core.bpu_pipe
-//   CONTRACT comb_front  in: in.global_refetch in.global_reset in.in.ctrl in.in.redirect in.in.train in.pipe_dec in.rd.q  out: out.bpu_can_run out.bpu_output out.bpu_seq_txn out.pmu_l1_ovr out.pmu_ptab_stall
+//   CONTRACT comb_front  in: in.global_refetch in.global_reset in.in.arch in.in.ctrl in.in.redirect in.in.train in.pipe_dec in.rd.q  out: out.bpu_can_run out.bpu_output out.bpu_seq_txn out.pmu_l1_ovr out.pmu_ptab_stall
 class BpuPipe {
  public:
   struct In {
@@ -587,7 +587,7 @@ class BpuPipe {
     if (ty != BR_NONCTL && ft.nbr < FW) {
       FtbTrkBr &b = ft.br[ft.nbr++];
       b.offset = off; b.carried = false; b.is_rvc = rvc; b.type = ty;
-      b.actual_dir = taken; b.pred_dir = false; b.alt_pred = false; b.pcpn = TN; b.target = target;
+      b.actual_dir = taken; b.pred_dir = false; b.target = target;
     }
     push_arch(n.arch, pc, taken, target, ty);
     if (ty == BR_DIRECT) {
@@ -799,6 +799,8 @@ class BpuPipe {
 
     // Single-port 2-bank 1RW u_rec[512] write at S3 from pure FF R_s3 (0 S2 setup path, 0 2nd write port!)
     if (s3_blk.valid && !in.refetch) {
+      out.s3_valid = true;
+      out.s3_can_skip_mask = s3_blk.can_skip_mask;
       t.ftb_rec_v = true;
       fill_ftb_rec(t.ftb_rec, s3_blk.rec_id, s3_blk.blk.base, s3_blk.blk.ck,
                    s3_blk.blk.ah_v, s3_blk.blk.ah_key_base, s3_blk.blk.ah_key_ex_fh,
@@ -812,7 +814,7 @@ class BpuPipe {
       out.PTAB_write_enable = true;
       out.out_pred_base_pc = d.blk->base;
       for (int i = 0; i < FW; i++) out.out_pred_dir[i] = d.out.dir[i];
-      out.meta = d.out.meta;
+      out.out_blk_id = seq0;
       out.predict_next_fetch_address = d.out.next;
       t.rec_v = true;
       t.rec.ck = d.blk->ck; t.rec.base = d.blk->base; t.rec.id = seq0; t.rec.epoch = epoch0; t.rec.valid = true;
@@ -847,7 +849,6 @@ class BpuPipe {
           }
         }
       }
-      for (int i = 0; i < FW; i++) out.meta.blk_id[i] = seq0;
       n.blk_seq = seq0 + 1;
     }
 
@@ -875,6 +876,7 @@ class BpuPipe {
       MainOut s3_o{};
       BackTage::Meta bt_m{};
       uint8_t sc_pm = 0, sc_lm = 0x0fu;
+      uint16_t cskip_m = 0;
       LoopPredHw::S2Update lupd{};
       BpuFtb::S2LateStats lstat{};
       const bool fl = ftb_.s2_late_eval(
@@ -882,7 +884,7 @@ class BpuPipe {
           s2_blk.ah_v || d.s2_ah_self0, d.s2_ah_meta,
           d.s2_itt_hit, d.s2_itt_tgt, s2_blk.ck.ras_cnt, s2_blk.ck.ras_top,
           d.out, bt_ix, s2_bt_raw_cur, s2_sc_raw_cur, s3_lp_bypass,
-          s3_o, bt_m, sc_pm, sc_lm, lupd, lstat);
+          s3_o, bt_m, sc_pm, sc_lm, cskip_m, lupd, lstat);
       const bool ovr_s3 = fl && disagree(s3_o, d.out);
       if (ovr_s3) {
         t.st_bt_flip = lstat.bt_flipped;
@@ -890,7 +892,7 @@ class BpuPipe {
         t.st_loop_flip = lstat.loop_flipped;
       }
       n.R_s3 = S3Blk{true, ovr_s3, s2_ftb_raw.ftb_hit, d.out.taken, d.s2_ah_self0,
-                     seq0, sc_pm, sc_lm, s2_blk, s2_ftb_raw.ent,
+                     seq0, sc_pm, sc_lm, cskip_m, s2_blk, s2_ftb_raw.ent,
                      ovr_s3 ? s3_o : d.out, d.s2_meta, d.s2_ah_meta, bt_m, lupd};
     } else {
       n.R_s3.valid = false;
@@ -987,8 +989,6 @@ class BpuPipe {
         br.type = q.type;
         br.actual_dir = q.actual_dir;
         br.pred_dir = q.pred_dir;
-        br.alt_pred = q.alt_pred;
-        br.pcpn = q.pcpn;
         br.target = q.target;
         pop_ent.valid = true;
         pop_ent.rc = rc;
@@ -1012,7 +1012,7 @@ class BpuPipe {
         t.loop_cm_ev = Txn::LoopCmEv{e.q.pc, e.q.type, e.q.actual_dir, e.q.pred_dir};
       }
       fpr::up(static_cast<uint32_t>(e.q.pc), e.q.actual_dir, e.q.type, static_cast<uint32_t>(e.q.target), e.q.pred_dir,
-              e.q.pcpn, e.q.is_rvc, static_cast<uint64_t>(static_cast<uint32_t>(e.rc.base)),
+              TN, e.q.is_rvc, static_cast<uint64_t>(static_cast<uint32_t>(e.rc.base)),
               (static_cast<uint32_t>(e.br.carried) << 4) | static_cast<uint32_t>(e.br.offset));
     }
     t.next_train_pipe = pop_ent;
@@ -1212,27 +1212,27 @@ class BpuPipe {
       }
     }
 
-    // ---- Step 4: Architectural history/RAS/LoopPredHw advance & commit push into 16-entry BRQ ----
-    for (int i = 0; i < COMMIT_WIDTH; i++) {
-      if (!in.in_upd_valid[i]) continue;
-      const uint8_t ty = in.in_actual_br_type[i];
-      const bool taken = (ty != BR_NONCTL) && in.in_actual_dir[i];
-      const pc_t pc = in.in_update_base_pc[i];
-      push_arch(n.arch, pc, taken, in.in_actual_targets[i], ty);
+    // ---- Step 4: Architectural history/RAS (1 block/cycle) & 1-entry T0 handoff (EXP-109) ----
+    if (in.arch_taken_valid) {
+      for (int i = 0; i < hsym_; i++) n.arch.push((in.arch_hsym >> i) & 1);
+    }
+    if (in.arch_ras_op == 1) n.aras.push(in.arch_ras_val);
+    else if (in.arch_ras_op == 2) n.aras.pop();
+    if (in.train_valid) {
+      const uint8_t ty = in.train_br_type;
+      const bool taken = (ty != BR_NONCTL) && in.train_actual_dir;
       if (ty == BR_DIRECT) {
-        ScHistHelpers::push_scalar(n.arch_cghr, n.arch_bw_hist, n.arch_imli, taken, in.in_actual_targets[i] < pc);
+        ScHistHelpers::push_scalar(n.arch_cghr, n.arch_bw_hist, n.arch_imli, taken, in.train_target < in.train_pc);
       }
-      if (br_call(ty)) n.aras.push(pc + ilen_of(in.in_update_is_rvc[i]));
-      else if (ty == BR_RET) n.aras.pop();
       if (ty != BR_NONCTL && ft.brq_n < FTB_BRQ_N) {
         FtbBrqEnt &q = ft.brq[(ft.brq_h + ft.brq_n) % FTB_BRQ_N];
-        q.blk_id = in.in_blk_id[i]; q.pc = pc; q.is_rvc = in.in_update_is_rvc[i];
-        q.type = ty; q.actual_dir = taken; q.pred_dir = in.in_pred_dir[i];
-        q.alt_pred = in.in_alt_pred[i]; q.pcpn = in.in_pcpn[i]; q.target = in.in_actual_targets[i];
+        q.blk_id = in.train_blk_id; q.pc = in.train_pc; q.is_rvc = in.train_is_rvc;
+        q.type = ty; q.actual_dir = taken; q.pred_dir = in.train_pred_dir;
+        q.target = in.train_target;
         ft.brq_n++;
       }
     }
-    // 2-bank (even/odd) 1RW u_rec pre-read for next cycle's BRQ head (write-priority on S3 ftb_rec_v)
+    // 2-bank (even/odd) 1RW u_rec pre-read for next cycle's T0 handoff (write-priority on S3 ftb_rec_v)
     if (ft.brq_n > 0) {
       const uint16_t next_id = ft.brq[ft.brq_h].blk_id;
       const bool conflict = t.ftb_rec_v && ((next_id & 1u) == (t.ftb_rec.id & 1u));

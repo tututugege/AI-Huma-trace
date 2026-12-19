@@ -499,20 +499,20 @@ struct InputPayload {
   wire<1> refetch;
   fetch_addr_t refetch_address;
   wire<1> icache_read_ready;
-  // commit-stream update
-  pc_t in_update_base_pc[CW];
-  wire<1> in_update_is_rvc[CW];   // the committed instruction is 16 bits (RVC=1): its fall-through / return address is pc + 2
-  wire<1> in_upd_valid[CW];
-  wire<1> in_actual_dir[CW];
-  br_type_t in_actual_br_type[CW];
-  target_addr_t in_actual_targets[CW];
-  wire<1> in_pred_dir[CW];
-  wire<1> in_alt_pred[CW];
-  pcpn_t in_pcpn[CW];
-  tage_tag_t in_tage_tags[CW][TN];
-  tage_idx_t in_tage_idxs[CW][TN];
-  uint16_t in_blk_id[CW];
-  wire<1> in_ftq_is_last[CW];
+  // Single-branch/cycle FTQ train_ptr drain packet (EXP-109)
+  wire<1> train_valid;
+  pc_t train_pc;
+  wire<1> train_is_rvc;
+  wire<1> train_actual_dir;
+  br_type_t train_br_type;
+  target_addr_t train_target;
+  wire<1> train_pred_dir;
+  uint16_t train_blk_id;
+  // Single-block/cycle architectural history & RAS update (EXP-109)
+  wire<1> arch_taken_valid;
+  uint8_t arch_hsym;
+  uint8_t arch_ras_op;
+  target_addr_t arch_ras_val;
   PdInfo pd;
   wire<1> rf_valid;    // BPA_REPAIR: the refetch is a backend branch mispredict
   uint16_t rf_blk; uint8_t rf_slot, rf_type; pc_t rf_pc; wire<1> rf_is_rvc;
@@ -525,8 +525,10 @@ struct OutputPayload {
   fetch_addr_t predict_next_fetch_address;
   wire<1> PTAB_write_enable;
   wire<1> out_pred_dir[FW];
-  PredMeta meta;
+  uint16_t out_blk_id = 0;
   pc_t out_pred_base_pc;
+  wire<1> s3_valid;
+  uint16_t s3_can_skip_mask;
 };
 
 }  // namespace bpuf

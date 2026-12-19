@@ -331,6 +331,7 @@ constexpr int DISBUF_SIZE = 16;  // 16-entry ring dispatch buffer between Rename
 static_assert(is_power_of_two_u64(DISBUF_SIZE) && DISBUF_SIZE >= 2 * DECODE_WIDTH,
               "DISBUF_SIZE must be a power of two >= 2 * DECODE_WIDTH");
 constexpr int FTQ_SIZE = 64;
+constexpr int FTQ_TRAIN_LAG = 24;
 static_assert(is_power_of_two_u64(FTQ_SIZE), "FTQ_SIZE must be a power of two");
 
 // ============================================================

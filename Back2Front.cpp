@@ -30,48 +30,22 @@ void Back2Front::seq() {
   d.in.redirect.rf_is_rvc = bo.rf_is_rvc;
   d.in.ctrl.itlb_flush = bo.itlb_flush;
   d.in.ctrl.fence_i = bo.fence_i;
-  for (int i = 0; i < COMMIT_WIDTH; i++) {
-    const InstInfo *inst = &bo.commit_entry[i].uop;
-    const auto &commit_extra = bo.commit_extra[i];
-    const auto &ftq_info = bo.commit_ftq[i];
-    d.in.train[i].valid = bo.commit_entry[i].valid;
-
-    if (d.in.train[i].valid) {
-      d.in.train[i].pred_dir = ftq_info.pred_taken;
-      d.in.train[i].base_pc = ftq_info.pc;
-      d.in.train[i].is_rvc = ftq_info.is_rvc;
-      d.in.train[i].actual_dir =
-          ((*inst)->type == JAL || (*inst)->type == JALR) ? true : inst->br_taken;
-      d.in.train[i].target =
-          (is_branch((*inst)->type) || (*inst)->type == JAL || (*inst)->type == JALR)
-              ? bo.commit_entry[i].uop.diag_val
-              : ftq_info.pc + ilen_of(ftq_info.is_rvc);
-      int br_type = BR_NONCTL;
-      if (is_branch((*inst)->type)) {
-        br_type = BR_DIRECT;
-      }
-      if ((*inst)->type == JAL) {
-        br_type = BR_JAL;
-      }
-      if ((*inst)->type == JAL && inst->dest_en && (*inst)->dest_areg == 1) {
-        br_type = BR_CALL;
-      } else if ((*inst)->type == JALR) {
-        if (commit_extra.src1_areg == 1 && (*inst)->dest_areg == 0 &&
-            commit_extra.imm == 0)
-          br_type = BR_RET;
-        else if ((*inst)->dest_areg == 1)
-          br_type = BR_ICALL;
-        else
-          br_type = BR_IDIRECT;
-      }
-
-      d.in.train[i].br_type = br_type;
-      d.in.train[i].alt_pred = ftq_info.alt_pred;
-      d.in.train[i].pcpn = ftq_info.pcpn;
-      d.in.train[i].blk_id = ftq_info.blk_id;
-      d.in.train[i].ftq_is_last = ftq_info.ftq_is_last;
-    }
+  // Single-branch/cycle FTQ train_ptr drain + single-block/cycle arch history/RAS update (EXP-109)
+  const auto &ft = bo.ftq_train;
+  d.in.train.valid = ft.valid;
+  if (ft.valid) {
+    d.in.train.base_pc = ft.base_pc;
+    d.in.train.is_rvc = ft.is_rvc;
+    d.in.train.pred_dir = ft.pred_dir;
+    d.in.train.actual_dir = ft.actual_dir;
+    d.in.train.br_type = ft.br_type;
+    d.in.train.target = ft.target;
+    d.in.train.blk_id = ft.blk_id;
   }
+  d.in.arch.taken_valid = ft.arch_taken_valid;
+  d.in.arch.hsym = ft.arch_hsym;
+  d.in.arch.ras_op = ft.arch_ras_op;
+  d.in.arch.ras_val = ft.arch_ras_val;
 
   if (bo.mispred || bo.flush) {
     d.in.redirect.address = bo.redirect_pc;

@@ -202,8 +202,6 @@ void Rob::commit() {
     out.rob_commit.commit_entry[k].valid = true;
     out.rob_commit.commit_entry[k].uop = u;
     if (k == 0 && single && !intr && h_priv_ill) out.rob_commit.commit_entry[k].uop.illegal_inst = true;
-    out.rob_commit.commit_extra[k].src1_areg = u->src1_areg;
-    out.rob_commit.commit_extra[k].imm = u->imm;
   }
   if (single) single_actions(q.cent(q.c_head).uop, h_priv_ill);
 
@@ -490,8 +488,6 @@ void Rob::report_commit() {
     o.commit_entry[i].valid = c.valid && !no_commit;
     if (!c.valid || no_commit) continue;
     o.commit_entry[i].uop = c.uop;
-    o.commit_extra[i] = out.rob_commit.commit_extra[i];
-    o.commit_ftq[i] = in.ftq_commit_info->resp[i];
     if (o.flush) o.commit_entry[i].uop.diag_val = o.redirect_pc;
     if (no_commit) continue;
     if (tbhook::fs_dirty_at_commit((uint64_t)c.uop->dbg.inst_idx)) { out.rob2csr.fs_dirty = true; if (getenv("REWIND_TRACE")) fprintf(stderr, "[FSC] pc=%llx uid=%llu\n", (unsigned long long)c.uop->dbg.pc, (unsigned long long)c.uop->dbg.inst_idx); }
