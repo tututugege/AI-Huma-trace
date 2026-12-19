@@ -256,6 +256,10 @@ inline bool eval_alu(uint32_t in, X pc, X a, X b, X &r) {
       return false;
     case 0x34: if (f3 == 1) { r = a ^ ((X)1 << (b & sm)); return true; } return false;
     case 0x04: if (XL == 32 && f3 == 4 && rs2f == 0) { r = a & 0xffff; return true; } return false;   // zext.h (rv32; on rv64 it is op 0x3b)
+    case 0x07:
+      if (f3 == 5) { r = (b == 0) ? 0 : a; return true; }   // czero.eqz (Zicond)
+      if (f3 == 7) { r = (b != 0) ? 0 : a; return true; }   // czero.nez (Zicond)
+      return false;
     }
     return false;
   }
