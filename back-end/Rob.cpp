@@ -488,7 +488,11 @@ void Rob::report_commit() {
     o.commit_entry[i].uop = c.uop;
     if (o.flush) o.commit_entry[i].uop.diag_val = o.redirect_pc;
     if (no_commit) continue;
-    if (tbhook::fs_dirty_at_commit((uint64_t)c.uop->dbg.inst_idx)) { out.rob2csr.fs_dirty = true; if (getenv("REWIND_TRACE")) fprintf(stderr, "[FSC] pc=%llx uid=%llu\n", (unsigned long long)c.uop->dbg.pc, (unsigned long long)c.uop->dbg.inst_idx); }
+    if (tbhook::fs_dirty_at_commit((uint64_t)c.uop->dbg.inst_idx)) {
+      out.rob2csr.fs_dirty = true;
+      static const bool rw_tr = std::getenv("REWIND_TRACE") != nullptr;
+      if (rw_tr) fprintf(stderr, "[FSC] pc=%llx uid=%llu\n", (unsigned long long)c.uop->dbg.pc, (unsigned long long)c.uop->dbg.inst_idx);
+    }
     tbhook::on_commit((uint64_t)c.uop->dbg.inst_idx);
   }
   if (!no_commit)

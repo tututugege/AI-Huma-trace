@@ -24,19 +24,6 @@ void Ren::init() {
   fp_freelist_sanity(r.f);
 }
 
-// Move elimination rule (1-hop intra-group bypass; unbounded arch_cnt up to RAT_NUM=33 fits in 6 bits):
-// a move-shaped instruction is eliminated unless its source is produced by an older eliminated move in the same group.
-bool Ren::elim_refs_ok(int i) const {
-  const Regs &q = q_;
-  const int s1 = q.inst_r[i]->src1_areg;
-  int producer = -1;
-  for (int j = 0; j < i; j++) {
-    if (!q.inst_valid[j] || !q.inst_r[j].dest_en) continue;
-    if (q.inst_r[j]->dest_areg != 0 && !q.inst_r[j]->dest_fp && q.inst_r[j]->dest_areg == s1) producer = j;
-  }
-  return producer < 0 || !elim_[producer];
-}
-
 // Destination tags from the free lists, in order (each domain from its own; the first instruction that finds its list
 // or local RenLog empty stalls itself and everything behind it: ren2dis.valid = 0), then the source / old-destination
 // lookup in the speculative RAT, where an older instruction of the same group that writes the same architectural
@@ -50,11 +37,15 @@ void Ren::comb_rename() {
   int log_left = ROB_NUM - q.ren_log_used;
   bool stall = q.walk_active;
   bool stall_rob = false, stall_preg = false;
+  bool any_valid = false;
+  bool any_fp = false;
+  uint32_t elim_areg_mask = 0;  // bit a set iff youngest prior int writer to areg a was an eliminated move
   for (int i = 0; i < DECODE_WIDTH; i++) {
     alloc_reg_[i] = 0;
     elim_[i] = false;
     out.ren2dis.valid[i] = false;
     if (!q.inst_valid[i]) continue;
+    any_valid = true;
     if (!stall) {
       if (log_left > 0) {
         log_left--;
@@ -64,13 +55,16 @@ void Ren::comb_rename() {
       }
     }
     const Uop &u = q.inst_r[i];
-    if (is_move_shape(u) && elim_refs_ok(i)) {
+    const UopS &us = *u.operator->();
+    if (us.dest_fp || us.src1_fp || us.src2_fp || us.src3_en) any_fp = true;
+    const bool is_elim = is_move_shape(u) && (((elim_areg_mask >> us.src1_areg) & 1u) == 0u);
+    if (is_elim) {
       elim_[i] = true;
       out.ren2dis.valid[i] = !stall;
     } else if (!u.dest_en) {
       out.ren2dis.valid[i] = !stall;
     } else {
-      const int fp = u->dest_fp ? 1 : 0;
+      const int fp = us.dest_fp ? 1 : 0;
       if (!stall) {
         if (left[fp] > 0) {
           alloc_reg_[i] = fp ? q.f.free_list[next[1]] : q.x.free_list[next[0]];
@@ -83,34 +77,40 @@ void Ren::comb_rename() {
         }
       }
     }
+    if (u.dest_en && !us.dest_fp && us.dest_areg != 0) {
+      const uint32_t bit = 1u << us.dest_areg;
+      if (is_elim) elim_areg_mask |= bit;
+      else elim_areg_mask &= ~bit;
+    }
   }
   g_pmu_back.ren_rob_full = stall_rob;
   g_pmu_back.ren_no_preg = stall_preg;
+  if (!any_valid) return;
 
-  wire<PRF_IDX_WIDTH> dest_of[DECODE_WIDTH];  // final destination tag of each slot (an eliminated move: its source)
+  wire<PRF_IDX_WIDTH> cur_x[ARF_NUM + 1];
+  std::memcpy(cur_x, q.x.spec, sizeof(cur_x));
+  wire<PRF_IDX_WIDTH> cur_f[FP_ARF_NUM];
+  if (any_fp) std::memcpy(cur_f, q.f.spec, sizeof(cur_f));
+
   for (int i = 0; i < DECODE_WIDTH; i++) {
-    dest_of[i] = alloc_reg_[i];
     // static fields live in the uop pool: an invalid slot holds the handle of an instruction that has left the stage
     if (!q.inst_valid[i]) continue;
     Uop &r = out.ren2dis.uop[i];
     r = q.inst_r[i];
-    r->dest_preg = alloc_reg_[i];
+    UopS &rs = *r.operator->();
+    rs.dest_preg = alloc_reg_[i];
     // EXP-020: a newly allocated physical register holds no stale value; the taint of a squashed wrong-path producer (a mispredict does not clear the table) must not leak to its next owner
-    if (r.dest_en && !elim_[i] && alloc_reg_[i] != 0 && alloc_reg_[i] < TAG_NUM) msd::taint[alloc_reg_[i]] = msd::TV{};
-    auto lookup = [&](int areg, bool fp) {
-      wire<PRF_IDX_WIDTH> p = fp ? q.f.spec[areg] : q.x.spec[areg];
-      for (int j = 0; j < i; j++) {
-        const Uop &o = q.inst_r[j];
-        if (!q.inst_valid[j] || !o.dest_en || bool(o->dest_fp) != fp) continue;
-        if (o->dest_areg == areg && (fp || areg != 0)) p = dest_of[j];
-      }
-      return p;
-    };
-    r->src1_preg = lookup(r->src1_areg, r->src1_fp);
-    r->src2_preg = lookup(r->src2_areg, r->src2_fp);
-    if (r->src3_en) r->src3_preg = lookup(r->src3_areg, r->src3_fp);
-    r->old_dest_preg = lookup(r->dest_areg, r->dest_fp);
-    if (elim_[i]) dest_of[i] = r->dest_preg = r->src1_preg;
+    if (msd::active_cnt && r.dest_en && !elim_[i]) msd::clear_one(alloc_reg_[i]);
+    rs.src1_preg = rs.src1_fp ? cur_f[rs.src1_areg] : cur_x[rs.src1_areg];
+    rs.src2_preg = rs.src2_fp ? cur_f[rs.src2_areg] : cur_x[rs.src2_areg];
+    if (rs.src3_en) rs.src3_preg = rs.src3_fp ? cur_f[rs.src3_areg] : cur_x[rs.src3_areg];
+    rs.old_dest_preg = rs.dest_fp ? cur_f[rs.dest_areg] : cur_x[rs.dest_areg];
+    wire<PRF_IDX_WIDTH> final_dest = alloc_reg_[i];
+    if (elim_[i]) final_dest = rs.dest_preg = rs.src1_preg;
+    if (r.dest_en) {
+      if (rs.dest_fp) cur_f[rs.dest_areg] = final_dest;
+      else if (rs.dest_areg != 0) cur_x[rs.dest_areg] = final_dest;
+    }
   }
 }
 

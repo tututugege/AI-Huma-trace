@@ -110,5 +110,4 @@ private:
   bool elim_[DECODE_WIDTH];                       // move elimination: renamed away, takes no free tag
   bool fire_[DECODE_WIDTH];                       // the slot went to dispatch
   bool s2_ready_ = false;                         // Stage 2 ready to accept next group from Stage 1
-  bool elim_refs_ok(int i) const;
 };

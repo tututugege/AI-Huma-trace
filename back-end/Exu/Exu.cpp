@@ -35,6 +35,7 @@ void Exu::init() {
   int agu = 0, sdu = 0;
   q_ = {};
   div_fu_idx = -1;
+  active_pipe_iter_mask_ = 0;
   units.clear();
   for (int i = 0; i < ISSUE_WIDTH; i++) {
     port_slot_valid[i] = false;
@@ -119,18 +120,27 @@ void Exu::ready() {
     static_assert(ALU_NUM == 6 && LSU_AGU_COUNT == 5 && LSU_SDU_COUNT == 2 && IQ_ALU_PORT_BASE == 0 &&
                   IQ_AGU_PORT_BASE == 6 && IQ_STD_PORT_BASE == 11,
                   "PRF bank arb requestor map expects 6 ALU + 5 AGU + 2 STD ports");
+    static constexpr int kPrfWords = (PRF_NUM + 63) / 64;
+    uint64_t wb_mask[kPrfWords] = {};
+    for (int l = 0; l < INT_WB_LANES; l++) {
+      if (q_.wb_pipe_q[l].wen && q_.wb_pipe_q[l].preg < PRF_NUM) {
+        const uint16_t p = q_.wb_pipe_q[l].preg;
+        wb_mask[p >> 6] |= 1ULL << (p & 63);
+      }
+    }
     auto wb_hits = [&](uint16_t preg) -> bool {
-      for (int l = 0; l < INT_WB_LANES; l++)
-        if (q_.wb_pipe_q[l].wen && q_.wb_pipe_q[l].preg == preg) return true;
-      return false;
+      return (wb_mask[preg >> 6] >> (preg & 63)) & 1ULL;
     };
     auto mk_req = [&](int p, int s) -> RfReq {
       const auto &re = q_.rr_q.iss_entry[p];
-      const bool src_en = (s == 0) ? static_cast<bool>(re.uop->src1_en) : static_cast<bool>(re.uop->src2_en);
-      const uint16_t preg = static_cast<uint16_t>((s == 0) ? re.uop->src1_preg : re.uop->src2_preg);
+      if (!re.valid) return {false, p, 0};
+      const UopS &us = *re.uop.operator->();
+      const bool src_en = (s == 0) ? static_cast<bool>(us.src1_en) : static_cast<bool>(us.src2_en);
+      if (!src_en) return {false, p, 0};
+      const uint16_t preg = static_cast<uint16_t>((s == 0) ? us.src1_preg : us.src2_preg);
       const bool exu_byp = (s == 0) ? ((re.src_byp & 1u) != 0) : ((re.src_byp & 2u) != 0);
       const bool lsu_byp = (s == 0) ? ((re.src_byp & 4u) != 0) : ((re.src_byp & 8u) != 0);
-      const bool req = re.valid && src_en && preg != 0 && preg < PRF_NUM && !exu_byp && !lsu_byp && !wb_hits(preg);
+      const bool req = preg != 0 && preg < PRF_NUM && !exu_byp && !lsu_byp && !wb_hits(preg);
       return {req, p, preg};
     };
     const bool std0_borrow_s1 =
@@ -268,24 +278,29 @@ void Exu::exec() {
   const int64_t now = sim_time;
 
   // flush applied to the instructions held inside PIPE / ITER units
-  if (flush_any) {
-    for (FuUnit &f : units) {
+  if (flush_any && active_pipe_iter_mask_) {
+    for (uint64_t m = active_pipe_iter_mask_; m; m &= m - 1) {
+      const int idx = __builtin_ctzll(m);
+      FuUnit &f = units[idx];
       if (f.mode == FuMode::PIPE && f.count) {
         if (flush_all) {
           f.count = 0;
+          active_pipe_iter_mask_ &= ~(1ULL << idx);
         } else {
-          int m = 0;
+          int kept = 0;
           for (int k = 0; k < f.count; k++) {
             const int s = f.head + k >= f.depth ? f.head + k - f.depth : f.head + k;
             if (is_br_killed(f.ring[s].uop, (*in.dec_bcast))) continue;
-            if (m != k) f.ring[f.head + m >= f.depth ? f.head + m - f.depth : f.head + m] = f.ring[s];
-            m++;
+            if (kept != k) f.ring[f.head + kept >= f.depth ? f.head + kept - f.depth : f.head + kept] = f.ring[s];
+            kept++;
           }
-          f.count = m;
+          f.count = kept;
+          if (kept == 0) active_pipe_iter_mask_ &= ~(1ULL << idx);
         }
       } else if (f.mode == FuMode::ITER && f.busy && (flush_all || is_br_killed(f.cur, (*in.dec_bcast)))) {
         f.busy = false;
         f.done = 0;
+        active_pipe_iter_mask_ &= ~(1ULL << idx);
       }
     }
   }
@@ -322,6 +337,7 @@ void Exu::exec() {
       fu::compute(f.kind, e.uop);
       e.done_cycle = now + f.depth - 1;
       f.push_back(e);
+      active_pipe_iter_mask_ |= (1ULL << target);
       break;
     }
     case FuMode::ITER:
@@ -330,12 +346,14 @@ void Exu::exec() {
       fu::compute(f.kind, f.cur);
       f.done = now + fu::iter_latency(f.kind, f.cur);
       f.busy = true;
+      active_pipe_iter_mask_ |= (1ULL << target);
       break;
     }
   }
 
-  // completing PIPE / ITER units
-  for (size_t i = 0; i < units.size(); i++) {
+  // completing PIPE / ITER units (only walk currently active units)
+  for (uint64_t m = active_pipe_iter_mask_; m; m &= m - 1) {
+    const int i = __builtin_ctzll(m);
     FuUnit &f = units[i];
     if (f.mode == FuMode::PIPE && f.count && f.front().done_cycle <= now) {
       cinst[i] = &f.front().uop;
@@ -402,9 +420,16 @@ void Exu::exec() {
 
   // units pop what was consumed
   for (uint64_t m = consumed; m; m &= m - 1) {
-    FuUnit &f = units[__builtin_ctzll(m)];
-    if (f.mode == FuMode::PIPE) f.pop_front();
-    else if (f.mode == FuMode::ITER) { f.busy = false; f.done = 0; }
+    const int idx = __builtin_ctzll(m);
+    FuUnit &f = units[idx];
+    if (f.mode == FuMode::PIPE) {
+      f.pop_front();
+      if (f.count == 0) active_pipe_iter_mask_ &= ~(1ULL << idx);
+    } else if (f.mode == FuMode::ITER) {
+      f.busy = false;
+      f.done = 0;
+      active_pipe_iter_mask_ &= ~(1ULL << idx);
+    }
   }
 
   // LSU write-backs (1-cycle registered): a load (or SC) and a store address complete in the ROB

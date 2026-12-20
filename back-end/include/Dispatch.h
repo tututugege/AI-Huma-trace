@@ -32,6 +32,12 @@ private:
   // per port: the slot it was given, -1 if none this cycle
   int stq_port_owner[MAX_STQ_DISPATCH_WIDTH];
   int ldq_port_owner[MAX_LDQ_DISPATCH_WIDTH];
+  // per-cycle scratch for comb_dispatch/wake (avoids O(W*cancel) and O(W^2) scans)
+  uint16_t wake_cancel_pregs_[LSU_LOAD_WB_WIDTH + ALU_NUM] = {};
+  int wake_cancel_n_ = 0;
+  bool wake_any_cancel_ = false;
+  uint16_t wake_older_pregs_[DECODE_WIDTH] = {};
+  int wake_older_n_ = 0;
 
 
 public:

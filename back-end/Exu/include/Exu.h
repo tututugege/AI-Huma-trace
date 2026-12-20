@@ -113,5 +113,6 @@ private:
   ExuInst port_slot[ISSUE_WIDTH] = {};
   std::vector<int> port_fus[ISSUE_WIDTH];  // FU indices of each port, in write-back priority order
   uint64_t port_fu_mask[ISSUE_WIDTH] = {};
+  uint64_t active_pipe_iter_mask_ = 0;     // bitmask of PIPE/ITER units currently holding >= 1 uop
   int div_fu_idx = -1;
 };

@@ -60,11 +60,11 @@ void Dispatch::comb_alloc() {
   for (int i = 0; i < DECODE_WIDTH; i++) {
     iq_blk[i] = -1;
     iq_blk_width[i] = false;
+    out.dis2rob.valid[i] = q.inst_valid[i];
+    if (!q.inst_valid[i]) continue;   // (an invalid slot's handle names an instruction that has left: its pool entry is not written)
     Uop &u = out.dis2rob.uop[i];
     u = q.inst_r[i];
     u.cplt_mask = 0;
-    out.dis2rob.valid[i] = q.inst_valid[i];
-    if (!q.inst_valid[i]) continue;   // (an invalid slot's handle names an instruction that has left: its pool entry is not written)
     const int pos = static_cast<int>(in.rob2dis->enq_idx) + rob_k++;
     u->rob_idx = pos % ROB_NUM;
     u->rob_flag = static_cast<bool>(in.rob2dis->rob_flag) ^ (pos >= ROB_NUM);
@@ -95,25 +95,29 @@ void Dispatch::comb_alloc() {
 void Dispatch::wake(int i) {
   const Regs &q = q_;
   Uop &u = out.dis2rob.uop[i];
-  auto is_cn = [&](uint32_t preg) {
-    for (int p = 0; p < LSU_LOAD_WB_WIDTH; p++)
-      if (in.lsu_awake->cancel[p].valid && in.lsu_awake->cancel[p].preg == preg) return true;
-    for (int a = 0; a < ALU_NUM; a++)
-      if (in.iss_awake->cancel[a].valid && in.iss_awake->cancel[a].preg == preg) return true;
+  const UopS &us = *u.operator->();
+  const IssAwakeIO &w = *in.iss_awake;
+  auto is_cn = [&](uint32_t preg) -> bool {
+    if (!wake_any_cancel_) return false;
+    for (int k = 0; k < wake_cancel_n_; k++)
+      if (wake_cancel_pregs_[k] == preg) return true;
     return false;
   };
-  u.src1_busy = u->src1_en ? (q.busy_table[u->src1_preg] || is_cn(u->src1_preg)) : false;
-  u.src2_busy = u->src2_en ? (q.busy_table[u->src2_preg] || is_cn(u->src2_preg)) : false;
-  u.src3_busy = u->src3_en ? (q.busy_table[u->src3_preg] || is_cn(u->src3_preg)) : false;
-  apply_wakeup_to_uop(u);
-  for (int j = 0; j < i; j++) {
-    const Uop &o = out.dis2rob.uop[j];
-    if (!out.dis2rob.valid[j] || !o.dest_en || (o->dest_areg == 0 && !o->dest_fp)) continue;
-    if (is_eliminated_move(o)) continue;  // its register is its source's: no writer to wait for
-    if (u->src1_en && u->src1_preg == o->dest_preg) u.src1_busy = true;
-    if (u->src2_en && u->src2_preg == o->dest_preg) u.src2_busy = true;
-    if (u->src3_en && u->src3_preg == o->dest_preg) u.src3_busy = true;
+  bool b1 = us.src1_en ? (q.busy_table[us.src1_preg] || is_cn(us.src1_preg)) : false;
+  bool b2 = us.src2_en ? (q.busy_table[us.src2_preg] || is_cn(us.src2_preg)) : false;
+  bool b3 = us.src3_en ? (q.busy_table[us.src3_preg] || is_cn(us.src3_preg)) : false;
+  if (b1 && w.woken(us.src1_preg)) b1 = false;
+  if (b2 && w.woken(us.src2_preg)) b2 = false;
+  if (b3 && w.woken(us.src3_preg)) b3 = false;
+  for (int j = 0; j < wake_older_n_; j++) {
+    const uint16_t dp = wake_older_pregs_[j];
+    if (us.src1_en && us.src1_preg == dp) b1 = true;
+    if (us.src2_en && us.src2_preg == dp) b2 = true;
+    if (us.src3_en && us.src3_preg == dp) b3 = true;
   }
+  u.src1_busy = b1;
+  u.src2_busy = b2;
+  u.src3_busy = b3;
 }
 
 // One pass in slot order: each slot's busy bits; then, up to the first slot that does not fire, its uops, whether they
@@ -124,6 +128,13 @@ void Dispatch::comb_dispatch() {
   const Regs &q = q_;
   for (int i = 0; i < IQ_NUM; i++)
     for (int k = 0; k < MAX_IQ_DISPATCH_WIDTH; k++) out.dis2iss.req[i][k].valid = false;
+  wake_cancel_n_ = 0;
+  for (int p = 0; p < LSU_LOAD_WB_WIDTH; p++)
+    if (in.lsu_awake->cancel[p].valid) wake_cancel_pregs_[wake_cancel_n_++] = static_cast<uint16_t>(in.lsu_awake->cancel[p].preg);
+  for (int a = 0; a < ALU_NUM; a++)
+    if (in.iss_awake->cancel[a].valid) wake_cancel_pregs_[wake_cancel_n_++] = static_cast<uint16_t>(in.iss_awake->cancel[a].preg);
+  wake_any_cancel_ = (wake_cancel_n_ != 0);
+  wake_older_n_ = 0;
   const bool global_flush = in.rob_bcast->flush || in.dec_bcast->mispred || in.rob2dis->stall;
   int usage[IQ_NUM] = {0};
   int ld0_use = 0, ld1_use = 0, sta_use = 0;
@@ -161,7 +172,13 @@ void Dispatch::comb_dispatch() {
   for (int i = 0; i < DECODE_WIDTH; i++) {
     out.dis2rob.dis_fire[i] = false;
     fit_[i] = true;
-    if (out.dis2rob.valid[i]) wake(i);   // (a slot that waits keeps them in the stage register)
+    if (out.dis2rob.valid[i]) {
+      wake(i);   // (a slot that waits keeps them in the stage register)
+      const Uop &uo = out.dis2rob.uop[i];
+      if (uo.dest_en && (uo->dest_areg != 0 || uo->dest_fp) && !is_eliminated_move(uo)) {
+        wake_older_pregs_[wake_older_n_++] = static_cast<uint16_t>(uo->dest_preg);
+      }
+    }
     if (!q.inst_valid[i] || stalled) continue;
     Uop &u = out.dis2rob.uop[i];
     const InstType type = decode_inst_type(u->type);
@@ -336,7 +353,7 @@ void Dispatch::seq() {
   for (int i = 0; i < DECODE_WIDTH; i++) {
     const bool v = (i < d.disbuf_cnt);
     d.inst_valid[i] = v;
-    d.inst_r[i] = v ? d.disbuf[(d.disbuf_head + i) & (DISBUF_SIZE - 1)] : Uop{};
+    if (v) d.inst_r[i] = d.disbuf[(d.disbuf_head + i) & (DISBUF_SIZE - 1)];
   }
 }
 
@@ -426,12 +443,23 @@ int Dispatch::decompose_inst(const Uop &inst, UopPacket *out) {
     const Piece &p = pieces[k];
     out[k].kind = p.kind;
     Uop &u = out[k].uop;
-    u = make_dis_iss_uop(inst, k);
-    u.op = static_cast<UopType>(p.op);
-    if (p.src1_en >= 0) u->src1_en = p.src1_en;
-    if (p.src2_en >= 0) u->src2_en = p.src2_en;
-    if (p.dest_en >= 0) u.dest_en = p.dest_en;
-    if (p.atomic) u->is_atomic = true;
+    if (n == 1 && p.src1_en < 0 && p.src2_en < 0 && !p.atomic) {
+      // Single-uop instruction with no static UopS field overrides: share inst.id directly (avoid 88B UopS copy).
+      u = Uop{};
+      u.id = inst.id;
+      u.dest_en = (p.dest_en >= 0) ? static_cast<wire<1>>(p.dest_en) : inst.dest_en;
+      u.src1_busy = inst.src1_busy;
+      u.src2_busy = inst.src2_busy;
+      u.src3_busy = inst.src3_busy;
+      u.op = static_cast<UopType>(p.op);
+    } else {
+      u = make_dis_iss_uop(inst, k);
+      u.op = static_cast<UopType>(p.op);
+      if (p.src1_en >= 0) u->src1_en = p.src1_en;
+      if (p.src2_en >= 0) u->src2_en = p.src2_en;
+      if (p.dest_en >= 0) u.dest_en = p.dest_en;
+      if (p.atomic) u->is_atomic = true;
+    }
   }
   if (type == AMO && amo != AmoOp::LR && amo != AmoOp::SC) {
     // the store data of an AMO comes from the loaded value (the load's destination), except for SWAP

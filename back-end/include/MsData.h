@@ -36,13 +36,22 @@ struct TV {
   long long pwhen = 0;
 };
 inline TV taint[TAG_NUM];
+inline uint32_t active_cnt = 0;  // number of entries with (t || pt); 0 on >99.9% of cycles
 inline bool prev_on() { static const bool on = std::getenv("MSD_NOPREV") == nullptr; return on; }   // MSD_NOPREV=1: A/B switch, a replaced stale value is not kept for one more cycle
+inline void clear_one(uint32_t preg) {
+  if (!active_cnt || preg == 0 || preg >= (uint32_t)TAG_NUM) return;
+  TV &c = taint[preg];
+  if (c.t || c.pt) {
+    c = TV{};
+    active_cnt--;
+  }
+}
 // With L2 speculative load wake-up (HAS_LSU_BYP=1), the true value on the load write-back bus is bypassed to consumers issued in this cycle (executing at sim_time+1);
 // only consumers already executing in sim_time (issued at sim_time-1) still hold the stale operand.
 inline void release(uint32_t preg) {
-  if (preg == 0 || preg >= (uint32_t)TAG_NUM) return;
+  if (!active_cnt || preg == 0 || preg >= (uint32_t)TAG_NUM) return;
   if (taint[preg].t) taint[preg].until = (long long)sim_time;
-  else taint[preg] = TV{};
+  else clear_one(preg);
 }
 // what a consumer executing now reads from the register: the previous stale value in the cycle after its replacement
 inline TV view(uint32_t preg) {
@@ -50,11 +59,17 @@ inline TV view(uint32_t preg) {
   if (c.pt && (long long)sim_time <= c.pwhen) { if (c.pclean) return TV{}; TV o; o.t = true; o.v = c.pv; o.depth = c.pdepth; return o; }
   return c;
 }
-inline bool live(uint32_t preg) { const TV c = view(preg); return c.t && (c.until == 0 || (long long)sim_time <= c.until); }
+inline bool live(uint32_t preg) {
+  if (!active_cnt) return false;
+  const TV c = view(preg);
+  return c.t && (c.until == 0 || (long long)sim_time <= c.until);
+}
 
 
 inline void clear_all() {
+  if (!active_cnt) return;
   for (auto &t : taint) t = TV{};
+  active_cnt = 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -298,6 +313,7 @@ inline void set_taint(uint32_t preg, bool t, X v, uint8_t depth, bool keep_clean
   if (preg == 0 || preg >= (uint32_t)TAG_NUM) return;
   if (trace_on() && trace_win::ok() && t) std::fprintf(stderr, "[MSD] cyc=%lld taint p%u v=%llx depth=%u\n", (long long)sim_time, preg, (unsigned long long)v, depth);
   TV &c = taint[preg];
+  const bool was_active = c.t || c.pt;
   if (t && c.t && prev_on()) { c.pt = true; c.pclean = false; c.pv = c.v; c.pdepth = c.depth; c.pwhen = (long long)sim_time; }   // a stale value replaced by another one: visible to consumers executing in sim_time; consumers issued in sim_time see the new one via lsu_byp
   else if (t && keep_clean && prev_on()) { c.pt = true; c.pclean = true; c.pwhen = (long long)sim_time; }   // final write-back replaces clean value: visible to consumers executing in sim_time; consumers issued in sim_time see the new one via lsu_byp
   else c.pt = false;
@@ -305,22 +321,26 @@ inline void set_taint(uint32_t preg, bool t, X v, uint8_t depth, bool keep_clean
   c.v = v;
   c.depth = depth;
   c.until = 0;
+  const bool now_active = c.t || c.pt;
+  if (!was_active && now_active) active_cnt++;
+  else if (was_active && !now_active) active_cnt--;
 }
 
 // Effects are written into `inst` (BRU: mispred / br_taken / diag_val; SDU: result = store data; AGU / load: result = the stale address).
 template <class Inst>
 inline void exec(Inst &inst) {
+  if (!active_cnt) return;
   const bool d_en = inst.dest_en && inst->dest_preg != 0;
   const auto &u = *inst.operator->();
   const bool s1 = u.src1_en && u.src1_preg != 0 && live(u.src1_preg);
   const bool s2 = u.src2_en && u.src2_preg != 0 && live(u.src2_preg);
   if (!s1 && !s2) {
-    if (d_en && inst.op != UOP_LOAD) taint[inst->dest_preg] = TV{};   // a clean producer: its register holds the true value
+    if (d_en && inst.op != UOP_LOAD) clear_one(inst->dest_preg);   // a clean producer: its register holds the true value
     return;
   }
   const tb::Fact *f = tbhook::fact_by_rob(inst->rob_idx);
   if (!f) {  // killed instruction: no fact
-    if (d_en && inst.op != UOP_LOAD) taint[inst->dest_preg] = TV{};
+    if (d_en && inst.op != UOP_LOAD) clear_one(inst->dest_preg);
     return;
   }
   const TV v1 = s1 ? view(u.src1_preg) : TV{}, v2 = s2 ? view(u.src2_preg) : TV{};
@@ -336,12 +356,12 @@ inline void exec(Inst &inst) {
     if (u.src2_is_imm && opc == 0x33 && f3 == 0 && (w >> 25) == 0 && mbits(w, 19, 15) == 0) {
       r = a;  // canonicalized `add rd, x0, rs2` -> `addi rd, rs2, 0` (Idu::decode)
     } else if (!eval_alu(w, f->pc, a, b, r)) {
-      if (d_en) taint[inst->dest_preg] = TV{};
+      if (d_en) clear_one(inst->dest_preg);
       return;
     }
     if (d_en) {
       if (f->rd_valid && r != f->rd_value) set_taint(inst->dest_preg, true, r, depth);
-      else taint[inst->dest_preg] = TV{};
+      else clear_one(inst->dest_preg);
     }
     return;
   }
@@ -358,7 +378,7 @@ inline void exec(Inst &inst) {
     return;
   }
   case UOP_JUMP: {
-    if (d_en) taint[inst->dest_preg] = TV{};  // link value pc + ilen is exact (untainted)
+    if (d_en) clear_one(inst->dest_preg);  // link value pc + ilen is exact (untainted)
     if (opc != 0x67) return;  // jal has no source
     const X tgt = (a + mimmI(w)) & ~(X)1;
     if (tgt == f->next_pc) return;
@@ -383,7 +403,7 @@ inline void exec(Inst &inst) {
     return;
   }
   default:
-    if (d_en) taint[inst->dest_preg] = TV{};
+    if (d_en) clear_one(inst->dest_preg);
     return;
   }
 }
