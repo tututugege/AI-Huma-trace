@@ -57,11 +57,13 @@ class BopHw {
   uint32_t q_head_line() const { return q_line_[0]; }
   bool on() const { return on_q_; }
   uint8_t best() const { return best_q_; }
+  bool is_idle() const { return !p1_v_q_ && !p1_cand_ok_q_ && q_cnt_ == 0; }
 
   // Advance one clock cycle (exact 1:1 mirror of rtl/memsys/l2_cache/l2_bop.sv)
   void tick(bool pop_head,
             bool fill_v, bool fill_pf, uint32_t fill_line_in,
             bool trig_v, uint32_t trig_line_in) {
+    if (!pop_head && !fill_v && !trig_v && !p1_v_q_ && !p1_cand_ok_q_) return;
     const uint32_t fill_line = fill_line_in & 0x3FFFFFFu;
     const uint32_t trig_line = trig_line_in & 0x3FFFFFFu;
 

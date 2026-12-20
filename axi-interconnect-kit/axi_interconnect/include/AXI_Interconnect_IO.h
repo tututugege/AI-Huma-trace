@@ -113,42 +113,33 @@ struct WideWriteData_t {
 };
 
 struct WideWriteStrb_t {
-  uint8_t bytes[MAX_WRITE_TRANSACTION_BYTES];
+  uint64_t mask = 0;
 
-  void clear() {
-    for (int i = 0; i < MAX_WRITE_TRANSACTION_BYTES; i++) {
-      bytes[i] = 0;
-    }
-  }
+  void clear() { mask = 0; }
 
   bool test(uint32_t idx) const {
-    return idx < MAX_WRITE_TRANSACTION_BYTES && bytes[idx] != 0;
+    return idx < MAX_WRITE_TRANSACTION_BYTES && ((mask >> idx) & 1ull) != 0;
   }
 
   void set(uint32_t idx, bool enable) {
     if (idx < MAX_WRITE_TRANSACTION_BYTES) {
-      bytes[idx] = enable ? 1u : 0u;
+      if (enable) mask |= (1ull << idx);
+      else mask &= ~(1ull << idx);
     }
   }
 
   template <typename T,
             typename = std::enable_if_t<std::is_integral_v<T>>>
-  WideWriteStrb_t &operator=(T mask) {
-    clear();
-    const uint64_t wide_mask = static_cast<uint64_t>(mask);
-    for (uint32_t i = 0; i < 64 && i < MAX_WRITE_TRANSACTION_BYTES; ++i) {
-      bytes[i] = static_cast<uint8_t>((wide_mask >> i) & 0x1u);
+  WideWriteStrb_t &operator=(T v) {
+    if constexpr (MAX_WRITE_TRANSACTION_BYTES == 64) {
+      mask = static_cast<uint64_t>(v);
+    } else {
+      mask = static_cast<uint64_t>(v) & ((1ull << MAX_WRITE_TRANSACTION_BYTES) - 1ull);
     }
     return *this;
   }
 
-  explicit operator uint64_t() const {
-    uint64_t mask = 0;
-    for (uint32_t i = 0; i < 64 && i < MAX_WRITE_TRANSACTION_BYTES; ++i) {
-      mask |= static_cast<uint64_t>(bytes[i] != 0) << i;
-    }
-    return mask;
-  }
+  explicit operator uint64_t() const { return mask; }
 };
 
 struct WideData256_t {

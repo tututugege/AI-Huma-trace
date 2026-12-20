@@ -86,6 +86,11 @@ class BingoHw {
   void tick(bool pop_head, bool pf_sent,
             bool trig_v, bool trig_pf, uint32_t trig_line, uint16_t trig_pch,
             bool evict_v, uint32_t evict_line) {
+    if (!pop_head && !pf_sent && !trig_v && !evict_v && !evict_v_q_ &&
+        !push_cand_q_ && !emit_v_ && !pout_v_q_ &&
+        fsm_ == Fsm::IDLE && !pred_pend_.v && cmt_cnt_ == 0) {
+      return;
+    }
     // 1. Accuracy throttler (Stage 2 emitter load reads registered prev_throttled)
     const bool prev_throttled = throttled_;
     const uint32_t ns = win_sent_ + (pf_sent ? 1u : 0u);
@@ -134,10 +139,7 @@ class BingoHw {
     bool push_cand_d = false;
     uint32_t cand_line_d = 0;
     if (emit_v_ && emit_left_ > 0 && emit_mask_ != 0) {
-      int d = 0;
-      for (int i = 0; i < 64; i++) {
-        if ((emit_mask_ >> i) & 1ull) { d = i; break; }
-      }
+      const int d = __builtin_ctzll(emit_mask_);
       const uint32_t idx = (uint32_t(emit_base_) + uint32_t(d)) & 63u;
       cand_line_d = (emit_reg_ << 6) | idx;
       push_cand_d = true;
@@ -149,8 +151,7 @@ class BingoHw {
 
     // 2c. PHT prediction output Stage 2 (reads registered pout_*_q_: popcount + pre-rotate -> emit_*_d)
     if (pout_v_q_) {
-      int dense = 0;
-      for (int b = 0; b < 64; b++) dense += int((pout_raw_mask_q_ >> b) & 1ull);
+      const int dense = __builtin_popcountll(pout_raw_mask_q_);
       const uint64_t hit_mask = pout_raw_mask_q_ & ~(1ull << pout_off_q_);
       if (dense >= MAX_DENSE) {
         stats_dense_skip++;

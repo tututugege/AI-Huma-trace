@@ -300,7 +300,7 @@ private:
     bool snap_idle_clean = false;
 
     void reset(uint32_t slice_id, const AXI_L3Config &cfg);
-    void capture_snapshot();
+    void capture_snapshot(bool track_data);
     uint32_t free_mshr_count() const;
     uint32_t inflight_pf_count() const;
     uint32_t free_vqd_count() const;
@@ -398,6 +398,7 @@ private:
   uint32_t tag_shift_ = 20;
 
   std::vector<Slice> slices_;
+  bool all_slices_idle_ = true;
   StreamPrefetcher pf_;
 
   std::deque<UpArEnt> up_ar_q_;

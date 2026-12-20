@@ -313,6 +313,7 @@ private:
     bool snap_any_stale_drop = false;
     bool snap_any_mshr_active = false;
     bool snap_any_vqd_active = false;
+    bool snap_idle_clean = true;
 
     void reset(uint32_t bank_id, const AXI_L2Config &cfg);
     void capture_snapshot(uint32_t set_shift, uint32_t set_mask);
@@ -394,6 +395,7 @@ private:
   uint32_t tag_shift_ = 17;
 
   std::vector<Bank> banks_;
+  bool all_banks_idle_ = true;
 
   // Upstream capture latches & accept pulses (Moore)
   UpRdSlot up_rd_q_[NUM_READ_MASTERS]{};

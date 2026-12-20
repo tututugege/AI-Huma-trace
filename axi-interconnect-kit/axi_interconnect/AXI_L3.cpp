@@ -109,7 +109,7 @@ void AXI_L3::Slice::reset(uint32_t slice_id, const AXI_L3Config &cfg) {
   snap_idle_clean = true;
 }
 
-void AXI_L3::Slice::capture_snapshot() {
+void AXI_L3::Slice::capture_snapshot(bool track_data) {
   bool any_wait_ar = false;
   bool any_wait_refill = false;
   bool any_stale = false;
@@ -117,7 +117,21 @@ void AXI_L3::Slice::capture_snapshot() {
   for (size_t i = 0; i < mshr.size(); ++i) {
     const MshrState st = mshr[i].state;
     if (st != MshrState::FREE || snap_mshr[i].state != MshrState::FREE) {
-      snap_mshr[i] = mshr[i];
+      if (track_data) {
+        snap_mshr[i] = mshr[i];
+      } else {
+        const MshrEnt &src = mshr[i];
+        MshrEnt &dst = snap_mshr[i];
+        dst.state = src.state;
+        dst.addr = src.addr;
+        dst.len = src.len;
+        dst.is_pf = src.is_pf;
+        dst.is_bypass = src.is_bypass;
+        dst.stale_drop = src.stale_drop;
+        dst.beats_done = src.beats_done;
+        dst.waiter_cnt = src.waiter_cnt;
+        for (uint8_t w = 0; w < src.waiter_cnt; ++w) dst.waiters[w] = src.waiters[w];
+      }
     }
     if (st != MshrState::FREE) {
       any_mshr = true;
@@ -136,7 +150,18 @@ void AXI_L3::Slice::capture_snapshot() {
   for (size_t i = 0; i < vqd.size(); ++i) {
     const VqdState st = vqd[i].state;
     if (st != VqdState::FREE || snap_vqd[i].state != VqdState::FREE) {
-      snap_vqd[i] = vqd[i];
+      if (track_data) {
+        snap_vqd[i] = vqd[i];
+      } else {
+        const VqdEnt &src = vqd[i];
+        VqdEnt &dst = snap_vqd[i];
+        dst.state = src.state;
+        dst.addr = src.addr;
+        dst.len = src.len;
+        dst.up_id = src.up_id;
+        dst.is_bypass = src.is_bypass;
+        dst.strb = src.strb;
+      }
     }
     if (st != VqdState::FREE) {
       any_vqd = true;
@@ -1601,6 +1626,12 @@ void AXI_L3::step_downstream() {
 
 void AXI_L3::seq() {
   if (!enabled_) return;
+  if (all_slices_idle_ && up_ar_q_.empty() && up_aw_q_.empty() && up_w_q_.empty() &&
+      up_r_q_.empty() && up_b_q_.empty() && !dn_ar_.valid && !dn_wr_.act &&
+      !up_io.ar.arvalid && !up_io.aw.awvalid && !up_io.w.wvalid &&
+      !dn_io.r.rvalid && !dn_io.b.bvalid && pf_.is_idle()) {
+    return;
+  }
   pf_ev_v_ = false;
   pf_ev_addr_ = 0;
   pf_ev_miss_ = false;
@@ -1608,15 +1639,19 @@ void AXI_L3::seq() {
   snap_dn_wr_ = dn_wr_;
   bool all_slices_idle = true;
   for (auto &sl : slices_) {
-    sl.capture_snapshot();
+    if (!(sl.snap_idle_clean && sl.rd_q.empty() && sl.wr_q.empty() && sl.pf_q.empty())) {
+      sl.capture_snapshot(cfg_.track_data);
+    }
     if (!sl.snap_idle_clean) all_slices_idle = false;
   }
   if (all_slices_idle && up_ar_q_.empty() && up_aw_q_.empty() && up_w_q_.empty() &&
       up_r_q_.empty() && up_b_q_.empty() && !dn_ar_.valid && !dn_wr_.act &&
       !up_io.ar.arvalid && !up_io.aw.awvalid && !up_io.w.wvalid &&
       !dn_io.r.rvalid && !dn_io.b.bvalid && pf_.is_idle()) {
+    all_slices_idle_ = true;
     return;
   }
+  all_slices_idle_ = false;
   step_upstream_egress();
   step_downstream();
   for (auto &sl : slices_) {

@@ -79,6 +79,7 @@ void AXI_L2::Bank::reset(uint32_t bank_id, const AXI_L2Config &cfg) {
   snap_any_stale_drop = false;
   snap_any_mshr_active = false;
   snap_any_vqd_active = false;
+  snap_idle_clean = true;
 }
 
 void AXI_L2::Bank::capture_snapshot(uint32_t /*set_shift*/, uint32_t /*set_mask*/) {
@@ -139,6 +140,9 @@ void AXI_L2::Bank::capture_snapshot(uint32_t /*set_shift*/, uint32_t /*set_mask*
     if (t.delay_left == 0u && t.kind != OpKind::NONE) { s2_v = true; break; }
   }
   snap_s2_stalled = s2_v && (data_rd_hold_q || (ev_st_q != EvState::IDLE));
+  snap_idle_clean = !any_mshr && !any_vqd && tag_pipe.empty() && data_pipe.empty() &&
+                    ptw_q.empty() && rd_q.empty() && wr_q.empty() && pf_q.empty() && r_out_q.empty() &&
+                    !tag_wr_busy_q && !data_rd_hold_q && ev_st_q == EvState::IDLE;
 }
 
 uint32_t AXI_L2::Bank::snap_free_mshr_count() const {
@@ -1568,6 +1572,31 @@ void AXI_L2::step_downstream_mmio() {
 void AXI_L2::seq() {
   if (!enabled_) return;
 
+  auto is_globally_idle = [&](bool banks_idle) -> bool {
+    if (!banks_idle || dn_ar_.valid || dn_wr_.act || mmio_rd_.active || mmio_wr_.active ||
+        !ic_dem_q_.empty() || !ic_pf_q_.empty() || ic_sel_ || ic_switch_hold_ || ic_front_stall_ != 0 ||
+        !ext_pf_q_.empty() || ext_pf_in_v_ ||
+        pf_ev_trig_v_q_ || pf_ev_fill_v_q_ || pf_ev_bingo_sent_q_ ||
+        dn_ddr_io.r.rvalid || dn_ddr_io.b.bvalid || dn_mmio_io.r.rvalid || dn_mmio_io.b.bvalid) {
+      return false;
+    }
+    if (cfg_.pf_bop_enable && !bop_.is_idle()) return false;
+    if (cfg_.pf_bingo_enable && !bingo_.is_idle()) return false;
+    for (uint32_t m = 0; m < NUM_READ_MASTERS; ++m) {
+      if (up_rd_q_[m].valid || rd_acc_q_[m] || !up_r_q_[m].empty() || read_ports[m].req.valid) return false;
+    }
+    for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
+      if (up_wr_q_[w].valid || wr_acc_q_[w] || !up_b_q_[w].empty() || write_ports[w].req.valid) return false;
+    }
+    return true;
+  };
+
+  if (is_globally_idle(all_banks_idle_)) {
+    up_r_rr_ = (up_r_rr_ + 1u) % cfg_.banks;
+    up_rd_rr_ = (up_rd_rr_ + 1u) % NUM_READ_MASTERS;
+    return;
+  }
+
   pf_ev_trig_v_ = false;
   pf_ev_trig_pf_ = false;
   pf_ev_trig_bop_pf_ = false;
@@ -1586,7 +1615,20 @@ void AXI_L2::seq() {
   for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
     snap_up_b_cnt_[w] = uint32_t(up_b_q_[w].size());
   }
-  for (auto &bk : banks_) bk.capture_snapshot(set_shift_, set_mask_);
+  bool all_banks_idle = true;
+  for (auto &bk : banks_) {
+    if (!(bk.snap_idle_clean && bk.ptw_q.empty() && bk.rd_q.empty() && bk.wr_q.empty() && bk.pf_q.empty())) {
+      bk.capture_snapshot(set_shift_, set_mask_);
+    }
+    if (!bk.snap_idle_clean) all_banks_idle = false;
+  }
+  if (is_globally_idle(all_banks_idle)) {
+    all_banks_idle_ = true;
+    up_r_rr_ = (up_r_rr_ + 1u) % cfg_.banks;
+    up_rd_rr_ = (up_rd_rr_ + 1u) % NUM_READ_MASTERS;
+    return;
+  }
+  all_banks_idle_ = false;
 
   // 1. Egress: pop consumed upstream responses & drain bank r_out_q
   step_upstream_egress(read_ports, write_ports);
