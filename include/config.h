@@ -257,7 +257,7 @@ constexpr int ARF_NUM = 32;
 #endif
 constexpr int PRF_NUM = CFG_PRF_NUM;
 constexpr int PRF_BANK_NUM = 4;       // 4-bank INT PRF (bank = preg[1:0], 64 regs/bank)
-constexpr int PRF_BANK_RD_PORTS = 3;  // 3 read ports per bank (4 x 3 = 12 64:1 muxes, RR-stage cancel/replay on >3 unique hits)
+constexpr int PRF_BANK_RD_PORTS = 4;  // 4 read ports per bank (4 x 4 = 16 64:1 muxes, Wave 4E IPC recovery: Rec-F)
 // F/D (FP=1): a separate FP physical register file.  In the model the physical-register tags are one number space: integer tags
 // 0..PRF_NUM-1, FP tags FP_TAG_BASE.. (the issue queues, the busy table and the wake-up buses stay unchanged); the RTL has two
 // register files and a domain bit.

@@ -59,7 +59,12 @@ public:
   }   // EXP-048: a page-table walk is in flight (registered state)
   // EXP-048: the page of the prefetch translation sent this cycle; a walk for it that completes with a fault is dropped (nobody
   // asks for that page again to consume it)
-  void set_pf_page(vaddr_t v_addr) { pf_page_ = v_addr >> 12; }
+  void set_pf_page(vaddr_t v_addr) {
+    pf_page_ = v_addr >> 12;
+    if (kind_ == Kind::DTLB && new_alloc_valid_ && (new_alloc_vaddr_ >> 12) == pf_page_ && new_alloc_slot_ >= 0) {
+      walks_next_[new_alloc_slot_].is_pf = true;
+    }
+  }
   vaddr_t walk_page_next() const {
     if (kind_ == Kind::DTLB) return new_alloc_valid_ ? (new_alloc_vaddr_ >> 12) : ~vaddr_t(0);
     const WalkRegs &w = walk();
@@ -71,7 +76,8 @@ public:
 
 private:
   struct WalkRegs {   // the walk in flight, with the translation context of the request that started it
-    bool active = false, req_sent = false, fault_pending = false;
+    bool active = false, req_sent = false, fault_pending = false, fault_hard = false, is_pf = false;
+    uint8_t fp_age = 0;
     vaddr_t v_addr = 0;
     uint8_t type = 0;
     vaddr_t satp = 0;
@@ -128,6 +134,7 @@ private:
   int rr_issue_next_ = 0;
   bool new_alloc_valid_ = false;
   vaddr_t new_alloc_vaddr_ = 0;
+  int new_alloc_slot_ = -1;
   Refill refill_{};
   bool flush_ = false;
   PtwWalkPortCombOut port_{};

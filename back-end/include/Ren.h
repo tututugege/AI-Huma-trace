@@ -89,6 +89,8 @@ public:
     reg<PRF_IDX_WIDTH> cnt_pipe_old[COMMIT_WIDTH];
     reg<1> reclaim_q_valid[COMMIT_WIDTH];           // 1-cycle pipelined INT free-list reclaim (after ren_arch_cnt)
     reg<PRF_IDX_WIDTH> reclaim_q_preg[COMMIT_WIDTH];
+    reg<1> fp_reclaim_q_valid[COMMIT_WIDTH];        // W4-8A: 1-cycle pipelined FP free-list reclaim (cuts rob_commit -> u_fp/u_fl)
+    reg<PRF_IDX_WIDTH> fp_reclaim_q_preg[COMMIT_WIDTH];
     // Sparse checkpoint + local ROB-indexed rename log + 8-wide forward walk
     RenLogEntry ren_log[ROB_NUM];
     int ren_rob_head = 0;

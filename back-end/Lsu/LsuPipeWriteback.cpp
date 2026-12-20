@@ -78,6 +78,18 @@ void RealLsu::dcache2lsu_ldq() {
 //     7% STLF hits latch into pnxt.l2b[i] for next cycle's L2b confirm (decoupling lp_cam from stlf_confirm + lp_wk).
 void RealLsu::l2_decide() {
   const lp::LsuPipeState &pcur = pcur_;
+  // W4-6A: precompute pure-FF L2a fallback speculative wakeup eligibility so L2a has priority over L2b on
+  // wake port [2*LD + i], decoupling wk_preg[2*LD + i] from late wbd_l2b_ep (matches RTL lp_wake.sv).
+  bool l2a_sw_base[LD] = {};
+  for (int i = 0; i < LD; i++) {
+    const PL12 &sl = pcur.l12[i];
+    if (!sl.v || sl.spec_w) continue;
+    const PLdq &el = pcur.ldq[sl.ldq];
+    if (el.st == L_PIPE && el.epoch == sl.epoch &&
+        sl.tlb == 0 && !sl.mmio && !sl.dcblk && !sl.bloom && el.uop().dest_preg != 0) {
+      l2a_sw_base[i] = true;
+    }
+  }
   // 1. L2b: registered STLF confirm (zero CAM on this path)
   for (int i = 0; i < LD; i++) {
     const PL2B &sb = pcur.l2b[i];
@@ -87,7 +99,7 @@ void RealLsu::l2_decide() {
     if (sb.wcb_fwd) {
       pw.wbd_v[i] = true;
       pw.wbd_ldq[i] = sb.ldq;
-      if (!e.second && e.uop().dest_preg != 0 && !in.rob_bcast->flush &&
+      if (!l2a_sw_base[i] && !e.second && e.uop().dest_preg != 0 && !in.rob_bcast->flush &&
           !(in.dec_bcast->mispred && is_younger_rob(e.uop().rob_idx, e.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
         out.lsu_awake.wake[2 * LD + i].valid = true;
         out.lsu_awake.wake[2 * LD + i].preg = e.uop().dest_preg;
@@ -112,7 +124,7 @@ void RealLsu::l2_decide() {
       ms_capture_forward(ms_ldq_[sb.ldq], e, s, ms_stq_[j]);
       pw.wbd_v[i] = true;
       pw.wbd_ldq[i] = sb.ldq;
-      if (!e.second && e.uop().dest_preg != 0 && !in.rob_bcast->flush &&
+      if (!l2a_sw_base[i] && !e.second && e.uop().dest_preg != 0 && !in.rob_bcast->flush &&
           !(in.dec_bcast->mispred && is_younger_rob(e.uop().rob_idx, e.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
         out.lsu_awake.wake[2 * LD + i].valid = true;
         out.lsu_awake.wake[2 * LD + i].preg = e.uop().dest_preg;
@@ -147,10 +159,9 @@ void RealLsu::l2_decide() {
       pw.spec_preg[i] = sl.spec_preg;
     }
     if (!(e.st == L_PIPE && e.epoch == sl.epoch)) continue;  // killed after L1
-    if (!sl.spec_w && !pw.l2b_w[i]) {  // L2a fallback speculative wake-up when L1 spec was filtered out
-      const bool spec_w = sl.tlb == 0 && !sl.mmio && !sl.dcblk && !sl.bloom &&
-          e.uop().dest_preg != 0 &&
-          !in.rob_bcast->flush && !(in.dec_bcast->mispred && is_younger_rob(e.uop().rob_idx, e.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag));
+    if (l2a_sw_base[i]) {  // L2a fallback speculative wake-up when L1 spec was filtered out (priority over L2b)
+      const bool spec_w = !in.rob_bcast->flush &&
+          !(in.dec_bcast->mispred && is_younger_rob(e.uop().rob_idx, e.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag));
       if (spec_w) {
         out.lsu_awake.wake[2 * LD + i].valid = true;
         out.lsu_awake.wake[2 * LD + i].preg = e.uop().dest_preg;
