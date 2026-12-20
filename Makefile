@@ -51,10 +51,29 @@ ifneq ($(filter 1 true TRUE yes YES on ON,$(DEBUG)),)
 DEBUG_ENABLED := 1
 endif
 
+# Link-Time Optimization (Use 'make LTO=1' for release/cluster SPEC06 builds; ~+6% speedup)
+LTO_ENABLED := 0
+ifneq ($(filter 1 true TRUE yes YES on ON,$(LTO)),)
+LTO_ENABLED := 1
+endif
+
+LTO_FLAGS :=
+AR_TOOL ?= ar
 ifeq ($(DEBUG_ENABLED),1)
     CXXFLAGS += -g -O0
 else
-    CXXFLAGS += -DNDEBUG
+    CXXFLAGS += -DNDEBUG -fomit-frame-pointer -fno-semantic-interposition
+    ifeq ($(LTO_ENABLED),1)
+        ifneq ($(findstring clang,$(CXX)),)
+            LTO_FLAGS := -flto=thin
+        else
+            LTO_FLAGS := -flto=auto
+            ifneq ($(shell command -v gcc-ar 2>/dev/null),)
+                AR_TOOL := gcc-ar
+            endif
+        endif
+        CXXFLAGS += $(LTO_FLAGS)
+    endif
 endif
 
 # Front-end source root
@@ -107,9 +126,14 @@ CXXSRC := $(shell find ./back-end -name "*.cpp") \
 # (`git submodule update --init third_party/DRAMsim3`); its library is compiled here into build_dramsim3/libdramsim3.a (also used by
 # rtl/tb/soc/build.sh, `gmake dramsim3`).  Core frequency: `gmake CPU_FREQ_MHZ=...`.
 DS3_DIR ?= third_party/DRAMsim3
+ifeq ($(LTO_ENABLED),1)
+DS3_LIB ?= build_dramsim3_lto/libdramsim3.a
+else
 DS3_LIB ?= build_dramsim3/libdramsim3.a
+endif
 DS3_SRC := bankstate channel_state command_queue common configuration controller dram_system hmc refresh simple_stats timing memory_system
 DS3_OBJS := $(DS3_SRC:%=$(dir $(DS3_LIB))%.o)
+DS3_ARCH_FLAGS := $(filter -march=% -mtune=%,$(CXXFLAGS))
 ifdef CPU_FREQ_MHZ
 CXXFLAGS += -DCONFIG_CPU_FREQ_MHZ=$(CPU_FREQ_MHZ)u
 endif
@@ -122,9 +146,9 @@ LIBS += $(DS3_LIB)
 $(dir $(DS3_LIB))%.o: $(DS3_DIR)/src/%.cc
 	@mkdir -p $(dir $(DS3_LIB))
 	@echo "Compiling DRAMsim3 $*.cc"
-	@$(CXX) -std=c++14 -O2 -w -DFMT_HEADER_ONLY=1 -I$(DS3_DIR)/src -I$(DS3_DIR)/ext/headers -I$(DS3_DIR)/ext/fmt/include -c $< -o $@
+	@$(CXX) -std=c++14 -O3 $(DS3_ARCH_FLAGS) $(LTO_FLAGS) -w -DFMT_HEADER_ONLY=1 -I$(DS3_DIR)/src -I$(DS3_DIR)/ext/headers -I$(DS3_DIR)/ext/fmt/include -c $< -o $@
 $(DS3_LIB): $(DS3_OBJS)
-	@ar rcs $@ $^
+	@$(AR_TOOL) rcs $@ $^
 .PHONY: dramsim3
 dramsim3: $(DS3_LIB)
 
