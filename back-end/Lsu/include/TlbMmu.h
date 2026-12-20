@@ -92,6 +92,13 @@ private:
     uint8_t global = 0;
   };
   static FastKey make_fast_key(const TlbEntry &e);
+  static bool keys_may_overlap(const FastKey &a, const FastKey &b) {
+    if (!a.valid || !b.valid) return false;
+    if (!(a.global || b.global || a.asid == b.asid)) return false;
+    const uint32_t m = a.mask & b.mask;
+    return ((a.vpn_masked ^ b.vpn_masked) & m) == 0;
+  }
+  void recompute_overlap();
   void reset_mru() const { mru_[0] = mru_[1] = mru_[2] = mru_[3] = -1; }
 
   Kind kind_;
@@ -99,6 +106,7 @@ private:
   std::vector<TlbEntry> entries_;
   std::vector<FastKey> fast_keys_;
   mutable int mru_[4] = {-1, -1, -1, -1};
+  bool may_overlap_ = false;
   int capacity_;
   int repl_ptr_ = 0;
   // TLB_REPL=nru: one used bit per entry; plru: a binary tree over the entries (capacity-1 nodes). Updated at the edge

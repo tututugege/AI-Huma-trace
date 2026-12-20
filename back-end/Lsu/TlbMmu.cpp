@@ -81,7 +81,7 @@ int TlbMmu::repl_victim() const {
 TlbMmu::FastKey TlbMmu::make_fast_key(const TlbEntry &e) {
   FastKey k;
   if (!e.valid) return k;
-  static constexpr uint32_t kMasks[4] = {0x7FFFFFFu, 0x7FFFE00u, 0x7FC0000u, 0x7FFFFFFu};
+  static constexpr uint32_t kMasks[4] = {0x7FFFFFFu, 0x7FFFE00u, 0x7FC0000u, 0u};
   const uint32_t m = kMasks[static_cast<uint32_t>(e.level) & 3u];
   const uint32_t vpn = (static_cast<uint32_t>(e.vpn2 & 0x1FFu) << 18) |
                        (static_cast<uint32_t>(e.vpn1 & 0x1FFu) << 9) |
@@ -92,6 +92,19 @@ TlbMmu::FastKey TlbMmu::make_fast_key(const TlbEntry &e) {
   k.valid = 1;
   k.global = e.global ? 1 : 0;
   return k;
+}
+
+void TlbMmu::recompute_overlap() {
+  may_overlap_ = false;
+  for (int i = 0; i < capacity_; ++i) {
+    if (!fast_keys_[i].valid) continue;
+    for (int j = i + 1; j < capacity_; ++j) {
+      if (keys_may_overlap(fast_keys_[i], fast_keys_[j])) {
+        may_overlap_ = true;
+        return;
+      }
+    }
+  }
 }
 
 TlbMmu::TlbMmu(int entries, Kind kind)
@@ -116,6 +129,7 @@ void TlbMmu::warm_install(const TlbEntry *entries, int count, int repl_ptr) {
     fast_keys_[i] = make_fast_key(entries[i]);
   }
   reset_mru();
+  recompute_overlap();
   repl_ptr_ = capacity_ > 0 ? repl_ptr % capacity_ : 0;
 }
 
@@ -145,25 +159,31 @@ bool TlbMmu::entry_matches(const TlbEntry &e, vaddr_t v_addr, uint16_t asid) {
 const TlbMmu::TlbEntry *TlbMmu::lookup(vaddr_t v_addr, uint16_t asid) const {
   const uint32_t page27 = static_cast<uint32_t>((v_addr >> 12) & 0x7FFFFFFu);
   const FastKey *fk = fast_keys_.data();
-  for (int j = 0; j < 4; ++j) {
-    const int s = mru_[j];
-    if (s < 0) break;
-    const FastKey &k = fk[s];
-    if (k.valid && (k.global || k.asid == asid) && ((page27 & k.mask) == k.vpn_masked)) {
-      if (j > 0) {
-        for (int p = j; p > 0; --p) mru_[p] = mru_[p - 1];
-        mru_[0] = s;
+  // MRU fast-path is exact iff !may_overlap_ (at most one slot in the TLB can match any (v_addr, asid)).
+  // When overlapping superpages or global/ASID multi-hits coexist, fall back to strict lowest-slot-index scan.
+  if (!may_overlap_) {
+    for (int j = 0; j < 4; ++j) {
+      const int s = mru_[j];
+      if (s < 0) break;
+      const FastKey &k = fk[s];
+      if (k.valid && (k.global || k.asid == asid) && ((page27 & k.mask) == k.vpn_masked)) {
+        if (j > 0) {
+          for (int p = j; p > 0; --p) mru_[p] = mru_[p - 1];
+          mru_[0] = s;
+        }
+        return &entries_[s];
       }
-      return &entries_[s];
     }
   }
   for (int i = 0; i < capacity_; ++i) {
     const FastKey &k = fk[i];
     if (k.valid && (k.global || k.asid == asid) && ((page27 & k.mask) == k.vpn_masked)) {
-      mru_[3] = mru_[2];
-      mru_[2] = mru_[1];
-      mru_[1] = mru_[0];
-      mru_[0] = i;
+      if (!may_overlap_) {
+        mru_[3] = mru_[2];
+        mru_[2] = mru_[1];
+        mru_[1] = mru_[0];
+        mru_[0] = i;
+      }
       return &entries_[i];
     }
   }
@@ -532,6 +552,7 @@ void TlbMmu::seq() {
     for (auto &e : entries_) e = {};
     for (auto &k : fast_keys_) k = {};
     reset_mru();
+    may_overlap_ = false;
     repl_ptr_ = 0;
     std::fill(used_.begin(), used_.end(), 0);
     std::fill(plru_.begin(), plru_.end(), 0);
@@ -550,7 +571,19 @@ void TlbMmu::seq() {
   if (refill_.valid) {
     if (tlb_repl()) repl_touch(refill_.slot);
     entries_[refill_.slot] = refill_.entry;
-    fast_keys_[refill_.slot] = make_fast_key(refill_.entry);
+    const FastKey nk = make_fast_key(refill_.entry);
+    fast_keys_[refill_.slot] = nk;
+    if (may_overlap_) {
+      recompute_overlap();
+      if (!may_overlap_) reset_mru();
+    } else if (nk.valid) {
+      for (int i = 0; i < capacity_; ++i) {
+        if (i != refill_.slot && keys_may_overlap(nk, fast_keys_[i])) {
+          may_overlap_ = true;
+          break;
+        }
+      }
+    }
     repl_ptr_ = refill_.next_repl;
     refill_ = {};
   }
