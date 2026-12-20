@@ -399,14 +399,14 @@ class BpuPipe {
       pmu_l1_ovr = false;
       pmu_ptab_stall = false;
       ftb_rec_v = false;
-      cp = BpuFtb::CommitPlan{};
-      t2_tage_wp = ExBlockTage::WritePlan{};
-      t2_itt_wp = BlockItt::WritePlan{};
-      t2_bt_wp = BackTage::WritePlan{};
-      next_tage_upd = BpuFtb::TageUpdPipe{};
-      next_itt_upd = BpuFtb::IttUpdPipe{};
-      next_bt_upd = BackTage::UpdPipe{};
-      next_sc_upd = CompactSc::UpdReq{};
+      cp.valid = false;
+      t2_tage_wp.valid = false;
+      t2_itt_wp.wr_mask = 0;
+      t2_bt_wp.valid = false;
+      next_tage_upd.valid = false;
+      next_itt_upd.valid = false;
+      next_bt_upd.valid = false;
+      next_sc_upd.valid = false;
       s0_late_rd_busy = false;
       s3_loop_upd_v = false;
       do_loop_refetch = false;
@@ -425,15 +425,15 @@ class BpuPipe {
       st_aftb_wr_done = st_aftb_wr_conflict = false;
       cp_rc_ah_v = false;
       do_aftb_wr = false;
-      aftb_ff_req = State::AftbEnqPipe{};
+      aftb_ff_req.valid = false;
       do_ftb1_wr = false;
-      next_ftb1_wb = FtbWrBuf{};
+      next_ftb1_wb.valid = false;
       do_clr_ftb0 = do_fast_ftb0 = do_clr_wr = do_clr_rd = false;
       fast_ftb0_ah_cold = false;
       fast_ftb0_pref_off = 0;
       next_clr_t1_v = false;
       next_clr_pend_v = false;
-      next_train_pipe = TrainPipeEnt{};
+      next_train_pipe.valid = false;
       std::memset(ah1_ex_tbl_busy, 0, sizeof ah1_ex_tbl_busy);
     }
   };
@@ -707,15 +707,19 @@ class BpuPipe {
     uint16_t s0_bt_fh_start[BT_FH_K][BT_TN];
     std::memcpy(s0_sc_fh_start, n.spec.sc_fh, sizeof s0_sc_fh_start);
     std::memcpy(s0_bt_fh_start, n.spec.bt_fh, sizeof s0_bt_fh_start);
-    const Blk s1_blk = n.R[0];
-    const Blk s2_blk = n.R[MAIN_LAT - 1];
-    const S3Blk s3_blk = n.R_s3;
-    const bool s3_ovr_ff = s3_blk.valid && s3_blk.s3_ovr;
-    const FtbRaw s2_ftb_raw = n.ftb_raw;
-    const CompactSc::Raw s1_sc_raw_cur = n.s1_sc_raw;
-    const CompactSc::Raw s2_sc_raw_cur = n.s2_sc_raw;
-    const BackTage::Raw s1_bt_raw_cur = n.s1_bt_raw;
-    const BackTage::Raw s2_bt_raw_cur = n.s2_bt_raw;
+    Blk s1_blk;
+    s1_blk.valid = n.R[0].valid;
+    if (s1_blk.valid) s1_blk = n.R[0];
+    Blk s2_blk;
+    s2_blk.valid = n.R[MAIN_LAT - 1].valid;
+    if (s2_blk.valid) s2_blk = n.R[MAIN_LAT - 1];
+    const S3Blk &s3_blk = n.R_s3;
+    const bool s3_was_valid = s3_blk.valid;
+    const bool s3_ovr_ff = s3_was_valid && s3_blk.s3_ovr;
+    const bool s2_ftb_hit = n.ftb_raw.ftb_hit;
+    FtbEnt s2_ftb_ent;
+    if (s2_ftb_hit) s2_ftb_ent = n.ftb_raw.ent;
+    else s2_ftb_ent = FtbEnt{};
 
     Ckpt pd_rec; bool pd_have = false;
     if (in.pd.valid && n.pq_n > 0) {
@@ -735,8 +739,20 @@ class BpuPipe {
       n.ah_pipe.key_base = key_base;
       std::memcpy(n.ah_pipe.key_ex_fh, key_ex_fh, sizeof n.ah_pipe.key_ex_fh);
     };
-    const FtbAhPipe old_ah_a0 = n.ah_pipe;
-    const FtbAhPipe old_ah_a1_raw = n.ah_a1_raw;
+    FtbAhPipe old_ah_a0;
+    old_ah_a0.valid = n.ah_pipe.valid;
+    if (old_ah_a0.valid) old_ah_a0 = n.ah_pipe;
+    else {
+      old_ah_a0.key_base = n.ah_pipe.key_base;
+      std::memcpy(old_ah_a0.key_ex_fh, n.ah_pipe.key_ex_fh, sizeof old_ah_a0.key_ex_fh);
+    }
+    FtbAhPipe old_ah_a1_raw;
+    old_ah_a1_raw.valid = n.ah_a1_raw.valid;
+    if (old_ah_a1_raw.valid) old_ah_a1_raw = n.ah_a1_raw;
+    else {
+      old_ah_a1_raw.key_base = n.ah_a1_raw.key_base;
+      std::memcpy(old_ah_a1_raw.key_ex_fh, n.ah_a1_raw.key_ex_fh, sizeof old_ah_a1_raw.key_ex_fh);
+    }
 
     auto s0_issue = [&](pc_t pc) {
       Blk &b = n.R[0];
@@ -798,7 +814,7 @@ class BpuPipe {
     };
 
     // Single-port 2-bank 1RW u_rec[512] write at S3 from pure FF R_s3 (0 S2 setup path, 0 2nd write port!)
-    if (s3_blk.valid && !in.refetch) {
+    if (s3_was_valid && !in.refetch) {
       out.s3_valid = true;
       out.s3_can_skip_mask = s3_blk.can_skip_mask;
       t.ftb_rec_v = true;
@@ -863,15 +879,15 @@ class BpuPipe {
 
     // ---- S3 pure-FF LoopPredHw apply_s3 (graduating R_s3, decoupled from S2!) ----
     const LoopPredHw::S2Update s3_lp_bypass =
-        (s3_blk.valid && !in.refetch) ? s3_blk.lp_upd : LoopPredHw::S2Update{};
-    if (s3_blk.valid && !in.refetch && s3_blk.lp_upd.n > 0) {
+        (s3_was_valid && !in.refetch) ? s3_blk.lp_upd : LoopPredHw::S2Update{};
+    if (s3_was_valid && !in.refetch && s3_blk.lp_upd.n > 0) {
       t.s3_loop_upd_v = true;
       t.s3_loop_upd = s3_blk.lp_upd;
     }
 
     // ---- S2-pureFF parallel late evaluation -> latch R_s3 (100% decoupled from S2 bpu_eval outputs!) ----
     if (d.valid && !in.refetch) {
-      t.st_eval = s2_ftb_raw.ftb_hit;
+      t.st_eval = s2_ftb_hit;
       const BackTageIdx bt_ix = make_btage_index(s2_blk.base, s2_blk.ck.bt_fh);
       MainOut s3_o{};
       BackTage::Meta bt_m{};
@@ -880,10 +896,10 @@ class BpuPipe {
       LoopPredHw::S2Update lupd{};
       BpuFtb::S2LateStats lstat{};
       const bool fl = ftb_.s2_late_eval(
-          s2_blk.base, s2_blk.bnd, s2_ftb_raw.ftb_hit, d.s2_dec_ent,
+          s2_blk.base, s2_blk.bnd, s2_ftb_hit, d.s2_dec_ent,
           s2_blk.ah_v || d.s2_ah_self0, d.s2_ah_meta,
           d.s2_itt_hit, d.s2_itt_tgt, s2_blk.ck.ras_cnt, s2_blk.ck.ras_top,
-          d.out, bt_ix, s2_bt_raw_cur, s2_sc_raw_cur, s3_lp_bypass,
+          d.out, bt_ix, n.s2_bt_raw, n.s2_sc_raw, s3_lp_bypass,
           s3_o, bt_m, sc_pm, sc_lm, cskip_m, lupd, lstat);
       const bool ovr_s3 = fl && disagree(s3_o, d.out);
       if (ovr_s3) {
@@ -891,13 +907,27 @@ class BpuPipe {
         t.st_sc_flip = lstat.sc_flipped;
         t.st_loop_flip = lstat.loop_flipped;
       }
-      n.R_s3 = S3Blk{true, ovr_s3, s2_ftb_raw.ftb_hit, d.out.taken, d.s2_ah_self0,
-                     seq0, sc_pm, sc_lm, cskip_m, s2_blk, s2_ftb_raw.ent,
-                     ovr_s3 ? s3_o : d.out, d.s2_meta, d.s2_ah_meta, bt_m, lupd};
+      n.R_s3.valid = true;
+      n.R_s3.s3_ovr = ovr_s3;
+      n.R_s3.ftb_hit = s2_ftb_hit;
+      n.R_s3.s2_out_taken = d.out.taken;
+      n.R_s3.s2_ah_self0 = d.s2_ah_self0;
+      n.R_s3.rec_id = seq0;
+      n.R_s3.sc_pred_mask = sc_pm;
+      n.R_s3.sc_low_conf_mask = sc_lm;
+      n.R_s3.can_skip_mask = cskip_m;
+      n.R_s3.blk = s2_blk;
+      n.R_s3.ftb_ent = s2_ftb_ent;
+      n.R_s3.s3_out = ovr_s3 ? s3_o : d.out;
+      n.R_s3.s2_meta = d.s2_meta;
+      n.R_s3.s2_ah_meta = d.s2_ah_meta;
+      n.R_s3.bt_meta = bt_m;
+      n.R_s3.lp_upd = lupd;
     } else {
       n.R_s3.valid = false;
     }
-    n.R[1] = n.R[0];
+    if (n.R[0].valid) n.R[1] = n.R[0];
+    else n.R[1].valid = false;
     n.R[0].valid = false;
 
     auto clear_R = [&] { for (int i = 0; i < MAIN_LAT; i++) n.R[i].valid = false; };
@@ -972,7 +1002,6 @@ class BpuPipe {
 
     // ---- Step 1: T0 pops one branch from the commit queue into T0 -> T1; T1 builds write plans ----
     FtbTrkState &ft = n.ftb_trk;
-    TrainPipeEnt pop_ent{};
     const bool brq_can_pop = (ft.brq_n > 0) && n.brq_rd_v;
     if (brq_can_pop) {
       const FtbBrqEnt &q = ft.brq[ft.brq_h];
@@ -982,7 +1011,8 @@ class BpuPipe {
       ft.brq_h = static_cast<uint8_t>((ft.brq_h + 1) % FTB_BRQ_N);
       ft.brq_n--;
       if (valid_rec) {
-        FtbTrkBr br{};
+        FtbTrkBr &br = t.next_train_pipe.br;
+        br = FtbTrkBr{};
         br.offset = carried ? 0 : static_cast<uint8_t>((q.pc - rc.base) >> SLOT_SHIFT);
         br.carried = carried;
         br.is_rvc = q.is_rvc;
@@ -990,10 +1020,9 @@ class BpuPipe {
         br.actual_dir = q.actual_dir;
         br.pred_dir = q.pred_dir;
         br.target = q.target;
-        pop_ent.valid = true;
-        pop_ent.rc = rc;
-        pop_ent.br = br;
-        pop_ent.q = q;
+        t.next_train_pipe.valid = true;
+        t.next_train_pipe.rc = rc;
+        t.next_train_pipe.q = q;
         if (q.type == BR_DIRECT) {
           ScHistHelpers::push_blk_lht(n.arch_blk_lht, static_cast<uint32_t>(rc.base >> SLOT_SHIFT), q.actual_dir);
         }
@@ -1003,10 +1032,10 @@ class BpuPipe {
       const auto &e = n.train_pipe;
       t.cp_rc_ah_v = e.rc.ah_v;
       ftb_.compute_commit_plan(e.rc, e.br, t.cp);
-      t.next_tage_upd = t.cp.tage_upd;
-      t.next_itt_upd = t.cp.itt_upd;
-      t.next_bt_upd = t.cp.bt_upd;
-      t.next_sc_upd = t.cp.sc_upd;
+      if (t.cp.tage_upd.valid) t.next_tage_upd = t.cp.tage_upd;
+      if (t.cp.itt_upd.valid) t.next_itt_upd = t.cp.itt_upd;
+      if (t.cp.bt_upd.valid) t.next_bt_upd = t.cp.bt_upd;
+      if (t.cp.sc_upd.valid) t.next_sc_upd = t.cp.sc_upd;
       if (e.q.type == BR_DIRECT) {
         t.loop_cm_v = true;
         t.loop_cm_ev = Txn::LoopCmEv{e.q.pc, e.q.type, e.q.actual_dir, e.q.pred_dir};
@@ -1015,12 +1044,11 @@ class BpuPipe {
               TN, e.q.is_rvc, static_cast<uint64_t>(static_cast<uint32_t>(e.rc.base)),
               (static_cast<uint32_t>(e.br.carried) << 4) | static_cast<uint32_t>(e.br.offset));
     }
-    t.next_train_pipe = pop_ent;
 
     // T2: compute ExTAGE / ITT / BackTAGE write plans from registered T1->T2 pipeline registers
-    ftb_.compute_tage_plan(n.tage_upd_q, t.t2_tage_wp);
-    ftb_.compute_itt_plan(n.itt_upd_q, t.t2_itt_wp);
-    ftb_.back_tage_.compute_plan(n.bt_upd_q, t.t2_bt_wp);
+    if (n.tage_upd_q.valid) ftb_.compute_tage_plan(n.tage_upd_q, t.t2_tage_wp);
+    if (n.itt_upd_q.valid) ftb_.compute_itt_plan(n.itt_upd_q, t.t2_itt_wp);
+    if (n.bt_upd_q.valid) ftb_.back_tage_.compute_plan(n.bt_upd_q, t.t2_bt_wp);
 
     // Per-way 1RW bank_busy for Skew-TAGE (each 512x128b bank = 2 x 512x72_wm macros, 1 per way) + ITT
     const uint32_t ah_ex_bmask = uint32_t(ftb_.ah_ex_tage_.nbanks - 1);
@@ -1057,8 +1085,8 @@ class BpuPipe {
         n.ftb_raw.self0_v = true;
         n.ftb_raw.self0_pipe = old_ah_a0;
       }
-      n.s2_sc_raw = s1_sc_raw_cur;
-      n.s2_bt_raw = s1_bt_raw_cur;
+      n.s2_sc_raw = n.s1_sc_raw;
+      n.s2_bt_raw = n.s1_bt_raw;
     } else {
       n.ftb_raw.ftb_hit = false;
       n.ftb_raw.ftb_meta.hit = false;
@@ -1149,7 +1177,7 @@ class BpuPipe {
       t.clr_ftb0_base = new_clr_base;
       t.clr_ftb0_pc = new_clr_pc;
     }
-    {
+    if (n.clr_t1_v || n.clr_pend_v || new_clr) {
       const bool clr_car = (n.clr_t1_pc + SLOT_BYTES == n.clr_t1_base);
       const bool clr_vok = clr_car || (n.clr_t1_pc >= n.clr_t1_base);
       const uint32_t clr_off = clr_car ? 0u : static_cast<uint32_t>((n.clr_t1_pc - n.clr_t1_base) >> SLOT_SHIFT);
@@ -1280,8 +1308,9 @@ class BpuPipe {
       if (!aftb_hit) return (cur_r == 0) ? 0 : 1;
       return (cur_r == 0) ? 0 : 3; // protect dual-use ah_cold(0), demote redundant non-cold to victim(3)
     };
-    State::UftbW1Pipe w1_d{};
-    {
+    State::UftbW1Pipe w1_d;
+    w1_d.fire = false;
+    if (st_.uftb_wr_q.valid) {
       const uint32_t wr_s = ftb_.ftb0_.index(st_.uftb_wr_q.base);
       const uint16_t wr_tg = ftb_.ftb0_.tag(st_.uftb_wr_q.base);
       bool v_cur[FTB_S0_W];
@@ -1327,7 +1356,6 @@ class BpuPipe {
         }
       } else if (hit_f) {
         if (!is_cold_prio && !st_.uftb_wr_q.is_fastfill) {
-          // Steady-state commit hit updates payload in-place without promoting RRPV
           new_rrpv = r_cur[sel_w];
         } else {
           new_rrpv = st_.uftb_wr_q.has_taken ? std::min<uint8_t>(r_cur[sel_w], base_ins_rrpv) : r_cur[sel_w];
@@ -1354,7 +1382,7 @@ class BpuPipe {
       const bool any_v = BpuFtb::build_uftb_ent(
           st_.uftb_wr_q.ent, wr_tg, existing_ptr,
           true, st_.uftb_wr_q.pref_off, st_.uftb_wr_q.has_taken, u, skip_wr);
-      w1_d.fire = st_.uftb_wr_q.valid && any_v && !skip_wr && (hit_f || st_.uftb_wr_q.has_taken);
+      w1_d.fire = any_v && !skip_wr && (hit_f || st_.uftb_wr_q.has_taken);
       w1_d.set = wr_s;
       w1_d.way = sel_w;
       w1_d.tag = wr_tg;
@@ -1362,8 +1390,9 @@ class BpuPipe {
       w1_d.ins_rrpv = new_rrpv;
       w1_d.rrpv_age_delta = age_delta;
     }
-    State::UftbC1Pipe c1_d{};
-    {
+    State::UftbC1Pipe c1_d;
+    c1_d.fire = false;
+    if (st_.uftb_clr_q.valid) {
       const uint32_t clr_s = ftb_.ftb0_.index(st_.uftb_clr_q.base);
       const uint16_t clr_tg = ftb_.ftb0_.tag(st_.uftb_clr_q.base);
       auto get_eff_ent = [&](int w) -> FtbEnt {
@@ -1393,7 +1422,7 @@ class BpuPipe {
           else if (ce.s[k].valid) any_rem = true;
         }
       }
-      c1_d.fire = st_.uftb_clr_q.valid && clr_f && (smask != 0);
+      c1_d.fire = clr_f && (smask != 0);
       c1_d.set = clr_s;
       c1_d.way = clr_w;
       c1_d.smask = smask;
@@ -1479,7 +1508,8 @@ class BpuPipe {
           }
         }
       }
-      st_.aftb_enq_q = t.aftb_ff_req;
+      if (t.aftb_ff_req.valid) st_.aftb_enq_q = t.aftb_ff_req;
+      else st_.aftb_enq_q.valid = false;
     }
     ftb_.ah_ex_tage_.try_rst(t.ah1_ex_tbl_busy);
 
@@ -1489,9 +1519,10 @@ class BpuPipe {
     st_.uftb_rd_q.set = t.uftb_rd_set;
     st_.uftb_rd_q.way = t.uftb_rd_way;
 
-    st_.uftb_w1_q = w1_d;
-    st_.uftb_c1_q = c1_d;
-    st_.uftb_wr_q = State::UftbWrPipe{};
+    if (w1_d.fire) st_.uftb_w1_q = w1_d;
+    else st_.uftb_w1_q.fire = false;
+    if (c1_d.fire) st_.uftb_c1_q = c1_d;
+    else st_.uftb_c1_q.fire = false;
     if (t.cp.valid) {
       st_.uftb_wr_q.valid = true;
       st_.uftb_wr_q.base = t.cp.ev.start;
@@ -1508,6 +1539,8 @@ class BpuPipe {
       st_.uftb_wr_q.is_fastfill = true;
       st_.uftb_wr_q.is_ah_cold = t.fast_ftb0_ah_cold;
       st_.uftb_wr_q.pref_off = t.fast_ftb0_pref_off;
+    } else {
+      st_.uftb_wr_q.valid = false;
     }
     st_.uftb_clr_q.valid = false;
     if (t.do_clr_ftb0) {
@@ -1520,15 +1553,20 @@ class BpuPipe {
       }
     }
 
-    st_.ftb1_wb = t.next_ftb1_wb;
+    if (t.next_ftb1_wb.valid) st_.ftb1_wb = t.next_ftb1_wb;
+    else st_.ftb1_wb.valid = false;
     st_.clr_t1_v = t.next_clr_t1_v;
     st_.clr_pend_v = t.next_clr_pend_v;
     st_.clr_pend_base = t.next_clr_pend_base;
     st_.clr_pend_pc = t.next_clr_pend_pc;
-    st_.train_pipe = t.next_train_pipe;
-    st_.tage_upd_q = t.next_tage_upd;
-    st_.itt_upd_q = t.next_itt_upd;
-    st_.bt_upd_q = t.next_bt_upd;
+    if (t.next_train_pipe.valid) st_.train_pipe = t.next_train_pipe;
+    else st_.train_pipe.valid = false;
+    if (t.next_tage_upd.valid) st_.tage_upd_q = t.next_tage_upd;
+    else st_.tage_upd_q.valid = false;
+    if (t.next_itt_upd.valid) st_.itt_upd_q = t.next_itt_upd;
+    else st_.itt_upd_q.valid = false;
+    if (t.next_bt_upd.valid) st_.bt_upd_q = t.next_bt_upd;
+    else st_.bt_upd_q.valid = false;
   }
 };
 

@@ -1714,7 +1714,9 @@ struct BpuFtb {
     for (int w = 0; w < FTB_S1_W; w++) out_set[w] = ftb1_.e[s * ftb1_.W + w];
   }
   void s1_match_set(pc_t base, const FtbEnt in_set[FTB_S1_W], FtbRaw &r) const {
-    r = FtbRaw{};
+    r.ftb_hit = false;
+    r.ftb_meta.hit = false;
+    r.self0_v = false;
     const uint16_t tg = ftb1_.tag(base);
     for (int w = 0; w < FTB_S1_W; w++) {
       if (in_set[w].valid && in_set[w].tag == tg) {
