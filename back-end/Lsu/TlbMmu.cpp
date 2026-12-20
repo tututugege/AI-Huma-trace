@@ -266,9 +266,15 @@ TlbMmu::Resp TlbMmu::translate_one(const Req &r, const Ctx &c, WalkRegs &w) {
 void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
   new_alloc_valid_ = false;
   new_alloc_vaddr_ = 0;
+  new_alloc_slot_ = -1;
   if (kind_ == Kind::DTLB) {
     WalkRegs cur[DTLB_WALK_SLOTS];
-    for (int i = 0; i < DTLB_WALK_SLOTS; ++i) cur[i] = walks_next_valid_ ? walks_next_[i] : walks_[i];
+    bool pre_fp_evict[DTLB_WALK_SLOTS]{};
+    for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
+      cur[i] = walks_next_valid_ ? walks_next_[i] : walks_[i];
+      pre_fp_evict[i] = cur[i].active && cur[i].fault_pending && (cur[i].fp_age >= 63);
+      if (cur[i].active && cur[i].fault_pending && cur[i].fp_age < 63) cur[i].fp_age++;
+    }
     int rr = walks_next_valid_ ? rr_issue_next_ : rr_issue_;
 
     // Unconditionally consume any incoming PTW response (prevents HoL deadlock across walk slots).
@@ -280,13 +286,16 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
       for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
         if (!cur[i].active || !cur[i].req_sent || cur[i].fault_pending) continue;
         if (page_of(wr.vaddr) != page_of(cur[i].v_addr)) continue;
-        const bool is_pf = (pf_page_ != ~vaddr_t(0)) && ((cur[i].v_addr >> 12) == pf_page_);
+        const bool pf_match = (pf_page_ != ~vaddr_t(0)) && ((cur[i].v_addr >> 12) == pf_page_);
+        const bool is_pf = cur[i].is_pf || pf_match;
         if (wr.fault) {
           if (drop_fault || is_pf) {
-            if (is_pf) pf_page_ = ~vaddr_t(0);
+            if (pf_match) pf_page_ = ~vaddr_t(0);
             cur[i] = {};
           } else {
             cur[i].fault_pending = true;
+            cur[i].fault_hard = true;
+            cur[i].fp_age = 0;
           }
         } else {
           const bool perm_ok = check_perm(static_cast<uint8_t>(wr.leaf_pte & 0xFF), cur[i].type, cur[i].eff_priv, cur[i].sum, cur[i].mxr);
@@ -294,10 +303,12 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
             refill_ = make_refill(cur[i].v_addr, sv_asid(cur[i].satp), wr);
             cur[i] = {};
           } else if (drop_fault || is_pf) {
-            if (is_pf) pf_page_ = ~vaddr_t(0);
+            if (pf_match) pf_page_ = ~vaddr_t(0);
             cur[i] = {};
           } else {
             cur[i].fault_pending = true;
+            cur[i].fault_hard = false;
+            cur[i].fp_age = 0;
           }
         }
         return;
@@ -368,9 +379,12 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
       for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
         if (!pre[i].active || page_of(pre[i].v_addr) != page_of(r.vaddr) || pre[i].satp != c.satp) continue;
         if (pre[i].fault_pending) {
-          const bool same_ctx = (pre[i].type == r.type) && (pre[i].eff_priv == c.eff_priv) &&
-                                (pre[i].sum == c.sum) && (pre[i].mxr == c.mxr);
-          if (!same_ctx) continue;
+          // Hard PTW fault (!V/reserved/misaligned/L0 non-leaf) faults for all access types/priv under the same satp.
+          // For permission faults, Sv39 validity (W => R) implies !perm_ok(LOAD) => !perm_ok(STORE) under the same
+          // (eff_priv, sum, mxr), while LOAD still cannot consume a STORE-only (W=0/D=0) fault_pending slot.
+          const bool perm_ctx_ok = (pre[i].eff_priv == c.eff_priv) && (pre[i].sum == c.sum) && (pre[i].mxr == c.mxr) &&
+                                   ((pre[i].type == r.type) || (pre[i].type == 1 && r.type == 2));
+          if (!pre[i].fault_hard && !perm_ctx_ok) continue;
           any_match[pi] = true;
           if (fp_match < 0 && cur[i].active && cur[i].fault_pending) fp_match = i;
         } else {
@@ -383,7 +397,7 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
       }
       resp[pi] = out;
     }
-    // Pass 2: pick at most 1 unmatched miss lane to allocate into a free (or fault_pending) slot.
+    // Pass 2: pick at most 1 unmatched miss lane to allocate into a free (or aged fault_pending) slot.
     for (int pi = 0; pi < n; ++pi) {
       if (!miss0[pi] || any_match[pi]) continue;
       const Req &r = req[pi];
@@ -392,7 +406,7 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
       for (int i = 0; i < DTLB_WALK_SLOTS; ++i) {
         if (!cur[i].active) {
           if (free_s < 0) free_s = i;
-        } else if (cur[i].fault_pending && fault_s < 0) {
+        } else if (pre_fp_evict[i] && fault_s < 0) {
           fault_s = i;
         }
       }
@@ -402,6 +416,9 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
         cur[dst].active = true;
         cur[dst].req_sent = false;
         cur[dst].fault_pending = false;
+        cur[dst].fault_hard = false;
+        cur[dst].is_pf = false;
+        cur[dst].fp_age = 0;
         cur[dst].v_addr = r.vaddr;
         cur[dst].type = r.type;
         cur[dst].satp = c.satp;
@@ -410,6 +427,7 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
         cur[dst].sum = c.sum;
         new_alloc_valid_ = true;
         new_alloc_vaddr_ = r.vaddr;
+        new_alloc_slot_ = dst;
       }
       break;
     }
