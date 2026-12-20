@@ -505,7 +505,15 @@ private:
       const auto &pk = committed_picks_[k];
       const int idx = pk.idx;
       if (!q_.entry[idx].valid) continue;
-      clear_dep_bits_for_slot(q_.entry[idx], idx);
+#ifndef NDEBUG
+      {
+        const auto &u = q_.entry[idx].uop;
+        const uint64_t b = 1ull << idx;
+        if (u->src1_en && u->src1_preg < TAG_NUM) Assert((q_.wake_matrix_src1[u->src1_preg] & b) == 0);
+        if (has_src2_ && u->src2_en && u->src2_preg < TAG_NUM) Assert((q_.wake_matrix_src2[u->src2_preg] & b) == 0);
+        if (has_src3_ && u->src3_en && u->src3_preg < TAG_NUM) Assert((q_.wake_matrix_src3[u->src3_preg] & b) == 0);
+      }
+#endif
       const uint64_t bit = 1ull << idx;
       const bool park_spec = (q_.spec_t1[idx] != 0);
       if (park_spec || pk.rf_park) {
@@ -537,6 +545,12 @@ public:
   // apply wake-ups, enqueue, flush/branch-clear, then refresh ready bits.
   void seq() {
     alloc_mask_ = d_vmask_;
+    if (d_vmask_ == 0 && in.enq_n == 0 && committed_picks_n_ == 0 &&
+        spec_rr_mask_ == 0 && rf_rr_mask_ == 0 && spec_t1_mask_ == 0 &&
+        src_byp_mask_ == 0 && slot_dirty_ == 0) {
+      grant_free_prev_ = ld0_grant_free_prev_ = ld1_grant_free_prev_ = sta_grant_free_prev_ = 0;
+      return;
+    }
     uint64_t restored_rr_mask = 0;
     if (uint64_t rr_m = (spec_rr_mask_ | rf_rr_mask_) & d_vmask_) {
       do {
@@ -574,7 +588,7 @@ public:
     }
     if (cancel_n_ > 0) apply_cancel(restored_rr_mask);
     else Assert(restored_rr_mask == 0 && "restored spec_rr without cancel_pregs");
-    if (wake_n_ > 0 && q_.count > 0) wakeup(wake_pregs_, wake_n_);
+    if (wake_n_ > 0 && q_.count > 0 && ((d_vmask_ & ~ready_bits_) != 0 || cancel_n_ > 0)) wakeup(wake_pregs_, wake_n_);
     for (int w = 0; w < in.enq_n; w++) {
       const auto &req = in.enq_reqs[w];
       if (!req.valid) continue;
@@ -638,12 +652,11 @@ private:
   void schedule() {
     sched_result_n_ = 0;
     ready_n_ = 0;
-    for (uint64_t m = ready_bits_; m; m &= m - 1) {
-      ready_indices_[ready_n_++] = __builtin_ctzll(m);
-    }
-
     inst_issued_mask_ = 0;
     if (id_ == IQ_MEM) {
+      if (in.ld_budget == 0 && in.ld_head_bypass) {
+        for (uint64_t m = ready_bits_; m; m &= m - 1) ready_indices_[ready_n_++] = __builtin_ctzll(m);
+      }
       auto is_older_slot = [&](int lhs, int rhs) -> bool {
         const auto &a = q_.entry[lhs].uop;
         const auto &b = q_.entry[rhs].uop;
@@ -722,6 +735,9 @@ private:
       return;
     }
 
+    for (uint64_t m = ready_bits_; m; m &= m - 1) {
+      ready_indices_[ready_n_++] = __builtin_ctzll(m);
+    }
     if (id_ == IQ_STD) {
       int p0 = -1, p1 = -1;
       if (num_ports_ >= 1) {
@@ -836,15 +852,15 @@ private:
 
   void clear_dep_bits_for_slot(const IqStoredEntry &ent, int idx) {
     const uint64_t clear_mask = ~(1ull << idx);
-    if (ent.uop->src1_en) {
+    if (ent.uop->src1_en && ent.uop.src1_busy) {
       const uint32_t preg = ent.uop->src1_preg;
       if (preg < TAG_NUM) q_.wake_matrix_src1[preg] &= clear_mask;
     }
-    if (has_src2_ && ent.uop->src2_en) {
+    if (has_src2_ && ent.uop->src2_en && ent.uop.src2_busy) {
       const uint32_t preg = ent.uop->src2_preg;
       if (preg < TAG_NUM) q_.wake_matrix_src2[preg] &= clear_mask;
     }
-    if (has_src3_ && ent.uop->src3_en) {
+    if (has_src3_ && ent.uop->src3_en && ent.uop.src3_busy) {
       const uint32_t preg = ent.uop->src3_preg;
       if (preg < TAG_NUM) q_.wake_matrix_src3[preg] &= clear_mask;
     }

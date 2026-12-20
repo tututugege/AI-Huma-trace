@@ -117,15 +117,15 @@ struct FarHiPool {
 };
 
 struct FtbSlot {
+  pc_t target = 0;          // decoded-only 38-bit Sv39 sign-extended target address (0 in stored entries)
+  uint32_t tgt20 = 0;       // 20-bit target[20:1] (slot 3)
+  int16_t off12 = 0;        // 12-bit signed halfword relative offset from bpc (slots 0..2)
   bool valid = false;
   uint8_t offset = 0;       // 4b: halfword slot offset (0..15) from block base
   bool carried = false;     // decoded-only (stored strictly at block level ent.carried; always false in arrays)
   bool is_rvc = false;      // 1b: 16-bit instruction (slot 3 only)
   uint8_t type = BR_NONCTL; // 3b: branch type (slots 0..2 implicitly BR_DIRECT)
   uint8_t ctr = 2;          // 2b: saturating taken counter (0..3, taken >= 2)
-  pc_t target = 0;          // decoded-only 38-bit Sv39 sign-extended target address (0 in stored entries)
-  int16_t off12 = 0;        // 12-bit signed halfword relative offset from bpc (slots 0..2)
-  uint32_t tgt20 = 0;       // 20-bit target[20:1] (slot 3)
   bool is_far = false;      // 1b: slot 3 uses FarHi-16 pool
   uint8_t far_idx = 0;      // 4b: index into FarHi-16 pool
   bool operator==(const FtbSlot &o) const {
@@ -298,6 +298,20 @@ struct FtbTab {
     return (base & mask) == (target & mask);
   }
 
+  const FtbEnt *lookup_ptr(pc_t base, uint32_t &set_out, uint8_t &way_out) const {
+    const uint32_t s = index(base);
+    const uint16_t t = tag(base);
+    for (int w = 0; w < W; w++) {
+      const FtbEnt &en = e[s * W + w];
+      if (en.valid && en.tag == t) {
+        set_out = s;
+        way_out = static_cast<uint8_t>(w);
+        return &en;
+      }
+    }
+    return nullptr;
+  }
+
   bool lookup(pc_t base, FtbEnt &out, LookupMeta *meta_out = nullptr) const {
     const uint32_t s = index(base);
     const uint16_t t = tag(base);
@@ -393,6 +407,26 @@ struct AftbTab {
   void read_set(pc_t key_base, FtbEnt out_set[AFTB_WAYS]) const {
     const uint32_t s = index(key_base);
     for (int w = 0; w < W; w++) out_set[w] = e[s * W + w];
+  }
+
+  const FtbEnt *match_set_ptr(pc_t cur_base, const FtbEnt in_set[AFTB_WAYS],
+                              uint8_t &hit_way, bool &inv_v, uint8_t &inv_way) const {
+    const uint16_t tg = tag(cur_base);
+    inv_v = false;
+    inv_way = 0;
+    hit_way = 0;
+    const FtbEnt *hit = nullptr;
+    for (int w = 0; w < W; w++) {
+      if (!in_set[w].valid && !inv_v) {
+        inv_v = true;
+        inv_way = static_cast<uint8_t>(w);
+      }
+      if (!hit && in_set[w].valid && in_set[w].tag == tg) {
+        hit = &in_set[w];
+        hit_way = static_cast<uint8_t>(w);
+      }
+    }
+    return hit;
   }
 
   bool match_set(pc_t cur_base, const FtbEnt in_set[AFTB_WAYS], FtbEnt &out_ent,
@@ -950,37 +984,30 @@ struct BpuFtb {
     S0GuessT g{};
     g.next = bnd;
     S0AftbInfo info{};
-    FtbEnt u_ent{}, a_ent{};
-    FtbTab::LookupMeta u_meta{};
-    info.uftb_hit = ftb0_.lookup(base, u_ent, &u_meta);
-    if (info.uftb_hit) {
-      info.uftb_set = u_meta.set;
-      info.uftb_way = u_meta.way;
-    }
+    const FtbEnt *u_ptr = ftb0_.lookup_ptr(base, info.uftb_set, info.uftb_way);
+    info.uftb_hit = (u_ptr != nullptr);
+    const FtbEnt *a_ptr = nullptr;
     if (ah_src && ah_src->valid) {
-      info.aftb_hit = aftb_.match_set(base, ah_src->aftb_set, a_ent, info.aftb_way, info.aftb_inv_v, info.aftb_inv_way);
+      a_ptr = aftb_.match_set_ptr(base, ah_src->aftb_set, info.aftb_way, info.aftb_inv_v, info.aftb_inv_way);
+      info.aftb_hit = (a_ptr != nullptr);
     }
     // AFTB_PRIO=1: full 4-slot AFTB wins over Compact 2-Slot uFTB whenever AFTB hits
-    bool have = false;
-    FtbEnt ent{};
-    if (info.aftb_hit) { have = true; ent = a_ent; info.aftb_used = true; }
-    else if (info.uftb_hit) { have = true; ent = u_ent; }
+    const FtbEnt *raw_ent = nullptr;
+    if (a_ptr) { raw_ent = a_ptr; info.aftb_used = true; }
+    else if (u_ptr) { raw_ent = u_ptr; }
     if (info_out) *info_out = info;
-    if (!have) return g;
+    if (!raw_ent) return g;
     g.hit = true;
     // BTB-X uFTB/AFTB stores exact compressed 106b/108b format (block carried + 3x19b off12 + 36b tgt20/FarHi-16)
-    {
-      FtbEnt dec{};
-      btbx_decode_ent(base, ent, dec);
-      ent = dec;
-    }
+    FtbEnt dec{};
+    btbx_decode_ent(base, *raw_ent, dec);
     bool dirs[FTB_SLOTS] = {};
     bool unused_alt = false, unused_ualt = false;
     for (int k = 0; k < FTB_SLOTS; k++) {
-      dirs[k] = ah_di.valid ? resolve_ah_dir(ah_di.s[k], ent.s[k].ctr, unused_alt, unused_ualt)
-                            : (ent.s[k].ctr >= 2);
+      dirs[k] = ah_di.valid ? resolve_ah_dir(ah_di.s[k], dec.s[k].ctr, unused_alt, unused_ualt)
+                            : (dec.s[k].ctr >= 2);
     }
-    eval_ent(base, bnd, ent, true, dirs, ah_di.valid && ah_di.itt_hit, ah_di.itt_tgt, rcnt, rtop, g);
+    eval_ent(base, bnd, dec, true, dirs, ah_di.valid && ah_di.itt_hit, ah_di.itt_tgt, rcnt, rtop, g);
     return g;
   }
 

@@ -707,12 +707,13 @@ class BpuPipe {
     uint16_t s0_bt_fh_start[BT_FH_K][BT_TN];
     std::memcpy(s0_sc_fh_start, n.spec.sc_fh, sizeof s0_sc_fh_start);
     std::memcpy(s0_bt_fh_start, n.spec.bt_fh, sizeof s0_bt_fh_start);
-    Blk s1_blk;
-    s1_blk.valid = n.R[0].valid;
-    if (s1_blk.valid) s1_blk = n.R[0];
-    Blk s2_blk;
-    s2_blk.valid = n.R[MAIN_LAT - 1].valid;
-    if (s2_blk.valid) s2_blk = n.R[MAIN_LAT - 1];
+    const bool s1_valid = n.R[0].valid;
+    const pc_t s1_base = s1_valid ? n.R[0].base : 0;
+    const uint16_t s1_blk_lht = s1_valid ? n.R[0].s0_blk_lht : 0;
+    const bool s1_ah_v = s1_valid && n.R[0].ah_v;
+    const bool s2_valid = n.R[MAIN_LAT - 1].valid;
+    const pc_t s2_base = s2_valid ? n.R[MAIN_LAT - 1].base : 0;
+    const uint16_t s2_blk_lht = s2_valid ? n.R[MAIN_LAT - 1].s0_blk_lht : 0;
     const S3Blk &s3_blk = n.R_s3;
     const bool s3_was_valid = s3_blk.valid;
     const bool s3_ovr_ff = s3_was_valid && s3_blk.s3_ovr;
@@ -739,20 +740,13 @@ class BpuPipe {
       n.ah_pipe.key_base = key_base;
       std::memcpy(n.ah_pipe.key_ex_fh, key_ex_fh, sizeof n.ah_pipe.key_ex_fh);
     };
-    FtbAhPipe old_ah_a0;
-    old_ah_a0.valid = n.ah_pipe.valid;
-    if (old_ah_a0.valid) old_ah_a0 = n.ah_pipe;
-    else {
-      old_ah_a0.key_base = n.ah_pipe.key_base;
-      std::memcpy(old_ah_a0.key_ex_fh, n.ah_pipe.key_ex_fh, sizeof old_ah_a0.key_ex_fh);
-    }
-    FtbAhPipe old_ah_a1_raw;
-    old_ah_a1_raw.valid = n.ah_a1_raw.valid;
-    if (old_ah_a1_raw.valid) old_ah_a1_raw = n.ah_a1_raw;
-    else {
-      old_ah_a1_raw.key_base = n.ah_a1_raw.key_base;
-      std::memcpy(old_ah_a1_raw.key_ex_fh, n.ah_a1_raw.key_ex_fh, sizeof old_ah_a1_raw.key_ex_fh);
-    }
+    const bool old_ah_a0_valid = n.ah_pipe.valid;
+    const pc_t old_ah_a0_key_base = n.ah_pipe.key_base;
+    uint16_t old_ah_a0_key_ex_fh[EX_FH_K][EX_TN];
+    std::memcpy(old_ah_a0_key_ex_fh, n.ah_pipe.key_ex_fh, sizeof old_ah_a0_key_ex_fh);
+    const bool need_self0_copy = s1_valid && !s1_ah_v && old_ah_a0_valid && (old_ah_a0_key_base == s1_base);
+    FtbAhPipe self0_ah_copy;
+    if (need_self0_copy) self0_ah_copy = n.ah_pipe;
 
     auto s0_issue = [&](pc_t pc) {
       Blk &b = n.R[0];
@@ -760,7 +754,7 @@ class BpuPipe {
       b.base = pc;
       b.bnd = block_bnd(b.base);
       b.prev_base = n.prev_base;
-      const FtbAhPipe &ah_src = old_ah_a1_raw;
+      const FtbAhPipe &ah_src = n.ah_a1_raw;
       b.ah_v = ah_src.valid;
       b.ah_key_base = ah_src.key_base;
       std::memcpy(b.ah_key_ex_fh, ah_src.key_ex_fh, sizeof b.ah_key_ex_fh);
@@ -803,8 +797,14 @@ class BpuPipe {
       ScHistHelpers::push_blk(n.spec_blk_lht, bw, b.g.cghr_n, b.g.cghr_bits, b.g.sc_br_bwd,
                               n.spec_cghr, n.spec_bw_hist, n.spec_imli);
 
-      n.ah_a1_raw = old_ah_a0;
-      n.ah_a1_raw.path_bit = b.base != block_bnd(old_ah_a0.key_base);
+      if (n.ah_pipe.valid) {
+        n.ah_a1_raw = n.ah_pipe;
+      } else {
+        n.ah_a1_raw.valid = false;
+        n.ah_a1_raw.key_base = n.ah_pipe.key_base;
+        std::memcpy(n.ah_a1_raw.key_ex_fh, n.ah_pipe.key_ex_fh, sizeof n.ah_a1_raw.key_ex_fh);
+      }
+      n.ah_a1_raw.path_bit = b.base != block_bnd(old_ah_a0_key_base);
       launch_a0(b.base, b.ck.ex_fh);
 
       n.pc = b.g.next;
@@ -887,8 +887,9 @@ class BpuPipe {
 
     // ---- S2-pureFF parallel late evaluation -> latch R_s3 (100% decoupled from S2 bpu_eval outputs!) ----
     if (d.valid && !in.refetch) {
+      const Blk &s2_ref = n.R[MAIN_LAT - 1];
       t.st_eval = s2_ftb_hit;
-      const BackTageIdx bt_ix = make_btage_index(s2_blk.base, s2_blk.ck.bt_fh);
+      const BackTageIdx bt_ix = make_btage_index(s2_ref.base, s2_ref.ck.bt_fh);
       MainOut s3_o{};
       BackTage::Meta bt_m{};
       uint8_t sc_pm = 0, sc_lm = 0x0fu;
@@ -896,9 +897,9 @@ class BpuPipe {
       LoopPredHw::S2Update lupd{};
       BpuFtb::S2LateStats lstat{};
       const bool fl = ftb_.s2_late_eval(
-          s2_blk.base, s2_blk.bnd, s2_ftb_hit, d.s2_dec_ent,
-          s2_blk.ah_v || d.s2_ah_self0, d.s2_ah_meta,
-          d.s2_itt_hit, d.s2_itt_tgt, s2_blk.ck.ras_cnt, s2_blk.ck.ras_top,
+          s2_ref.base, s2_ref.bnd, s2_ftb_hit, d.s2_dec_ent,
+          s2_ref.ah_v || d.s2_ah_self0, d.s2_ah_meta,
+          d.s2_itt_hit, d.s2_itt_tgt, s2_ref.ck.ras_cnt, s2_ref.ck.ras_top,
           d.out, bt_ix, n.s2_bt_raw, n.s2_sc_raw, s3_lp_bypass,
           s3_o, bt_m, sc_pm, sc_lm, cskip_m, lupd, lstat);
       const bool ovr_s3 = fl && disagree(s3_o, d.out);
@@ -916,7 +917,7 @@ class BpuPipe {
       n.R_s3.sc_pred_mask = sc_pm;
       n.R_s3.sc_low_conf_mask = sc_lm;
       n.R_s3.can_skip_mask = cskip_m;
-      n.R_s3.blk = s2_blk;
+      n.R_s3.blk = s2_ref;
       n.R_s3.ftb_ent = s2_ftb_ent;
       n.R_s3.s3_out = ovr_s3 ? s3_o : d.out;
       n.R_s3.s2_meta = d.s2_meta;
@@ -926,9 +927,6 @@ class BpuPipe {
     } else {
       n.R_s3.valid = false;
     }
-    if (n.R[0].valid) n.R[1] = n.R[0];
-    else n.R[1].valid = false;
-    n.R[0].valid = false;
 
     auto clear_R = [&] { for (int i = 0; i < MAIN_LAT; i++) n.R[i].valid = false; };
     if (in.refetch) {
@@ -956,7 +954,7 @@ class BpuPipe {
       }
       n.pq_n = 0;
     } else if (d.ovr) {
-      const Blk &ob = d.sc_ovr ? s3_blk.blk : s2_blk;
+      const Blk &ob = d.sc_ovr ? s3_blk.blk : n.R[MAIN_LAT - 1];
       if (d.sc_ovr) n.R_s3.valid = false;
       clear_R();
       n.ah_a1_raw.valid = false;
@@ -965,11 +963,11 @@ class BpuPipe {
       std::memcpy(s0_fh_before_redirect, n.spec.ex_fh, sizeof s0_fh_before_redirect);
       restore(ob.ck, n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
       // Exact O(1) youngest-to-oldest undo of spec_blk_lht using 10b s0_blk_lht per stage (0 640b snapshots!)
-      if (s1_blk.valid) {
-        n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s1_blk.base >> SLOT_SHIFT))] = s1_blk.s0_blk_lht;
+      if (s1_valid) {
+        n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s1_base >> SLOT_SHIFT))] = s1_blk_lht;
       }
-      if (d.sc_ovr && s2_blk.valid) {
-        n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s2_blk.base >> SLOT_SHIFT))] = s2_blk.s0_blk_lht;
+      if (d.sc_ovr && s2_valid) {
+        n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s2_base >> SLOT_SHIFT))] = s2_blk_lht;
       }
       const uint32_t ob_w = static_cast<uint32_t>(ob.base >> SLOT_SHIFT);
       n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(ob_w)] = ob.s0_blk_lht;
@@ -991,13 +989,18 @@ class BpuPipe {
         t.fast_ftb0_base = ob.base;
         t.fast_ftb0_ent = s3_blk.ftb_ent;
       }
-    } else if (n.replay_pending) {
-      n.replay_pending = false;
-      if (in.icache_read_ready) s0_issue(n.pc);
-      else launch_a0(old_ah_a0.key_base, old_ah_a0.key_ex_fh);
     } else {
-      t.pmu_ptab_stall = !in.icache_read_ready;
-      if (in.icache_read_ready) s0_issue(n.pc);
+      if (n.R[0].valid) n.R[1] = n.R[0];
+      else n.R[1].valid = false;
+      n.R[0].valid = false;
+      if (n.replay_pending) {
+        n.replay_pending = false;
+        if (in.icache_read_ready) s0_issue(n.pc);
+        else launch_a0(old_ah_a0_key_base, old_ah_a0_key_ex_fh);
+      } else {
+        t.pmu_ptab_stall = !in.icache_read_ready;
+        if (in.icache_read_ready) s0_issue(n.pc);
+      }
     }
 
     // ---- Step 1: T0 pops one branch from the commit queue into T0 -> T1; T1 builds write plans ----
@@ -1079,14 +1082,16 @@ class BpuPipe {
       ftb1_rd_mask |= 1u << s2_bank_of_w(static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT));
     }
     // S1: Main FTB1 tag match + PURE FF latch of S0-launched SC & BackTAGE SRAM Q!
-    if (s1_blk.valid) {
-      ftb_.s1_match_set(s1_blk.base, n.s1_ftb_set, n.ftb_raw);
-      if (n.R[1].valid && !s1_blk.ah_v && old_ah_a0.valid && old_ah_a0.key_base == s1_blk.base) {
+    if (s1_valid) {
+      ftb_.s1_match_set(s1_base, n.s1_ftb_set, n.ftb_raw);
+      if (n.R[1].valid && need_self0_copy) {
         n.ftb_raw.self0_v = true;
-        n.ftb_raw.self0_pipe = old_ah_a0;
+        n.ftb_raw.self0_pipe = self0_ah_copy;
       }
-      n.s2_sc_raw = n.s1_sc_raw;
-      n.s2_bt_raw = n.s1_bt_raw;
+      if (n.s1_sc_raw.valid) n.s2_sc_raw = n.s1_sc_raw;
+      else n.s2_sc_raw.valid = false;
+      if (n.s1_bt_raw.valid) n.s2_bt_raw = n.s1_bt_raw;
+      else n.s2_bt_raw.valid = false;
     } else {
       n.ftb_raw.ftb_hit = false;
       n.ftb_raw.ftb_meta.hit = false;

@@ -90,7 +90,7 @@ private:
   void ready();
   void issue();
   void awake();
-  void calc_latency_next(const Regs &q);
+  void calc_latency_next();
   void enq();
   void flush();
   void begin_cycle();   // called by ready(), the first phase of the cycle
@@ -146,6 +146,9 @@ private:
   uint64_t exu_byp_at_[PRF_NUM] = {};
   uint64_t exu_byp_epoch_ = 0;
   uint32_t fp_wake_mask_ = 0;
+  uint32_t fast_spec_mask_ = 0;
+  uint32_t wb_spec_mask_ = 0;
+  bool mul_wake_active_ = false;
   // Apply f to every delayed-wakeup slot of the working copy (MUL pipeline stages, DIV and FP slots, fast-spec entries).
   template <class F> void for_each_wake_slot(F f) {   // the wake slots (registers)
     for (auto &stage : q_.mul_wake_pipe) for (auto &e : stage) f(e);
