@@ -41,6 +41,31 @@ struct Bridge::Entry {
   uint32_t undo_addr = 0, undo_old = 0, undo_old_hi = 0;
   uint8_t undo_words = 1;        // an 8-byte store (rv64 sd, amo*.d) changes two words
   std::unique_ptr<RefCpuState> trap_after;  // state the core reached by trapping (undone speculatively)
+
+  void reset() {
+    f = Fact{};
+    pc_before = 0;
+    priv_before = 0;
+    resv_valid_before = false;
+    resv_addr_before = 0;
+    rd = 0;
+    rd_old = 0;
+    fp_rd = false;
+    frd = 0;
+    frd_old = 0;
+    fcsr_saved = false;
+    fcsr_old = 0;
+    if (full_csr) {
+      full_csr = false;
+      csr_full.clear();
+    }
+    has_undo = false;
+    undo_addr = 0;
+    undo_old = 0;
+    undo_old_hi = 0;
+    undo_words = 1;
+    if (trap_after) trap_after.reset();
+  }
 };
 
 namespace {
@@ -146,7 +171,7 @@ Bridge::Entry *Bridge::alloc_entry() {
   if (pool_.empty()) return new Entry();
   Entry *e = pool_.back();
   pool_.pop_back();
-  *e = Entry();
+  e->reset();
   return e;
 }
 

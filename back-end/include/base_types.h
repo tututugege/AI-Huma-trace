@@ -274,7 +274,7 @@ constexpr int bit_width_for_count(uint32_t count) {
   return width;
 }
 
-enum UopType {
+enum UopType : uint8_t {
   UOP_JUMP,
   UOP_ADD,
   UOP_BR,

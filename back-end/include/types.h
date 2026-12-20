@@ -19,7 +19,7 @@ using std::string;
 // [Instruction & Pipeline Definitions]
 // ==========================================
 
-enum InstType {
+enum InstType : uint8_t {
   NOP,
   JAL,
   JALR,
@@ -60,10 +60,10 @@ constexpr uint8_t OR = 0b01000;
 
 // Debug sideband shared by InstInfo/MicroOp. Keep diag_val in hardware path.
 struct DebugMeta {
-  wire<32> instruction;
   wire<XLEN> pc;
-  bool is_mmio;
   int64_t inst_idx;
+  wire<32> instruction;
+  bool is_mmio;
 };
 
 struct TmaMeta {
@@ -79,18 +79,30 @@ struct InstEntry;
 // Dynamic fields stay in the entry (`u.br_mask`, `u.result`, ...), so the comb/seq double buffering keeps its
 // meaning: a field that changes while the uop is in flight is never shared between the two copies.
 struct UopS {
+  wire<XLEN> pc;
+  wire<XLEN> ftq_next_pc;
+  DebugMeta dbg;
+  wire<32> imm;
+  wire<CSR_IDX_WIDTH> csr_idx;
+  wire<PRF_IDX_WIDTH> src1_preg;
+  wire<PRF_IDX_WIDTH> src2_preg;
+  wire<PRF_IDX_WIDTH> src3_preg;
+  wire<PRF_IDX_WIDTH> old_dest_preg;
+  // written once, before the uop leaves its stage (rename: dest_preg; dispatch: the ROB / LSU slots and the ROB's
+  // expected completion bits; decode: the top-down flags), read by every later copy through the id
+  wire<PRF_IDX_WIDTH> dest_preg;
+  wire<ROB_IDX_WIDTH> rob_idx;
+  wire<ROB_CPLT_MASK_WIDTH> expect_mask;
   wire<AREG_IDX_WIDTH> dest_areg;
   wire<AREG_IDX_WIDTH> src1_areg;
   wire<AREG_IDX_WIDTH> src2_areg;
+  wire<AREG_IDX_WIDTH> src3_areg;
   wire<FTQ_IDX_WIDTH> ftq_idx;
   wire<FTQ_OFFSET_WIDTH> ftq_offset;
-  wire<CSR_IDX_WIDTH> csr_idx;
   InstType type;
-  wire<32> imm;
-  wire<PRF_IDX_WIDTH> src1_preg;
-  wire<PRF_IDX_WIDTH> src2_preg;
   wire<1> src1_en;
   wire<1> src2_en;
+  wire<1> src3_en;
   wire<1> src1_is_pc;
   wire<1> src2_is_imm;
   wire<3> func3;
@@ -101,26 +113,14 @@ struct UopS {
   // together with its domain bit (f0 is a real register, x0 is not); the physical tags of the two domains are one number
   // space (config.h, FP_TAG_BASE).
   wire<1> dest_fp, src1_fp, src2_fp, src3_fp;
-  wire<1> src3_en;
-  wire<AREG_IDX_WIDTH> src3_areg;
-  wire<PRF_IDX_WIDTH> src3_preg;
   wire<3> fp_cls;       // FpCls: which FP unit class the instruction needs (FP_NONE unless it is an OP-FP / fused instruction)
-  wire<PRF_IDX_WIDTH> old_dest_preg;
-  // written once, before the uop leaves its stage (rename: dest_preg; dispatch: the ROB / LSU slots and the ROB's
-  // expected completion bits; decode: the top-down flags), read by every later copy through the id
-  wire<PRF_IDX_WIDTH> dest_preg;
-  wire<ROB_IDX_WIDTH> rob_idx;
   wire<1> rob_flag;    // age comparison (ring wrap bit)
   wire<STQ_IDX_WIDTH> stq_idx;
   wire<1> stq_flag;
   wire<LDQ_IDX_WIDTH> ldq_idx;
-  wire<ROB_CPLT_MASK_WIDTH> expect_mask;
   TmaMeta tma;
-  wire<XLEN> pc;
-  wire<XLEN> ftq_next_pc;
   wire<1> ftq_pred_taken;
   wire<1> is_rvc;       // 16-bit (compressed) instruction (RVC=1): pc + 2 instead of pc + 4
-  DebugMeta dbg;
 };
 
 constexpr int UOP_POOL_SIZE = 65535;     // ring; far more than ROB + queues + front-end buffers + wrong-path waves in flight
@@ -129,17 +129,16 @@ extern UopS uop_pool[UOP_POOL_SIZE];
 uint16_t uop_alloc();                // fresh zeroed block of UOP_BLOCK pool entries (ring; entry 0 is the shared null entry)
 
 struct Uop {
-  uint16_t id{};
-
   wire<XLEN> diag_val{};  // Hardware: Shared field for instruction or pc_next
   wire<XLEN> result{};  // register-width value: load/ALU result, AGU address, store data
+  uint16_t id{};
+  wire<ROB_CPLT_MASK_WIDTH> cplt_mask{};
+  UopType op{};           // this copy's operation (an SC reports through a load write-back)
   wire<1> dest_en{};      // this copy writes its destination (a faulting load's write-back does not)
 
   wire<1> mispred{};
   wire<1> br_taken{};
   wire<1> src1_busy{}, src2_busy{}, src3_busy{};
-
-  wire<ROB_CPLT_MASK_WIDTH> cplt_mask{};
 
   wire<1> page_fault_inst{};
   wire<1> pf_inst_hi{};
@@ -152,8 +151,6 @@ struct Uop {
   wire<1> ftq_is_last{};  // set on the mispredicting branch inside the ROB
   wire<1> is_mmio{};  // set when the LSU executes an MMIO access
   wire<1> early_woken{};  // the consumers of this load were already woken by the LSU (no PRF-register wake-up)
-
-  UopType op{};           // this copy's operation (an SC reports through a load write-back)
 
 
 

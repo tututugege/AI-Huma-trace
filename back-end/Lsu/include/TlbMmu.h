@@ -84,10 +84,21 @@ private:
     int slot = 0, next_repl = 0;
   };
   struct Ctx { vaddr_t satp = 0; int eff_priv = 0; bool mxr = false, sum = false; };
+  struct FastKey {
+    uint32_t vpn_masked = 0;
+    uint32_t mask = 0;
+    uint16_t asid = 0;
+    uint8_t valid = 0;
+    uint8_t global = 0;
+  };
+  static FastKey make_fast_key(const TlbEntry &e);
+  void reset_mru() const { mru_[0] = mru_[1] = mru_[2] = mru_[3] = -1; }
 
   Kind kind_;
   // registers
   std::vector<TlbEntry> entries_;
+  std::vector<FastKey> fast_keys_;
+  mutable int mru_[4] = {-1, -1, -1, -1};
   int capacity_;
   int repl_ptr_ = 0;
   // TLB_REPL=nru: one used bit per entry; plru: a binary tree over the entries (capacity-1 nodes). Updated at the edge

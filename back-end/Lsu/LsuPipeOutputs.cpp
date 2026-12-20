@@ -7,31 +7,25 @@ void RealLsu::cal() {
   pw = {};
   mdp_.apply_pending();
   {  // single-port registered Store Set update (priority: violation train > confidence feedback); dead entries dropped
-    for (int i = 0; i < LSU_RQ_SIZE; i++) {
+    static_assert(LSU_RQ_SIZE <= 64 && LSU_RAWQ_SIZE <= 64, "mdp bitmasks require <= 64 entries");
+    for (uint64_t m = mdp_.fb_v; m; m &= m - 1) {
+      const int i = __builtin_ctzll(m);
       if (pcur.ldq[i].st == L_EMPTY) mdp_.fb_v &= ~(1ULL << i);
     }
-    bool trained = false;
-    for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
+    for (uint64_t m = mdp_.rawq_trn; m; m &= m - 1) {
+      const int r = __builtin_ctzll(m);
       if (!pcur.rawq[r].v) mdp_.rawq_trn &= ~(1ULL << r);
     }
-    for (int r = 0; r < LSU_RAWQ_SIZE && mdp_.rawq_trn; r++) {
-      if (mdp_.rawq_trn >> r & 1) {
-        mdp_.rawq_trn &= ~(1ULL << r);
-        mdp_.pend_wr = {MemDepPred::PendKind::TRAIN, static_cast<uint16_t>(pcur.rawq[r].mdp),
-                        static_cast<uint16_t>(pcur.rawq[r].vio_smdp), false};
-        trained = true;
-        break;
-      }
-    }
-    if (!trained) {
-      for (int i = 0; i < LSU_RQ_SIZE && mdp_.fb_v; i++) {
-        if (mdp_.fb_v >> i & 1) {
-          mdp_.fb_v &= ~(1ULL << i);
-          mdp_.pend_wr = {MemDepPred::PendKind::FB, static_cast<uint16_t>(pcur.ldq[i].mdp), 0,
-                          static_cast<bool>(mdp_.fb_hit >> i & 1)};
-          break;
-        }
-      }
+    if (mdp_.rawq_trn) {
+      const int r = __builtin_ctzll(mdp_.rawq_trn);
+      mdp_.rawq_trn &= ~(1ULL << r);
+      mdp_.pend_wr = {MemDepPred::PendKind::TRAIN, static_cast<uint16_t>(pcur.rawq[r].mdp),
+                      static_cast<uint16_t>(pcur.rawq[r].vio_smdp), false};
+    } else if (mdp_.fb_v) {
+      const int i = __builtin_ctzll(mdp_.fb_v);
+      mdp_.fb_v &= ~(1ULL << i);
+      mdp_.pend_wr = {MemDepPred::PendKind::FB, static_cast<uint16_t>(pcur.ldq[i].mdp), 0,
+                      static_cast<bool>(mdp_.fb_hit >> i & 1)};
     }
   }
   for (int k = 0; k < LD; k++) pnxt.l12[k] = {};  // L1/L2a/L2b/L3 registers are rewritten every cycle
@@ -56,13 +50,11 @@ void RealLsu::cal() {
 
 void RealLsu::lsu2rob() {
   const lp::LsuPipeState &pcur = pcur_;
-  out.lsu2rob = {};
   out.lsu2rob.committed_store_pending = (pcur.stq_ccount != 0) || wcb_any_valid(pcur);
   out.lsu2rob.vio_pending = pcur.vio_pending;
-  std::bitset<ROB_NUM> m;  // ROB_NUM bits: a 64-bit mask lost the entries above 63 
+  out.lsu2rob.tma.miss_mask.reset();
   for (const PLdq &l : pcur.ldq)
-    if (l.miss && l.st != L_EMPTY) m.set(l.uop().rob_idx);
-  out.lsu2rob.tma.miss_mask = m;
+    if (l.miss && l.st != L_EMPTY) out.lsu2rob.tma.miss_mask.set(l.uop().rob_idx);
 }
 
 void RealLsu::lsu2dis() {

@@ -391,9 +391,7 @@ void Rob::seq() {
 // PMU (EXP-013): same "oldest incomplete instruction" as ready(); also the number of valid entries.
 bool Rob::pmu_head_incomplete(Uop &out, int &occupied_entries) const {
   const Regs &q = q_;
-  occupied_entries = 0;
-  for (int l = 0; l < ROB_LINE_NUM; l++)
-    for (int i = 0; i < ROB_BANK_NUM; i++) occupied_entries += q.entry[i][l].valid ? 1 : 0;
+  occupied_entries = q.c_count;
   if (head_incomplete_ < 0) return false;   // (comb_commit's scan of this cycle)
   out = q.cent(head_incomplete_).uop;
   return true;

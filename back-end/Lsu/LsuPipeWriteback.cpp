@@ -550,6 +550,7 @@ void RealLsu::lsu2exe() {
   // 2b. RawQueue[64]: release entries whose older stores are all translated (registered pcur.stq)
   {
     const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
+    uint32_t first_unk = UINT32_MAX;
     for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
       PRawEnt &rn = pnxt.rawq[r];
       if (!rn.v) continue;
@@ -557,14 +558,19 @@ void RealLsu::lsu2exe() {
         if (!(mdp_.rawq_trn >> r & 1)) rn.v = 0;
         continue;
       }
+      if (first_unk == UINT32_MAX) {
+        first_unk = pcur.stq_count;
+        for (uint32_t k = 0; k < pcur.stq_count; k++) {
+          const PStq &s = pcur.stq[(pcur.stq_head + k) % STQ_SIZE];
+          if (!s.pa_v && !s.pf && !s.suppress) {
+            first_unk = k;
+            break;
+          }
+        }
+      }
       const uint32_t b = (rn.snap_flag ? STQ_SIZE : 0) + rn.snap_idx;
       const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pcur.stq_count);
-      bool unknown = false;
-      for (uint32_t k = 0; k < older && !unknown; k++) {
-        const PStq &s = pcur.stq[(pcur.stq_head + k) % STQ_SIZE];
-        unknown = !s.pa_v && !s.pf && !s.suppress;
-      }
-      if (!unknown) rn.v = 0;
+      if (older <= first_unk) rn.v = 0;
     }
   }
 

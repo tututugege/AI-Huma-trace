@@ -9,7 +9,9 @@ static uint16_t g_next = 1;
 uint16_t uop_alloc() {
   const uint16_t id = g_next;
   g_next = static_cast<uint16_t>(g_next + UOP_BLOCK + UOP_BLOCK > UOP_POOL_SIZE ? 1 : g_next + UOP_BLOCK);
-  std::fill_n(&uop_pool[id], UOP_BLOCK, UopS{});
+  // Only the base instruction slot [id] needs zeroing; dispatched sub-uop slots [id+1..id+3] are
+  // overwritten by Dispatch::make_dis_iss_uop() copying uop_pool[inst.id].
+  uop_pool[id] = UopS{};
   return id;
 }
 
