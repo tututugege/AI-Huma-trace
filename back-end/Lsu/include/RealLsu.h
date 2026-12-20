@@ -99,6 +99,8 @@ public:
   lp::PCycle pw;
   lp::MsLdq ms_ldq_[LSU_RQ_SIZE];   // LSU_MS_DATA beside the queues (RealLsuPipe.h)
   lp::MsStq ms_stq_[STQ_SIZE];
+  uint8_t wcb_dbg_cur_[LSU_WCB_ENTRIES][64] = {};  // VIPT_DATA_CHECK=1 sideband only (kept out of hot PWcbE)
+  uint8_t wcb_dbg_nxt_[LSU_WCB_ENTRIES][64] = {};
 
   StqEntry get_stq_entry(int idx, bool flag);
   void seq_pipe();  // pcur = pnxt, copying only the live LDQ / STQ entries (see RealLsuPipe.cpp)

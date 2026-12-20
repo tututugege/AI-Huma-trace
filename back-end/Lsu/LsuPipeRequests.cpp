@@ -31,6 +31,7 @@ void RealLsu::dis2lsu() {
     PLdMeta &m = pnxt.ldmeta[u.ldq_idx];
     m = {};
     m.v = 1;
+    pnxt.ldmeta_mask |= 1ULL << u.ldq_idx;
     m.id = d.ldq_id[i];
     m.rob_idx = u.rob_idx;
     m.rob_flag = u.rob_flag;
@@ -265,7 +266,7 @@ void RealLsu::wcb_drain(bool drain_issued[LSU_WCB_ENTRIES]) {
   p.wmask = wm;
   if (g_vipt_dc.enabled) {
     p.dbg_bmask = e.byte_mask;
-    std::memcpy(p.dbg_data, e.dbg_data, 64);
+    std::memcpy(p.dbg_data, wcb_dbg_cur_[pick], 64);
   }
   pnxt.wcb[pick].st = WCB_INFLIGHT;
   drain_issued[pick] = true;
@@ -284,7 +285,7 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
   int alloc_slot = -1;
   uint32_t alloc_line = 0;
   uint8_t alloc_vcolor = 0;
-  auto overlay_dbg_store = [&](PWcbE &dst, const PStq &st, uint32_t stq_idx) {
+  auto overlay_dbg_store = [&](int slot, const PStq &st, uint32_t stq_idx) {
     if (!g_vipt_dc.enabled) return;
     const MsStq &m = ms_stq_[stq_idx];
     const uint64_t raw = (m.v && m.amo) ? (m.new_ >> (8 * m.off)) : uint64_t(st.data);
@@ -293,7 +294,7 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
     const uint32_t widx = (st.paddr >> 3) & 7u;
     for (uint32_t b = 0; b < 8u; b++) {
       if ((strb >> b) & 1u) {
-        dst.dbg_data[widx * 8u + b] = static_cast<uint8_t>((dw >> (8u * b)) & 0xFFu);
+        wcb_dbg_nxt_[slot][widx * 8u + b] = static_cast<uint8_t>((dw >> (8u * b)) & 0xFFu);
       }
     }
   };
@@ -319,12 +320,12 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
                              (pcur.wcb[hit_pcur].vcolor == vcolor) && !sc.lrsc;
       if (!can_merge) break;
       pnxt.wcb[hit_pcur].byte_mask |= smask;
-      overlay_dbg_store(pnxt.wcb[hit_pcur], sc, j);
+      overlay_dbg_store(hit_pcur, sc, j);
       pw.wcb_enq_pop |= static_cast<uint8_t>(1u << rank);
     } else if (alloc_slot >= 0 && alloc_line == line) {
       if (alloc_vcolor != vcolor || sc.lrsc) break;
       pnxt.wcb[alloc_slot].byte_mask |= smask;
-      overlay_dbg_store(pnxt.wcb[alloc_slot], sc, j);
+      overlay_dbg_store(alloc_slot, sc, j);
       pw.wcb_enq_pop |= static_cast<uint8_t>(1u << rank);
     } else {
       if (alloc_slot >= 0 || free_slot < 0) break;  // MAX_ALLOC=1 or WCB full
@@ -337,7 +338,8 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
       w.line = line;
       w.vcolor = vcolor;
       w.byte_mask = smask;
-      overlay_dbg_store(w, sc, j);
+      if (g_vipt_dc.enabled) std::memset(wcb_dbg_nxt_[alloc_slot], 0, 64);
+      overlay_dbg_store(alloc_slot, sc, j);
       for (int m = 0; m < LSU_WCB_ENTRIES; m++) {
         if (m != alloc_slot) {
           pnxt.wcb_age_lt[m][alloc_slot] = true;
@@ -467,10 +469,11 @@ void RealLsu::wake_loads() {
   const stq_mask_t ev_sta = ev_q_.sta, ev_data = ev_q_.data;
   ev_d_.sta = pw.ev_sta;
   ev_d_.data = pw.ev_data;
-  for (int i = 0; i < LSU_RQ_SIZE; i++) {
+  for (uint32_t rpw_m = pcur.ldq_rpw_mask; rpw_m; rpw_m &= rpw_m - 1) {
+    const int i = __builtin_ctz(rpw_m);
     PLdq &e = pnxt.ldq[i];
     // Wake-up runs only on entries already registered as L_RPW (decouples P3 L2b from P13 wake_loads; level fallback below)
-    if (pcur.ldq[i].st != L_RPW || e.st != L_RPW) continue;
+    if (e.st != L_RPW) continue;
     const stq_mask_t b = (stq_mask_t)1 << e.blk_idx;
     const uint32_t ld_tag = ((uint32_t)e.snap_flag << STQ_IDX_WIDTH) | e.snap_idx;
     const uint32_t head_tag = ((uint32_t)pcur.stq_head_flag << STQ_IDX_WIDTH) | pcur.stq_head;

@@ -126,12 +126,14 @@ void RealLsu::l2_decide() {
   bool rawq_free_v[LD] = {};
   int rawq_free_idx[LD] = {};
   {
+    constexpr uint64_t kAllRawq = (LSU_RAWQ_SIZE == 64) ? ~0ULL : ((1ULL << LSU_RAWQ_SIZE) - 1ULL);
+    uint64_t free_r = (~pcur.rawq_mask) & kAllRawq;
     int fn = 0;
-    for (int r = 0; r < LSU_RAWQ_SIZE && fn < LD; r++) {
-      if (!pcur.rawq[r].v) {
-        rawq_free_v[fn] = true;
-        rawq_free_idx[fn++] = r;
-      }
+    while (free_r && fn < LD) {
+      const int r = __builtin_ctzll(free_r);
+      free_r &= free_r - 1;
+      rawq_free_v[fn] = true;
+      rawq_free_idx[fn++] = r;
     }
   }
   for (int i = 0; i < LD; i++) {
@@ -201,6 +203,7 @@ void RealLsu::l2_decide() {
         re.snap_flag = e.snap_flag;
         re.spec_lo_tag = c.lo_tag;
         re.mdp = e.mdp;
+        pnxt.rawq_mask |= 1ULL << rawq_slot;
         e.rawq_v = 1;
         e.rawq_idx = static_cast<uint8_t>(rawq_slot);
       }
@@ -424,39 +427,44 @@ void RealLsu::lsu2exe() {
       sc_v[k] = true;
       sc_rank[k] = r;
     }
+    bool any_sc_v = false;
+    for (int k = 0; k < STA; k++) if (sc_v[k]) { any_sc_v = true; break; }
     bool has_oldest[STA] = {};
     uint32_t old_age[STA] = {};
     uint32_t old_rob_idx[STA] = {};
     uint32_t old_rob_flag[STA] = {};
     const uint32_t rob_head = in.rob_bcast->head_rob_idx;
-    for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
-      const PRawEnt &rc = pcur.rawq[r];
-      PRawEnt &rn = pnxt.rawq[r];
-      if (!rc.v || rc.vio || (pw.rawq_l2a_reuse >> r & 1)) continue;
-      const uint32_t b = (rc.snap_flag ? STQ_SIZE : 0) + rc.snap_idx;
-      const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pcur.stq_count);
-      const uint32_t lo_diff = (uint32_t(rc.spec_lo_tag) + 2 * STQ_SIZE - h) % (2 * STQ_SIZE);
-      const uint32_t spec_lo = (lo_diff >= STQ_SIZE) ? 0u : lo_diff;
-      const uint32_t lw = ld_width(rc.func3);
-      for (int k = 0; k < STA; k++) {
-        if (!sc_v[k] || sc_rank[k] < spec_lo || sc_rank[k] >= older) continue;
-        const PStaChk &sc = pcur.sta_chk[k];
-        if (range_rel(rc.paddr, lw, sc.paddr, ld_width(sc.func3), 32) == DISJOINT) continue;
-        rn.vio = 1;
-        rn.vio_smdp = sc.mdp;
-        mdp_.rawq_trn |= 1ULL << r;
-        const bool killed_r = in.rob_bcast->flush ||
-            (in.dec_bcast->mispred && is_younger_rob(rc.rob_idx, rc.rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag));
-        if (!killed_r) {
-          const uint32_t age = (uint32_t(rc.rob_idx) - rob_head) & (ROB_NUM - 1);
-          if (!has_oldest[k] || age < old_age[k]) {
-            has_oldest[k] = true;
-            old_age[k] = age;
-            old_rob_idx[k] = rc.rob_idx;
-            old_rob_flag[k] = rc.rob_flag;
+    if (any_sc_v && pcur.rawq_mask) {
+      for (uint64_t rm = pcur.rawq_mask & ~pw.rawq_l2a_reuse; rm; rm &= rm - 1) {
+        const int r = __builtin_ctzll(rm);
+        const PRawEnt &rc = pcur.rawq[r];
+        PRawEnt &rn = pnxt.rawq[r];
+        if (!rc.v || rc.vio) continue;
+        const uint32_t b = (rc.snap_flag ? STQ_SIZE : 0) + rc.snap_idx;
+        const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pcur.stq_count);
+        const uint32_t lo_diff = (uint32_t(rc.spec_lo_tag) + 2 * STQ_SIZE - h) % (2 * STQ_SIZE);
+        const uint32_t spec_lo = (lo_diff >= STQ_SIZE) ? 0u : lo_diff;
+        const uint32_t lw = ld_width(rc.func3);
+        for (int k = 0; k < STA; k++) {
+          if (!sc_v[k] || sc_rank[k] < spec_lo || sc_rank[k] >= older) continue;
+          const PStaChk &sc = pcur.sta_chk[k];
+          if (range_rel(rc.paddr, lw, sc.paddr, ld_width(sc.func3), 32) == DISJOINT) continue;
+          rn.vio = 1;
+          rn.vio_smdp = sc.mdp;
+          mdp_.rawq_trn |= 1ULL << r;
+          const bool killed_r = in.rob_bcast->flush ||
+              (in.dec_bcast->mispred && is_younger_rob(rc.rob_idx, rc.rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag));
+          if (!killed_r) {
+            const uint32_t age = (uint32_t(rc.rob_idx) - rob_head) & (ROB_NUM - 1);
+            if (!has_oldest[k] || age < old_age[k]) {
+              has_oldest[k] = true;
+              old_age[k] = age;
+              old_rob_idx[k] = rc.rob_idx;
+              old_rob_flag[k] = rc.rob_flag;
+            }
           }
+          break;
         }
-        break;
       }
     }
     // W10A: 2-stage registered violation delivery (s3_q -> vio_req_q) matching lp_rawq pure-FF vio_req_q output
@@ -548,10 +556,12 @@ void RealLsu::lsu2exe() {
   LP_PORT_CHECK(sta_n, LSU_STA_COUNT, "sta_wb");
 
   // 2b. RawQueue[64]: release entries whose older stores are all translated (registered pcur.stq)
-  {
+  if (uint64_t rm = pcur.rawq_mask | pnxt.rawq_mask) {
     const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
     uint32_t first_unk = UINT32_MAX;
-    for (int r = 0; r < LSU_RAWQ_SIZE; r++) {
+    do {
+      const int r = __builtin_ctzll(rm);
+      rm &= rm - 1;
       PRawEnt &rn = pnxt.rawq[r];
       if (!rn.v) continue;
       if (rn.vio) {
@@ -571,16 +581,16 @@ void RealLsu::lsu2exe() {
       const uint32_t b = (rn.snap_flag ? STQ_SIZE : 0) + rn.snap_idx;
       const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pcur.stq_count);
       if (older <= first_unk) rn.v = 0;
-    }
+    } while (rm);
   }
 
   // 3. V2 WBP loads waiting for a port (priority over SC, up to NWBP picks): lowest ReplayQueue index first
   int wp_n = 0;
   int wp_port[lp::NWBP] = {};
   int wp_idx[lp::NWBP] = {};
-  for (int i = 0; i < LSU_RQ_SIZE && wp_n < lp::NWBP; i++) {
+  for (uint32_t wm = pcur.ldq_wbp_mask; wm && wp_n < lp::NWBP; wm &= wm - 1) {
+    const int i = __builtin_ctz(wm);
     if (pnxt.ldq[i].st != L_WBP) continue;
-    if (pcur.ldq[i].st != L_WBP) continue;  // F: purely registered WBP bits (MMIO response writes back next cycle)
     const int p = find_free_ld_port();
     if (p < 0) break;
     busy[p] = true;

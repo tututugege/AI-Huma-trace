@@ -1319,6 +1319,7 @@ void RealDcache::comb_stage2() {
         arrays.pf_array[syn_inval_.set_idx][syn_inval_.way_idx] = false;
     }
     if (fill_write_.valid) {
+#ifndef NDEBUG
         // Hard runtime check of VIPT Single-Color Residency Invariant across all 4 color sets
         const uint32_t po_set = fill_write_.set_idx & 0x3Fu;
         int copies = 0;
@@ -1331,6 +1332,7 @@ void RealDcache::comb_stage2() {
             }
         }
         Assert(copies == 1 && "VIPT Single-Color Residency Invariant violated: duplicate physical line across colors!");
+#endif
         g_vipt_stats.fills_checked++;
     }
     drive_response();

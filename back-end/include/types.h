@@ -134,25 +134,23 @@ struct Uop {
   uint16_t id{};
   wire<ROB_CPLT_MASK_WIDTH> cplt_mask{};
   UopType op{};           // this copy's operation (an SC reports through a load write-back)
-  wire<1> dest_en{};      // this copy writes its destination (a faulting load's write-back does not)
-
-  wire<1> mispred{};
-  wire<1> br_taken{};
-  wire<1> src1_busy{}, src2_busy{}, src3_busy{};
-
-  wire<1> page_fault_inst{};
-  wire<1> pf_inst_hi{};
-  wire<1> page_fault_load{};
-  wire<1> page_fault_store{};
-  wire<1> illegal_inst{};
-  wire<1> flush_pipe{};
-  wire<1> flush_self{};  // LSU_RAWQ: memory-order violator refetches from its own pc without committing
-  wire<1> rob_defer{};  // LSU memory-dependence speculation: PRF write / wake-up only, the ROB completion bit comes with a later write-back
-  wire<1> ftq_is_last{};  // set on the mispredicting branch inside the ROB
-  wire<1> is_mmio{};  // set when the LSU executes an MMIO access
-  wire<1> early_woken{};  // the consumers of this load were already woken by the LSU (no PRF-register wake-up)
-
-
+  uint32_t dest_en : 1 = 0;      // this copy writes its destination (a faulting load's write-back does not)
+  uint32_t mispred : 1 = 0;
+  uint32_t br_taken : 1 = 0;
+  uint32_t src1_busy : 1 = 0;
+  uint32_t src2_busy : 1 = 0;
+  uint32_t src3_busy : 1 = 0;
+  uint32_t page_fault_inst : 1 = 0;
+  uint32_t pf_inst_hi : 1 = 0;
+  uint32_t page_fault_load : 1 = 0;
+  uint32_t page_fault_store : 1 = 0;
+  uint32_t illegal_inst : 1 = 0;
+  uint32_t flush_pipe : 1 = 0;
+  uint32_t flush_self : 1 = 0;  // LSU_RAWQ: memory-order violator refetches from its own pc without committing
+  uint32_t rob_defer : 1 = 0;  // LSU memory-dependence speculation: PRF write / wake-up only, the ROB completion bit comes with a later write-back
+  uint32_t ftq_is_last : 1 = 0;  // set on the mispredicting branch inside the ROB
+  uint32_t is_mmio : 1 = 0;  // set when the LSU executes an MMIO access
+  uint32_t early_woken : 1 = 0;  // the consumers of this load were already woken by the LSU (no PRF-register wake-up)
 
   UopS *operator->() const { return &uop_pool[id]; }
 

@@ -41,10 +41,7 @@ void RealLsu::cal() {
     out.lsu_awake.cancel[k].valid = pcur.cn[k].v;
     out.lsu_awake.cancel[k].preg = pcur.cn[k].preg;
   }
-  int rq_act = 0;
-  for (const PLdq &l : pcur.ldq)
-    if (l.st != L_EMPTY) rq_act++;
-  out.lsu_awake.rq_active = rq_act;
+  out.lsu_awake.rq_active = __builtin_popcount(pcur.ldq_mask);
   ms_capture_stores();
 }
 
@@ -53,8 +50,9 @@ void RealLsu::lsu2rob() {
   out.lsu2rob.committed_store_pending = (pcur.stq_ccount != 0) || wcb_any_valid(pcur);
   out.lsu2rob.vio_pending = pcur.vio_pending;
   out.lsu2rob.tma.miss_mask.reset();
-  for (const PLdq &l : pcur.ldq)
-    if (l.miss && l.st != L_EMPTY) out.lsu2rob.tma.miss_mask.set(l.uop().rob_idx);
+  for (uint32_t m = pcur.ldq_miss_mask; m; m &= m - 1) {
+    out.lsu2rob.tma.miss_mask.set(pcur.ldq[__builtin_ctz(m)].uop().rob_idx);
+  }
 }
 
 void RealLsu::lsu2dis() {
@@ -63,16 +61,21 @@ void RealLsu::lsu2dis() {
   const uint32_t head = pcur.stq_head, count = pcur.stq_count;
   out.lsu2dis.stq_tail = (head + count) % STQ_SIZE;
   out.lsu2dis.stq_tail_flag = stq_tail_flag(head, count, pcur.stq_head_flag);
-  uint32_t empty = 0;
-  for (const PLdMeta &m : pcur.ldmeta) empty += !m.v;
+  static_assert(LDQ_SIZE <= 64, "ldmeta_mask assumes LDQ_SIZE <= 64");
+  constexpr uint64_t kAllLdmeta = (LDQ_SIZE == 64) ? ~0ULL : ((1ULL << LDQ_SIZE) - 1ULL);
+  const uint64_t free_all = (~pcur.ldmeta_mask) & kAllLdmeta;
+  const uint32_t empty = static_cast<uint32_t>(__builtin_popcountll(free_all));
   out.lsu2dis.ldq_free = dse_free(g_dse.ldq, LDQ_SIZE - int(empty));
   out.lsu2dis.stq_free = dse_free(g_dse.stq, count);
+  const uint64_t dse_cap_mask = (g_dse.ldq >= 64) ? ~0ULL : ((1ULL << g_dse.ldq) - 1ULL);
+  uint64_t free_dse = free_all & dse_cap_mask;
   uint32_t n = 0;
-  for (int i = 0; i < g_dse.ldq && n < (uint32_t)MAX_LDQ_DISPATCH_WIDTH; i++)
-    if (!pcur.ldmeta[i].v) {
-      out.lsu2dis.ldq_alloc_idx[n] = i;
-      out.lsu2dis.ldq_alloc_valid[n++] = true;
-    }
+  while (free_dse && n < static_cast<uint32_t>(MAX_LDQ_DISPATCH_WIDTH)) {
+    const int i = __builtin_ctzll(free_dse);
+    free_dse &= free_dse - 1;
+    out.lsu2dis.ldq_alloc_idx[n] = i;
+    out.lsu2dis.ldq_alloc_valid[n++] = true;
+  }
 }
 
 // LSU_MS_DATA: what the trace says the stores allocated in an earlier cycle write (the fact leaves the bridge when the store

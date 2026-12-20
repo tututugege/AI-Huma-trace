@@ -232,7 +232,6 @@ struct PWcbE {
   uint8_t vcolor = 0;           // VIPT VA[13:12]: forbid coalescing same-PA different-vcolor stores
   uint32_t line = 0;            // 26-bit PA[31:6]
   uint64_t byte_mask = 0;       // 64-bit dirty byte mask
-  uint8_t dbg_data[64] = {};    // Shadow verifier payload (populated only when VIPT_DATA_CHECK=1)
 };
 
 struct LsuPipeState {
@@ -261,6 +260,12 @@ struct LsuPipeState {
   PStaChk sta_chk[STA];                     // EXP-077: 1-cycle registered post-DTLB 32-bit PA violation check
   LsuVioReq vio_s1[STA] = {};               // W10A: stage-1 registered RawQueue violation (matches lp_rawq s3_q)
   wire<1> vio_pending = 0;                  // W10A: stage-2 pure-FF violation pending (matches lp_rawq |vio_req_q)
+  uint32_t ldq_mask = 0;                    // bit i set iff ldq[i].st != L_EMPTY (LSU_RQ_SIZE <= 32)
+  uint32_t ldq_rpw_mask = 0;                // bit i set iff ldq[i].st == L_RPW
+  uint32_t ldq_wbp_mask = 0;                // bit i set iff ldq[i].st == L_WBP
+  uint32_t ldq_miss_mask = 0;               // bit i set iff ldq[i].st != L_EMPTY && ldq[i].miss
+  uint64_t ldmeta_mask = 0;                 // bit i set iff ldmeta[i].v != 0 (LDQ_SIZE <= 64)
+  uint64_t rawq_mask = 0;                   // bit r set iff rawq[r].v != 0 (LSU_RAWQ_SIZE <= 64)
   PLdMeta ldmeta[LDQ_SIZE];                 // Dispatch-to-AGU load metadata[64]
   PRawEnt rawq[LSU_RAWQ_SIZE];              // Decoupled RAW violation check queue[64]
 };

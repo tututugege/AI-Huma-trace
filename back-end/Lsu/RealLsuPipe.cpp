@@ -10,6 +10,7 @@
 //   comb_requests   LsuPipeRequests.cpp    allocation, flush / mispredict, DCache / MMIO requests, committed-store drain,
 //                                          STQ retire, wake-up pass, replay-register fill
 #include "LsuPipeInternal.h"
+#include "ViptDataChecker.h"
 
 // pcur = pnxt. The staged LSU's registers are 12 KB, nearly all of it the 64 LDQ and 64 STQ entries, of which only a few are live.
 //  * LDQ: an entry that is L_EMPTY in both states is dead; the only field read from a dead entry is `epoch` (allocation bumps it), so
@@ -21,9 +22,18 @@ void RealLsu::seq_pipe() {
   using namespace lp;
   const LsuPipeState &n = pnxt;
   LsuPipeState &c = pcur_;
+  uint32_t ldq_m = 0, ldq_rpw_m = 0, ldq_wbp_m = 0, ldq_miss_m = 0;
+  static_assert(LSU_RQ_SIZE <= 32, "ldq bitmasks assume LSU_RQ_SIZE <= 32");
   for (int i = 0; i < LSU_RQ_SIZE; i++) {
     if (c.ldq[i].st != L_EMPTY || n.ldq[i].st != L_EMPTY) {
       c.ldq[i] = n.ldq[i];
+      if (c.ldq[i].st != L_EMPTY) {
+        const uint32_t b = 1u << i;
+        ldq_m |= b;
+        if (c.ldq[i].st == L_RPW) ldq_rpw_m |= b;
+        else if (c.ldq[i].st == L_WBP) ldq_wbp_m |= b;
+        if (c.ldq[i].miss) ldq_miss_m |= b;
+      }
     } else {
 #ifdef LSU_SEQ_POISON
       const auto ep = n.ldq[i].epoch;
@@ -79,8 +89,13 @@ void RealLsu::seq_pipe() {
     }
   }
   // Sparse copy for Micro-WCB[4], ldmeta[64], and rawq[64]; small contiguous memcpy for the remaining control/pipe regs.
+  const uint64_t old_ldmeta_m = c.ldmeta_mask;
+  const uint64_t old_rawq_m = c.rawq_mask;
   for (int i = 0; i < LSU_WCB_ENTRIES; i++) {
-    if (c.wcb[i].st != WCB_INVALID || n.wcb[i].st != WCB_INVALID) c.wcb[i] = n.wcb[i];
+    if (c.wcb[i].st != WCB_INVALID || n.wcb[i].st != WCB_INVALID) {
+      c.wcb[i] = n.wcb[i];
+      if (g_vipt_dc.enabled) std::memcpy(wcb_dbg_cur_[i], wcb_dbg_nxt_[i], 64);
+    }
   }
   {
     char *dp = reinterpret_cast<char *>(&c);
@@ -89,12 +104,28 @@ void RealLsu::seq_pipe() {
     const size_t off_end = reinterpret_cast<const char *>(&c.ldmeta) - dp;
     std::memcpy(dp + off_beg, sp + off_beg, off_end - off_beg);
   }
-  for (int i = 0; i < LDQ_SIZE; i++) {
-    if (c.ldmeta[i].v || n.ldmeta[i].v) c.ldmeta[i] = n.ldmeta[i];
+  uint64_t next_ldmeta_m = 0;
+  for (uint64_t m = old_ldmeta_m | n.ldmeta_mask; m; m &= m - 1) {
+    const int i = __builtin_ctzll(m);
+    if (c.ldmeta[i].v || n.ldmeta[i].v) {
+      c.ldmeta[i] = n.ldmeta[i];
+      if (c.ldmeta[i].v) next_ldmeta_m |= 1ULL << i;
+    }
   }
-  for (int i = 0; i < LSU_RAWQ_SIZE; i++) {
-    if (c.rawq[i].v || n.rawq[i].v) c.rawq[i] = n.rawq[i];
+  uint64_t next_rawq_m = 0;
+  for (uint64_t m = old_rawq_m | n.rawq_mask; m; m &= m - 1) {
+    const int i = __builtin_ctzll(m);
+    if (c.rawq[i].v || n.rawq[i].v) {
+      c.rawq[i] = n.rawq[i];
+      if (c.rawq[i].v) next_rawq_m |= 1ULL << i;
+    }
   }
+  c.ldq_mask = pnxt.ldq_mask = ldq_m;
+  c.ldq_rpw_mask = pnxt.ldq_rpw_mask = ldq_rpw_m;
+  c.ldq_wbp_mask = pnxt.ldq_wbp_mask = ldq_wbp_m;
+  c.ldq_miss_mask = pnxt.ldq_miss_mask = ldq_miss_m;
+  c.ldmeta_mask = pnxt.ldmeta_mask = next_ldmeta_m;
+  c.rawq_mask = pnxt.rawq_mask = next_rawq_m;
 }
 
 // outputs from the registers: wakeups, free counts to dispatch, completion to the ROB
