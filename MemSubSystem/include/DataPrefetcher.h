@@ -1212,8 +1212,8 @@ class DataPrefetcher {
     // 0. Forward previous cycle's registered ext_pf output to AXI_L2 (matches posedge clk sampling in l2_cache)
     if (g_l2_ext_pf_in) g_l2_ext_pf_in(ext_pf_r_v_, ext_pf_r_line_ << 6);
 
-    // 1. Hist stage 2 (16x16 dedup): hist1_pipe -> next_srch; stage 1: pop srchq -> next_hist1
-    BertiHw::SrchRes next_srch = bertihw_.eval_hist_dedup(bertihw_.hist1_pipe);
+    // 1. Stage 1: pop srchq -> next_hist1 (must read hist before step 4 bertihw_.record() modifies hist)
+    bool has_next_hist1 = false;
     BertiHw::HistStage1 next_hist1;
     // Shared single hist_q read port: training dedup (tset) takes priority over search H1 (sset)
     const bool trn_v_cur = (bertihw_.trnq_n > 0);
@@ -1225,10 +1225,8 @@ class DataPrefetcher {
       for (int i = 1; i < bertihw_.srchq_n; i++) bertihw_.srchq[i - 1] = bertihw_.srchq[i];
       bertihw_.srchq_n--;
       next_hist1 = bertihw_.eval_hist_s1(ev);
+      has_next_hist1 = true;
     }
-    // 1b. Tab stage 1a (PC CAM + cur_dl read) & 1b (16x16 match + pick_k)
-    BertiHw::TabStage1a next_tab1a = bertihw_.eval_tab_s1a(bertihw_.srch_pipe);
-    BertiHw::TabStage1  next_tab   = bertihw_.eval_tab_s1b(bertihw_.tab1a_pipe);
 
     // 2. Push previous cycle's registered L1 candidate to reqq; arbitrate 3 channels (L1 reqq, L2 ext_pf, xq)
     if (push_r_v_) push_candidate(push_r_line_, /*llc=*/false, push_r_vcolor_);
@@ -1366,9 +1364,11 @@ class DataPrefetcher {
       bertihw_.start_gen(trn_ev);
     }
 
-    // Step TimelyStrideHw (uses registered lat_fb_q_ from previous cycle)
-    tstride_.step(bertihw_.cyc, trn_pop, trn_ev.pc, trn_ev.vline, trn_ev.pline, trn_ev.vaneg,
-                  lat_fb_q_, ts_l1_ack, ts_l2_ack);
+    // Step TimelyStrideHw (uses registered lat_fb_q_ from previous cycle); skip completely when idle.
+    if (trn_pop || tstride_.p1.v || tstride_.p2.v || lat_fb_q_.v || ts_l1_ack || ts_l2_ack) {
+      tstride_.step(bertihw_.cyc, trn_pop, trn_ev.pc, trn_ev.vline, trn_ev.pline, trn_ev.vaneg,
+                    lat_fb_q_, ts_l1_ack, ts_l2_ack);
+    }
     lat_fb_q_ = next_lat_fb;
 
     // Commit pfi and pfl updates (using 1-cycle registered s2_pf_alloc pfi_r_q_, matching dcache_pf_berti_hist.sv)
@@ -1389,12 +1389,19 @@ class DataPrefetcher {
     fill_r_line_ = (fill_in.paddr >> 6) & pf::wmask(PF_LINE_BITS);
     fill_r_is_pf_ = fill_in.is_prefetch;
 
-    // 4b. Commit tab_pipe (stage 2) to tab, then advance tab_pipe, tab1a_pipe, srch_pipe, and hist1_pipe
-    bertihw_.commit_tab_s2(bertihw_.tab_pipe);
-    bertihw_.tab_pipe = next_tab;
-    bertihw_.tab1a_pipe = next_tab1a;
-    bertihw_.srch_pipe = next_srch;
-    bertihw_.hist1_pipe = next_hist1;
+    // 4b. Evaluate active pipeline stages lazily (eval_tab_s1a reads tab before commit_tab_s2 writes it), then advance.
+    const bool has_srch_pipe = bertihw_.srch_pipe.v;
+    BertiHw::TabStage1a next_tab1a;
+    if (has_srch_pipe) next_tab1a = bertihw_.eval_tab_s1a(bertihw_.srch_pipe);
+    if (bertihw_.tab_pipe.v) bertihw_.commit_tab_s2(bertihw_.tab_pipe);
+    if (bertihw_.tab1a_pipe.v) bertihw_.tab_pipe = bertihw_.eval_tab_s1b(bertihw_.tab1a_pipe);
+    else bertihw_.tab_pipe.v = false;
+    if (has_srch_pipe) bertihw_.tab1a_pipe = next_tab1a;
+    else bertihw_.tab1a_pipe.v = false;
+    if (bertihw_.hist1_pipe.v) bertihw_.srch_pipe = bertihw_.eval_hist_dedup(bertihw_.hist1_pipe);
+    else bertihw_.srch_pipe.v = false;
+    if (has_next_hist1) bertihw_.hist1_pipe = next_hist1;
+    else bertihw_.hist1_pipe.v = false;
 
     // 5. Enqueue up to PF_TRAIN_PORTS new load miss/pf_hit events into trnq
     int taken = 0;

@@ -45,8 +45,23 @@ void RealLsu::seq_pipe() {
     else { std::memset(&c.stq[i], 0xA5, sizeof(PStq)); std::memset(&pnxt.stq[i], 0xA5, sizeof(PStq)); }
   }
 #else
-  for (uint32_t k = 0; k < c.stq_count; k++) { const uint32_t i = (c.stq_head + k) % STQ_SIZE; c.stq[i] = n.stq[i]; }
-  for (uint32_t k = 0; k < n.stq_count; k++) { const uint32_t i = (n.stq_head + k) % STQ_SIZE; c.stq[i] = n.stq[i]; }
+  {
+    static_assert(STQ_SIZE <= 64 && is_power_of_two_u64(STQ_SIZE), "stq_mask assumes power-of-two STQ_SIZE <= 64");
+    auto ring_mask = [](uint32_t head, uint32_t count) -> uint64_t {
+      if (count == 0) return 0;
+      if (count >= STQ_SIZE) return (STQ_SIZE == 64) ? ~0ULL : ((1ULL << STQ_SIZE) - 1ULL);
+      const uint64_t lo = (1ULL << count) - 1ULL;
+      const uint32_t sh = head & (STQ_SIZE - 1);
+      if (sh + count <= STQ_SIZE) return lo << sh;
+      const uint32_t wrap = sh + count - STQ_SIZE;
+      return (lo << sh) | ((1ULL << wrap) - 1ULL);
+    };
+    uint64_t stq_mask = ring_mask(c.stq_head, c.stq_count) | ring_mask(n.stq_head, n.stq_count);
+    for (uint64_t m = stq_mask; m; m &= m - 1) {
+      const int i = __builtin_ctzll(m);
+      c.stq[i] = n.stq[i];
+    }
+  }
 #endif
   // Update 256-bit registered STQ word bloom filter from cycle-start live STQ entries + accepted STAs (vaddr[10:3])
   pnxt.stq_bloom[0] = pnxt.stq_bloom[1] = pnxt.stq_bloom[2] = pnxt.stq_bloom[3] = 0;
@@ -63,11 +78,23 @@ void RealLsu::seq_pipe() {
       pnxt.stq_bloom[b >> 6] |= 1ULL << (b & 63u);
     }
   }
-  // everything after the two big arrays (write-back buffer, L1/L2/L3 registers, replay registers, pointers)
-  char *dp = reinterpret_cast<char *>(&c);
-  const char *sp = reinterpret_cast<const char *>(&n);
-  const size_t off = reinterpret_cast<const char *>(&c.wcb) - dp;
-  std::memcpy(dp + off, sp + off, sizeof(LsuPipeState) - off);
+  // Sparse copy for Micro-WCB[4], ldmeta[64], and rawq[64]; small contiguous memcpy for the remaining control/pipe regs.
+  for (int i = 0; i < LSU_WCB_ENTRIES; i++) {
+    if (c.wcb[i].st != WCB_INVALID || n.wcb[i].st != WCB_INVALID) c.wcb[i] = n.wcb[i];
+  }
+  {
+    char *dp = reinterpret_cast<char *>(&c);
+    const char *sp = reinterpret_cast<const char *>(&n);
+    const size_t off_beg = reinterpret_cast<const char *>(&c.wcb_age_lt) - dp;
+    const size_t off_end = reinterpret_cast<const char *>(&c.ldmeta) - dp;
+    std::memcpy(dp + off_beg, sp + off_beg, off_end - off_beg);
+  }
+  for (int i = 0; i < LDQ_SIZE; i++) {
+    if (c.ldmeta[i].v || n.ldmeta[i].v) c.ldmeta[i] = n.ldmeta[i];
+  }
+  for (int i = 0; i < LSU_RAWQ_SIZE; i++) {
+    if (c.rawq[i].v || n.rawq[i].v) c.rawq[i] = n.rawq[i];
+  }
 }
 
 // outputs from the registers: wakeups, free counts to dispatch, completion to the ROB
