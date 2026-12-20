@@ -106,8 +106,10 @@ void Exu::ready() {
     if (out.exe2lsu.agu_req[a].valid && out.exe2lsu.agu_req[a].uop.op == UOP_LOAD) inflight++;
   out.exe2iss.inflight_loads = inflight;
 
-  // RR-stage 4-Bank x 3R/bank INT PRF bank arbitration (pure FF inputs: rr_q + wb_pipe_q; matches rtl prf_bank_arb).
+  // RR-stage 4-Bank x 4R/bank INT PRF bank arbitration (pure FF inputs: rr_q + wb_pipe_q; Wave 4E Rec-F).
   // Fixed static priority order: Port 4/5 (BRU+ALU) first, then Port 0..3 (ALU), Port 6..10 (AGU), Port 11 (STD0), Port 12 (STD1 / STD0 AMO src1).
+  // Low-depth dedup (17 comps total, max 4-way OR): same-uop src1==src2 on ALU/BRU (r=0..11, 0 cross-uop CAM),
+  // plus intra-group dedup within AGU (r=12..16, 10 comps, max 4-way OR) and STD (r=17..18, 1 comp).
   uint32_t rf_cn = 0;
   if (!in.rob_bcast->flush) {
     struct RfReq {
@@ -147,25 +149,39 @@ void Exu::ready() {
     reqs[n++] = std0_borrow_s1 ? mk_req(IQ_STD_PORT_BASE, 0) : mk_req(IQ_STD_PORT_BASE + 1, 1);
     Assert(n == N_INT_RD);
 
+    // Partitioned low-depth dedup groups:
+    //   r = 0..11 (ALU/BRU): same-uop pairs {2k, 2k+1} only (0 cross-uop CAM)
+    //   r = 12..16 (AGU 0..4): single 5-req group (10 comps, max 4-way OR; collapses sp/base reads)
+    //   r = 17..18 (STD 0..1): single 2-req group (1 comp)
+    auto dup_group = [](int r) -> int {
+      if (r < 2 * ALU_NUM) return r / 2;
+      if (r < 2 * ALU_NUM + LSU_AGU_COUNT) return ALU_NUM;
+      return ALU_NUM + 1;
+    };
+
     int n_granted[PRF_BANK_NUM] = {};
-    bool prev_granted = false;
+    bool granted[N_INT_RD] = {};
     for (int r = 0; r < N_INT_RD; r++) {
-      if (!reqs[r].valid) {
-        prev_granted = false;
-        continue;
+      if (!reqs[r].valid) continue;
+      const int g = dup_group(r);
+      bool is_dup = false;
+      bool dup_granted = false;
+      for (int j = 0; j < r; j++) {
+        if (reqs[j].valid && dup_group(j) == g && reqs[j].preg == reqs[r].preg) {
+          is_dup = true;
+          dup_granted = granted[j];
+          break;
+        }
       }
-      // Same-uop src1 == src2 dedup only (ALU/BRU dual-source pairs r = 2*k, 2*k+1 for k < ALU_NUM)
-      const bool same_uop_dup =
-          (r < 2 * ALU_NUM) && ((r & 1) != 0) && reqs[r - 1].valid && (reqs[r - 1].preg == reqs[r].preg);
       const int b = reqs[r].preg & (PRF_BANK_NUM - 1);
       bool hit = false;
-      if (same_uop_dup) {
-        hit = prev_granted;
+      if (is_dup) {
+        hit = dup_granted;
       } else if (n_granted[b] < PRF_BANK_RD_PORTS) {
         n_granted[b]++;
         hit = true;
       }
-      prev_granted = hit;
+      granted[r] = hit;
       if (!hit) {
         Assert(q_.rr_q.iss_entry[reqs[r].owner_port].rf_park && "PRF bank cancel on non-parked uop");
         rf_cn |= (1u << reqs[r].owner_port);
