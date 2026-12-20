@@ -109,6 +109,8 @@ void Rob::init() {
   q_.c_head = q_.c_count = 0;
   q_.c_hflag = false;
   q_.head_inst_valid = false;
+  q_.head_incomplete_valid_q = false;
+  q_.head_incomplete_rob_idx_q = 0;
 }
 
 // Dispatch/CSR handshake: ready/empty, stall when a flush-type instruction heads the ROB, and the top-down
@@ -155,8 +157,8 @@ void Rob::commit() {
 
   bc.head_valid = q.c_count > 0;
   bc.head_rob_idx = q.c_count > 0 ? q.c_head : 0;
-  bc.head_incomplete_valid = head_incomplete_ >= 0;
-  bc.head_incomplete_rob_idx = head_incomplete_ >= 0 ? head_incomplete_ : 0;
+  bc.head_incomplete_valid = q.head_incomplete_valid_q;
+  bc.head_incomplete_rob_idx = q.head_incomplete_rob_idx_q;
 
   for (int k = 0; k < COMMIT_WIDTH; k++) out.rob_commit.commit_entry[k].valid = false;   // (the uops are written for the committing slots only)
 
@@ -384,6 +386,13 @@ void Rob::seq() {
   flush(c_head, c_count, c_hflag);
   q_.c_head = c_head; q_.c_count = c_count; q_.c_hflag = c_hflag;
   q_.head_inst_valid = (count > 0) && !out.rob_bcast.flush && (cw_.n == 0);
+  if (out.rob_bcast.flush || (in.dec_bcast->mispred && !pend_.v)) {
+    q_.head_incomplete_valid_q = false;
+    q_.head_incomplete_rob_idx_q = 0;
+  } else {
+    q_.head_incomplete_valid_q = (head_incomplete_ >= 0);
+    q_.head_incomplete_rob_idx_q = (head_incomplete_ >= 0) ? head_incomplete_ : 0;
+  }
   bc_prev_ = out.rob_bcast;
   pend_ = pend_nxt_;
 }

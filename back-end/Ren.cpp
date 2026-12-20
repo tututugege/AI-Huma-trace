@@ -9,10 +9,12 @@
 
 #include "util.h"
 
-// FP free list invariant: free slots + tags held by in-flight instructions == the managed pool (no move elimination here)
-static void fp_freelist_sanity(const Ren::FpDomain &f) {
-  Assert(f.dist(f.head, f.tail) + f.dist(f.head_commit, f.head) == FPRF_NUM - FP_ARF_NUM &&
-         "Ren: FP free slots + pending spec must equal the managed pool (FP register leak)");
+// FP free list invariant: free slots + tags held by in-flight instructions + 1-cycle pipelined reclaims == managed pool
+static void fp_freelist_sanity(const Ren::Regs &r) {
+  int pend = 0;
+  for (int i = 0; i < COMMIT_WIDTH; i++) pend += r.fp_reclaim_q_valid[i] ? 1 : 0;
+  Assert(r.f.dist(r.f.head, r.f.tail) + r.f.dist(r.f.head_commit, r.f.head) + pend == FPRF_NUM - FP_ARF_NUM &&
+         "Ren: FP free slots + pending spec + pipelined reclaim must equal the managed pool (FP register leak)");
 }
 
 void Ren::init() {
@@ -21,7 +23,7 @@ void Ren::init() {
   r.x.reset(0);
   r.f.reset(FP_TAG_BASE);
   for (int i = 0; i < PRF_NUM; i++) r.arch_cnt[i] = i < ARF_NUM + 1 ? 1 : 0;
-  fp_freelist_sanity(r.f);
+  fp_freelist_sanity(r);
 }
 
 // Move elimination rule (1-hop intra-group bypass; unbounded arch_cnt up to RAT_NUM=33 fits in 6 bits):
@@ -43,7 +45,7 @@ bool Ren::elim_refs_ok(int i) const {
 // register (x0 excluded) takes precedence, the youngest such writer winning.
 void Ren::comb_rename() {
   const Regs &q = q_;
-  fp_freelist_sanity(q.f);
+  fp_freelist_sanity(q);
   out.ren2rob.walking = q.walk_active;
   int left[2] = {dse_free(q.x.free_count() - (PRF_NUM - g_dse.prf), 0), dse_free(q.f.free_count() - (FPRF_NUM - g_dse.fprf), 0)};
   int next[2] = {q.x.head, q.f.head};
@@ -141,11 +143,15 @@ void Ren::seq() {
   const int old_last_ckpt_idx = old_ckpt_count > 0 ? d.ckpt[(d.ckpt_tail + K - 1) % K].rob_idx : old_rob_head;
   auto age_of = [&](int idx) { return (idx - old_rob_head + ROB_NUM) % ROB_NUM; };
 
-  // 0. Drain 1-cycle pipelined INT free-list reclaims from previous cycle's ren_arch_cnt
+  // 0. Drain 1-cycle pipelined INT & FP free-list reclaims from previous cycle
   for (int i = 0; i < COMMIT_WIDTH; i++) {
     if (d.reclaim_q_valid[i]) {
       d.x.reclaim(d.reclaim_q_preg[i]);
       d.reclaim_q_valid[i] = 0;
+    }
+    if (d.fp_reclaim_q_valid[i]) {
+      d.f.reclaim(d.fp_reclaim_q_preg[i]);
+      d.fp_reclaim_q_valid[i] = 0;
     }
   }
   // 0b. Step 1-cycle pipelined commit -> ren_arch_cnt -> reclaim_q
@@ -182,7 +188,8 @@ void Ren::seq() {
     Assert(bool(e.me_elim) == is_eliminated_move(c.uop) && "RenLog: me_elim mismatch at commit");
     if (e.dest_fp) {
       d.f.commit_alloc();
-      d.f.reclaim(e.old_dest_preg);
+      d.fp_reclaim_q_valid[i] = 1;
+      d.fp_reclaim_q_preg[i] = e.old_dest_preg;
       d.f.arch[e.dest_areg] = e.dest_preg;
     } else {
       Assert(!mispred && "Ren(ME): commit together with mispredict");
@@ -321,7 +328,7 @@ void Ren::seq() {
     d.ren_log_used += fired_n;
     Assert(d.ren_log_used <= ROB_NUM && "RenLog: overflow at fire");
   }
-  fp_freelist_sanity(d.f);
+  fp_freelist_sanity(d);
 
   const bool s2_take = s2_ready_;
   const bool s1_take = out.ren2dec.ready;
