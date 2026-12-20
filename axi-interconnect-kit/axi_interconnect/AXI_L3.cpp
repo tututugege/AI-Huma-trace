@@ -87,8 +87,8 @@ void AXI_L3::Slice::reset(uint32_t slice_id, const AXI_L3Config &cfg) {
   ev_cap1_vqd_slot_q = 0;
   ev_cap2_v_q = false;
   ev_cap2_vqd_slot_q = 0;
-  snap_mshr.clear();
-  snap_vqd.clear();
+  snap_mshr.assign(cfg.mshr_per_slice, MshrEnt{});
+  snap_vqd.assign(cfg.vqd_per_slice, VqdEnt{});
   snap_tp.clear();
   snap_dp.clear();
   snap_rout_cnt = 0;
@@ -100,20 +100,63 @@ void AXI_L3::Slice::reset(uint32_t slice_id, const AXI_L3Config &cfg) {
   snap_tag_wr_busy = false;
   snap_tag_rd_hold = false;
   snap_s3_stalled = false;
+  snap_any_wait_ar = false;
+  snap_any_wait_aw = false;
+  snap_any_wait_refill = false;
+  snap_any_stale_drop = false;
+  snap_any_mshr_active = false;
+  snap_any_vqd_active = false;
+  snap_idle_clean = true;
 }
 
 void AXI_L3::Slice::capture_snapshot() {
-  snap_mshr = mshr;
-  snap_vqd = vqd;
-  snap_tp = tag_pipe;
-  snap_dp = data_pipe;
+  bool any_wait_ar = false;
+  bool any_wait_refill = false;
+  bool any_stale = false;
+  bool any_mshr = false;
+  for (size_t i = 0; i < mshr.size(); ++i) {
+    const MshrState st = mshr[i].state;
+    if (st != MshrState::FREE || snap_mshr[i].state != MshrState::FREE) {
+      snap_mshr[i] = mshr[i];
+    }
+    if (st != MshrState::FREE) {
+      any_mshr = true;
+      if (mshr[i].stale_drop) any_stale = true;
+      else if (st == MshrState::WAIT_AR) any_wait_ar = true;
+      else if (st == MshrState::WAIT_REFILL) any_wait_refill = true;
+    }
+  }
+  snap_any_wait_ar = any_wait_ar;
+  snap_any_wait_refill = any_wait_refill;
+  snap_any_stale_drop = any_stale;
+  snap_any_mshr_active = any_mshr;
+
+  bool any_wait_aw = false;
+  bool any_vqd = false;
+  for (size_t i = 0; i < vqd.size(); ++i) {
+    const VqdState st = vqd[i].state;
+    if (st != VqdState::FREE || snap_vqd[i].state != VqdState::FREE) {
+      snap_vqd[i] = vqd[i];
+    }
+    if (st != VqdState::FREE) {
+      any_vqd = true;
+      if (st == VqdState::WAIT_AW) any_wait_aw = true;
+    }
+  }
+  snap_any_wait_aw = any_wait_aw;
+  snap_any_vqd_active = any_vqd;
+
+  if (!tag_pipe.empty() || !snap_tp.empty()) snap_tp = tag_pipe;
+  if (!data_pipe.empty() || !snap_dp.empty()) snap_dp = data_pipe;
   snap_rout_cnt = uint32_t(r_out_q.size());
   snap_wr_cnt = uint32_t(wr_q.size());
   snap_rd_cnt = uint32_t(rd_q.size());
   snap_pf_cnt = uint32_t(pf_q.size());
-  snap_pf_lines.assign(pf_q.begin(), pf_q.end());
-  snap_wr_lines.clear();
-  for (const auto &w : wr_q) snap_wr_lines.push_back(w.addr & ~63u);
+  if (!snap_pf_lines.empty() || !pf_q.empty()) snap_pf_lines.assign(pf_q.begin(), pf_q.end());
+  if (!snap_wr_lines.empty() || !wr_q.empty()) {
+    snap_wr_lines.clear();
+    for (const auto &w : wr_q) snap_wr_lines.push_back(w.addr & ~63u);
+  }
   snap_tag_wr_busy = tag_wr_busy_q;
   snap_tag_rd_hold = tag_rd_hold_q;
   bool s3_v = false;
@@ -121,6 +164,10 @@ void AXI_L3::Slice::capture_snapshot() {
     if (t.delay_left == 0u && t.kind != OpKind::NONE) { s3_v = true; break; }
   }
   snap_s3_stalled = s3_v && (data_rd_hold_q || (ev_st_q != EvState::IDLE) || (tag_wr_busy_q && tag_rd_hold_q));
+  snap_idle_clean = !any_mshr && !any_vqd && tag_pipe.empty() && data_pipe.empty() &&
+                    rd_q.empty() && wr_q.empty() && pf_q.empty() && r_out_q.empty() && !rout_reg_v &&
+                    !tag_wr_busy_q && !tag_rd_hold_q && !data_rd_hold_q &&
+                    ev_st_q == EvState::IDLE && !ev_cap1_v_q && !ev_cap2_v_q;
 }
 
 uint32_t AXI_L3::Slice::snap_free_mshr_count() const {
@@ -274,6 +321,8 @@ void AXI_L3::StreamPrefetcher::init(const AXI_L3Config &cfg) {
   ram_max_addr = cfg.pf_ram_max_addr;
   plru_bits = 0;
   emit_rr = 0;
+  valid_mask = 0;
+  pend_mask = 0;
   trn_v_q = false;
   trn_line_q = 0;
   trn_miss_q = false;
@@ -329,23 +378,29 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
     return false;
   }
 
+  // Fast path: nothing pending to emit, no S1/S2 in flight, no new train event
+  if (!train_v && !trn_v_q && !s2_v_q && pend_mask == 0u) {
+    return false;
+  }
+
   auto target_dist_of = [&](uint8_t conf) -> uint32_t {
     return (conf == 1u) ? 4u : (conf == 2u) ? 8u : max_dist;
   };
 
-  // Step A: Pure-FF eligibility + circular priority pick (reads pre-step ent[] only)
-  bool pop_elig[kMaxEntries]{};
-  bool pop_good[kMaxEntries]{};
+  // Step A: Pure-FF eligibility + circular priority pick (iterate only entries with pend_cnt != 0)
+  uint32_t kill_pend_mask = 0;
   int win_hi = -1;
   int win_lo = -1;
-  for (uint32_t i = 0; i < kMaxEntries; ++i) {
+  for (uint32_t pm = pend_mask; pm; pm &= pm - 1) {
+    const uint32_t i = uint32_t(__builtin_ctz(pm));
     const Ent &e = ent[i];
     const uint32_t tdist = target_dist_of(e.conf);
-    pop_elig[i] = e.valid && (e.dir != 0) && (e.pend_cnt != 0);
-    pop_good[i] = pop_elig[i] && e.next_ok && (uint32_t(e.ahead) <= tdist);
-    if (pop_good[i]) {
+    const bool good = e.next_ok && (uint32_t(e.ahead) <= tdist);
+    if (good) {
       if (win_lo < 0) win_lo = int(i);
       if (i >= emit_rr && win_hi < 0) win_hi = int(i);
+    } else {
+      kill_pend_mask |= (1u << i);
     }
   }
   const int pop_win = (win_hi >= 0) ? win_hi : win_lo;
@@ -366,22 +421,15 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
   }
 
   // Step B — Stage S2 (Update): consumes registered s2_*_q, reads pre-step ent[] & plru_bits only
-  int inv_idx = -1;
-  for (uint32_t i = 0; i < kMaxEntries; ++i) {
-    if (!ent[i].valid) {
-      inv_idx = int(i);
-      break;
-    }
-  }
-  const uint32_t vic_idx = (inv_idx >= 0) ? uint32_t(inv_idx) : pick_plru();
-  const uint32_t s2_wr_idx = s2_hit_any_q ? uint32_t(s2_hit_idx_q) : vic_idx;
-
+  uint32_t vic_idx = 0;
+  uint32_t s2_wr_idx = 0;
   Ent trn_hit_ent{};
   Ent trn_alloc_ent{};
   uint32_t plru_d = plru_bits;
 
   if (s2_v_q) {
     if (s2_hit_any_q) {
+      s2_wr_idx = uint32_t(s2_hit_idx_q);
       assert(ent[s2_hit_idx_q].valid && "StreamPrefetcher: S2 hit entry must remain valid");
       Ent e = ent[s2_hit_idx_q];
       const uint32_t old_pf_ahead = (e.ahead > 0u) ? uint32_t(e.ahead - 1u) : 0u;
@@ -422,6 +470,9 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
       trn_hit_ent = e;
       plru_d = touch_plru_bits(plru_bits, uint32_t(s2_hit_idx_q));
     } else {
+      const uint32_t inv_bits = ~valid_mask;
+      vic_idx = inv_bits ? uint32_t(__builtin_ctz(inv_bits)) : pick_plru();
+      s2_wr_idx = vic_idx;
       trn_alloc_ent = Ent{true, 0, 0, s2_line_q, s2_line_q, 0, false, 0};
       plru_d = touch_plru_bits(plru_bits, vic_idx);
     }
@@ -431,29 +482,30 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
   int s1_hit_idx = -1;
   bool s1_hit_pos = false;
   uint32_t s1_hit_step_m = 0;
-  for (uint32_t i = 0; i < kMaxEntries; ++i) {
-    if (!ent[i].valid) continue;
-    const int64_t diff = int64_t(trn_line_q) - int64_t(ent[i].last_line);
-    const bool pos_ok = (diff >= 1) && (diff <= int64_t(max_dist) + 4);
-    const bool neg_ok = (diff <= -1) && (-diff <= int64_t(max_dist) + 4);
-    bool match = false;
-    if (ent[i].dir == 0) {
-      match = ((trn_line_q >> 6) == (ent[i].last_line >> 6)) &&
-              ((pos_ok && diff <= 4) || (neg_ok && -diff <= 4));
-    } else if (ent[i].dir > 0) {
-      match = pos_ok;
-    } else {
-      match = neg_ok;
-    }
-    if (match) {
-      s1_hit_idx = int(i);
-      s1_hit_pos = pos_ok;
-      s1_hit_step_m = uint32_t(pos_ok ? diff : -diff);
-      break;
+  if (trn_v_q) {
+    for (uint32_t vm = valid_mask; vm; vm &= vm - 1) {
+      const uint32_t i = uint32_t(__builtin_ctz(vm));
+      const int64_t diff = int64_t(trn_line_q) - int64_t(ent[i].last_line);
+      const bool pos_ok = (diff >= 1) && (diff <= int64_t(max_dist) + 4);
+      const bool neg_ok = (diff <= -1) && (-diff <= int64_t(max_dist) + 4);
+      bool match = false;
+      if (ent[i].dir == 0) {
+        match = ((trn_line_q >> 6) == (ent[i].last_line >> 6)) &&
+                ((pos_ok && diff <= 4) || (neg_ok && -diff <= 4));
+      } else if (ent[i].dir > 0) {
+        match = pos_ok;
+      } else {
+        match = neg_ok;
+      }
+      if (match) {
+        s1_hit_idx = int(i);
+        s1_hit_pos = pos_ok;
+        s1_hit_step_m = uint32_t(pos_ok ? diff : -diff);
+        break;
+      }
     }
   }
   const bool s1_hit_any = (s1_hit_idx >= 0);
-  // S1 -> S2 hazard guard: squash S1 packet if S2 is modifying the matched entry or same line
   const bool s1_haz_same_ent = s2_v_q && s1_hit_any && (uint32_t(s1_hit_idx) == s2_wr_idx);
   const bool s1_haz_same_line = s2_v_q && (trn_line_q == s2_line_q);
   const bool s2_v_d = trn_v_q && (s1_hit_any || trn_miss_q) && !(s1_haz_same_ent || s1_haz_same_line);
@@ -464,22 +516,27 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
   const uint32_t s2_line_d = trn_line_q;
 
   // Merge Step A and Step B-S2 into ent[] (Step B-S2 wins on collision)
-  for (uint32_t i = 0; i < kMaxEntries; ++i) {
-    if (pop_elig[i] && !pop_good[i]) {
-      ent[i].pend_cnt = 0;
-    }
-    if (cand_v && int(i) == pop_win) {
-      ent[i].next_line = a_next_ln;
-      ent[i].next_ok = a_next_ok;
-      ent[i].ahead = a_ahead;
-      ent[i].pend_cnt--;
-    }
-    if (s2_v_q) {
-      if (s2_hit_any_q && i == uint32_t(s2_hit_idx_q)) {
-        ent[i] = trn_hit_ent;
-      } else if (!s2_hit_any_q && i == vic_idx) {
-        ent[i] = trn_alloc_ent;
-      }
+  for (uint32_t km = kill_pend_mask; km; km &= km - 1) {
+    const uint32_t i = uint32_t(__builtin_ctz(km));
+    ent[i].pend_cnt = 0;
+    pend_mask &= ~(1u << i);
+  }
+  if (cand_v) {
+    ent[pop_win].next_line = a_next_ln;
+    ent[pop_win].next_ok = a_next_ok;
+    ent[pop_win].ahead = a_ahead;
+    ent[pop_win].pend_cnt--;
+    if (ent[pop_win].pend_cnt == 0) pend_mask &= ~(1u << pop_win);
+  }
+  if (s2_v_q) {
+    if (s2_hit_any_q) {
+      ent[s2_hit_idx_q] = trn_hit_ent;
+      if (trn_hit_ent.dir != 0 && trn_hit_ent.pend_cnt != 0) pend_mask |= (1u << s2_hit_idx_q);
+      else pend_mask &= ~(1u << s2_hit_idx_q);
+    } else {
+      ent[vic_idx] = trn_alloc_ent;
+      valid_mask |= (1u << vic_idx);
+      pend_mask &= ~(1u << vic_idx);
     }
   }
 
@@ -1041,28 +1098,30 @@ void AXI_L3::step_slice_pipes(Slice &sl) {
     next_ev_st = EvState::IDLE;
   }
 
-  auto refill_in_snap_tp = [&](uint8_t slot) {
-    for (const auto &p : sl.snap_tp) {
-      if (p.kind == OpKind::REFILL && p.mshr_slot == slot) return true;
-    }
-    return false;
-  };
-  for (size_t i = 0; i < sl.snap_mshr.size(); ++i) {
-    const MshrEnt &mq = sl.snap_mshr[i];
-    if (!mq.stale_drop) continue;
-    const bool drop_refill = (mq.state == MshrState::WAIT_REFILL) && !refill_in_snap_tp(uint8_t(i));
-    const bool drop_wait_ar = (mq.state == MshrState::WAIT_AR) &&
-                              !(snap_dn_ar_.valid && snap_dn_ar_.slice == sl.id && snap_dn_ar_.slot == uint8_t(i));
-    if (drop_refill || drop_wait_ar) {
-      stats_.pf_stale_drop++;
-      sl.mshr[i] = MshrEnt{};
+  if (sl.snap_any_stale_drop) {
+    auto refill_in_snap_tp = [&](uint8_t slot) {
+      for (const auto &p : sl.snap_tp) {
+        if (p.kind == OpKind::REFILL && p.mshr_slot == slot) return true;
+      }
+      return false;
+    };
+    for (size_t i = 0; i < sl.snap_mshr.size(); ++i) {
+      const MshrEnt &mq = sl.snap_mshr[i];
+      if (!mq.stale_drop) continue;
+      const bool drop_refill = (mq.state == MshrState::WAIT_REFILL) && !refill_in_snap_tp(uint8_t(i));
+      const bool drop_wait_ar = (mq.state == MshrState::WAIT_AR) &&
+                                !(snap_dn_ar_.valid && snap_dn_ar_.slice == sl.id && snap_dn_ar_.slot == uint8_t(i));
+      if (drop_refill || drop_wait_ar) {
+        stats_.pf_stale_drop++;
+        sl.mshr[i] = MshrEnt{};
+      }
     }
   }
 
-  {
-    std::vector<PipeEnt> next_dp;
-    next_dp.reserve(sl.data_pipe.size());
-    for (auto &d : sl.data_pipe) {
+  if (!sl.data_pipe.empty()) {
+    size_t w = 0;
+    for (size_t i = 0; i < sl.data_pipe.size(); ++i) {
+      auto &d = sl.data_pipe[i];
       if (d.delay_left == 0u) {
         UpREnt resp{};
         resp.id = d.up_id;
@@ -1072,30 +1131,33 @@ void AXI_L3::step_slice_pipes(Slice &sl) {
         sl.r_out_q.push_back(resp);
       } else {
         d.delay_left--;
-        next_dp.push_back(d);
+        if (w != i) sl.data_pipe[w] = d;
+        ++w;
       }
     }
-    sl.data_pipe.swap(next_dp);
+    sl.data_pipe.resize(w);
   }
 
   const bool s3_stalled = sl.snap_s3_stalled;
-  {
-    std::vector<PipeEnt> next_tp;
-    next_tp.reserve(sl.tag_pipe.size());
-    for (auto &t : sl.tag_pipe) {
+  if (!sl.tag_pipe.empty()) {
+    size_t w = 0;
+    for (size_t i = 0; i < sl.tag_pipe.size(); ++i) {
+      auto &t = sl.tag_pipe[i];
       if (t.delay_left == 0u) {
         if (s3_stalled) {
           stats_.data_1rw_stalls++;
-          next_tp.push_back(t);
+          if (w != i) sl.tag_pipe[w] = t;
+          ++w;
         } else {
           resolve_slice_op(sl, t, next_tag_wr_busy, next_data_rd_hold, next_ev_st, next_ev_vqd_slot);
         }
       } else {
         if (!s3_stalled) t.delay_left--;
-        next_tp.push_back(t);
+        if (w != i) sl.tag_pipe[w] = t;
+        ++w;
       }
     }
-    sl.tag_pipe.swap(next_tp);
+    sl.tag_pipe.resize(w);
   }
 
   sl.tag_wr_busy_q = next_tag_wr_busy;
@@ -1464,60 +1526,70 @@ void AXI_L3::step_downstream() {
   }
 
   if (!dn_ar_.valid) {
-    const bool ar_just_hs = snap_dn_ar_.valid && dn_io.ar.arready;
-    auto try_pick_ar = [&](bool want_pf) -> bool {
-      for (uint32_t k = 0; k < cfg_.slices; ++k) {
-        const uint32_t s = (dn_ar_rr_ + k) % cfg_.slices;
-        Slice &sl = slices_[s];
-        for (size_t i = 0; i < sl.snap_mshr.size(); ++i) {
-          const MshrEnt &m = sl.snap_mshr[i];
-          if (m.state != MshrState::WAIT_AR || m.stale_drop) continue;
-          if (ar_just_hs && snap_dn_ar_.slice == uint8_t(s) && snap_dn_ar_.slot == uint8_t(i)) continue;
-          const bool is_pure_pf = (m.is_pf && m.waiter_cnt == 0u);
-          if (is_pure_pf != want_pf) continue;
-          if (sl.snap_line_in_vqd(line_of(m.addr))) continue;
-          dn_ar_.valid = true;
-          dn_ar_.slice = uint8_t(s);
-          dn_ar_.slot = uint8_t(i);
-          dn_ar_.id = uint8_t((s << 4) | i);
-          dn_ar_.addr = m.addr;
-          dn_ar_.len = m.len;
-          dn_ar_.is_bypass = m.is_bypass;
-          dn_ar_rr_ = (s + 1u) % cfg_.slices;
-          return true;
+    bool any_ar = false;
+    for (const auto &sl : slices_) if (sl.snap_any_wait_ar) { any_ar = true; break; }
+    if (any_ar) {
+      const bool ar_just_hs = snap_dn_ar_.valid && dn_io.ar.arready;
+      auto try_pick_ar = [&](bool want_pf) -> bool {
+        for (uint32_t k = 0; k < cfg_.slices; ++k) {
+          const uint32_t s = (dn_ar_rr_ + k) % cfg_.slices;
+          Slice &sl = slices_[s];
+          if (!sl.snap_any_wait_ar) continue;
+          for (size_t i = 0; i < sl.snap_mshr.size(); ++i) {
+            const MshrEnt &m = sl.snap_mshr[i];
+            if (m.state != MshrState::WAIT_AR || m.stale_drop) continue;
+            if (ar_just_hs && snap_dn_ar_.slice == uint8_t(s) && snap_dn_ar_.slot == uint8_t(i)) continue;
+            const bool is_pure_pf = (m.is_pf && m.waiter_cnt == 0u);
+            if (is_pure_pf != want_pf) continue;
+            if (sl.snap_line_in_vqd(line_of(m.addr))) continue;
+            dn_ar_.valid = true;
+            dn_ar_.slice = uint8_t(s);
+            dn_ar_.slot = uint8_t(i);
+            dn_ar_.id = uint8_t((s << 4) | i);
+            dn_ar_.addr = m.addr;
+            dn_ar_.len = m.len;
+            dn_ar_.is_bypass = m.is_bypass;
+            dn_ar_rr_ = (s + 1u) % cfg_.slices;
+            return true;
+          }
         }
-      }
-      return false;
-    };
-    if (!try_pick_ar(false)) try_pick_ar(true);
+        return false;
+      };
+      if (!try_pick_ar(false)) try_pick_ar(true);
+    }
   }
 
   if (!dn_wr_.act) {
-    const bool w_just_last = snap_dn_wr_.act && snap_dn_wr_.aw_done && !snap_dn_wr_.w_done &&
-                             dn_io.w.wready && (snap_dn_wr_.beat == snap_dn_wr_.len);
-    for (uint32_t k = 0; k < cfg_.slices; ++k) {
-      const uint32_t s = (dn_aw_rr_ + k) % cfg_.slices;
-      Slice &sl = slices_[s];
-      for (size_t i = 0; i < sl.snap_vqd.size(); ++i) {
-        const VqdEnt &v = sl.snap_vqd[i];
-        if (v.state != VqdState::WAIT_AW) continue;
-        if (w_just_last && snap_dn_wr_.slice == uint8_t(s) && snap_dn_wr_.slot == uint8_t(i)) continue;
-        const int ms = sl.snap_find_mshr_by_line(line_of(v.addr), true);
-        if (ms >= 0 && sl.snap_mshr[ms].state != MshrState::WAIT_AR) continue;
-        dn_wr_.act = true;
-        dn_wr_.aw_done = false;
-        dn_wr_.w_done = false;
-        dn_wr_.slice = uint8_t(s);
-        dn_wr_.slot = uint8_t(i);
-        dn_wr_.id = uint8_t((s << 4) | i);
-        dn_wr_.addr = v.addr;
-        dn_wr_.len = v.len;
-        dn_wr_.beat = 0u;
-        dn_wr_.is_bypass = v.is_bypass;
-        dn_wr_.strb = v.strb;
-        if (cfg_.track_data) dn_wr_.data = v.data;
-        dn_aw_rr_ = (s + 1u) % cfg_.slices;
-        return;
+    bool any_aw = false;
+    for (const auto &sl : slices_) if (sl.snap_any_wait_aw) { any_aw = true; break; }
+    if (any_aw) {
+      const bool w_just_last = snap_dn_wr_.act && snap_dn_wr_.aw_done && !snap_dn_wr_.w_done &&
+                               dn_io.w.wready && (snap_dn_wr_.beat == snap_dn_wr_.len);
+      for (uint32_t k = 0; k < cfg_.slices; ++k) {
+        const uint32_t s = (dn_aw_rr_ + k) % cfg_.slices;
+        Slice &sl = slices_[s];
+        if (!sl.snap_any_wait_aw) continue;
+        for (size_t i = 0; i < sl.snap_vqd.size(); ++i) {
+          const VqdEnt &v = sl.snap_vqd[i];
+          if (v.state != VqdState::WAIT_AW) continue;
+          if (w_just_last && snap_dn_wr_.slice == uint8_t(s) && snap_dn_wr_.slot == uint8_t(i)) continue;
+          const int ms = sl.snap_find_mshr_by_line(line_of(v.addr), true);
+          if (ms >= 0 && sl.snap_mshr[ms].state != MshrState::WAIT_AR) continue;
+          dn_wr_.act = true;
+          dn_wr_.aw_done = false;
+          dn_wr_.w_done = false;
+          dn_wr_.slice = uint8_t(s);
+          dn_wr_.slot = uint8_t(i);
+          dn_wr_.id = uint8_t((s << 4) | i);
+          dn_wr_.addr = v.addr;
+          dn_wr_.len = v.len;
+          dn_wr_.beat = 0u;
+          dn_wr_.is_bypass = v.is_bypass;
+          dn_wr_.strb = v.strb;
+          if (cfg_.track_data) dn_wr_.data = v.data;
+          dn_aw_rr_ = (s + 1u) % cfg_.slices;
+          return;
+        }
       }
     }
   }
@@ -1534,11 +1606,32 @@ void AXI_L3::seq() {
   pf_ev_miss_ = false;
   snap_dn_ar_ = dn_ar_;
   snap_dn_wr_ = dn_wr_;
-  for (auto &sl : slices_) sl.capture_snapshot();
+  bool all_slices_idle = true;
+  for (auto &sl : slices_) {
+    sl.capture_snapshot();
+    if (!sl.snap_idle_clean) all_slices_idle = false;
+  }
+  if (all_slices_idle && up_ar_q_.empty() && up_aw_q_.empty() && up_w_q_.empty() &&
+      up_r_q_.empty() && up_b_q_.empty() && !dn_ar_.valid && !dn_wr_.act &&
+      !up_io.ar.arvalid && !up_io.aw.awvalid && !up_io.w.wvalid &&
+      !dn_io.r.rvalid && !dn_io.b.bvalid && pf_.is_idle()) {
+    return;
+  }
   step_upstream_egress();
   step_downstream();
-  for (auto &sl : slices_) step_slice_pipes(sl);
-  for (auto &sl : slices_) step_slice_s0(sl);
+  for (auto &sl : slices_) {
+    if (!sl.tag_pipe.empty() || !sl.data_pipe.empty() || sl.tag_wr_busy_q || sl.data_rd_hold_q ||
+        sl.ev_st_q != EvState::IDLE || sl.ev_cap1_v_q || sl.ev_cap2_v_q || sl.snap_any_stale_drop) {
+      step_slice_pipes(sl);
+    }
+  }
+  for (auto &sl : slices_) {
+    if (sl.snap_any_wait_refill || sl.snap_wr_cnt != 0u || sl.snap_rd_cnt != 0u || sl.snap_pf_cnt != 0u) {
+      step_slice_s0(sl);
+    } else {
+      sl.tag_rd_hold_q = false;
+    }
+  }
   step_upstream_ingress();
 }
 

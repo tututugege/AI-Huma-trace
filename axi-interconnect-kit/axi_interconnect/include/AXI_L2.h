@@ -307,6 +307,12 @@ private:
     std::vector<uint32_t> snap_wr_lines;
     bool snap_tag_wr_busy = false;
     bool snap_s2_stalled = false;
+    bool snap_any_wait_ar = false;
+    bool snap_any_wait_aw = false;
+    bool snap_any_wait_refill = false;
+    bool snap_any_stale_drop = false;
+    bool snap_any_mshr_active = false;
+    bool snap_any_vqd_active = false;
 
     void reset(uint32_t bank_id, const AXI_L2Config &cfg);
     void capture_snapshot(uint32_t set_shift, uint32_t set_mask);

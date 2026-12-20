@@ -291,6 +291,13 @@ private:
     bool snap_tag_wr_busy = false;
     bool snap_tag_rd_hold = false;
     bool snap_s3_stalled = false;
+    bool snap_any_wait_ar = false;
+    bool snap_any_wait_aw = false;
+    bool snap_any_wait_refill = false;
+    bool snap_any_stale_drop = false;
+    bool snap_any_mshr_active = false;
+    bool snap_any_vqd_active = false;
+    bool snap_idle_clean = false;
 
     void reset(uint32_t slice_id, const AXI_L3Config &cfg);
     void capture_snapshot();
@@ -333,6 +340,8 @@ private:
     uint64_t ram_max_addr = 0x100000000ull;
     uint32_t plru_bits = 0;
     uint32_t emit_rr = 0;
+    uint32_t valid_mask = 0;
+    uint32_t pend_mask = 0;
     bool trn_v_q = false;
     uint32_t trn_line_q = 0;
     bool trn_miss_q = false;
@@ -344,6 +353,8 @@ private:
     uint8_t s2_step_m_q = 0;
     uint32_t s2_line_q = 0;
     Ent ent[kMaxEntries]{};
+
+    bool is_idle() const { return !enabled || (!trn_v_q && !s2_v_q && pend_mask == 0u); }
 
     void init(const AXI_L3Config &cfg);
     static uint32_t touch_plru_bits(uint32_t bits, uint32_t idx);
