@@ -30,6 +30,7 @@ void Isu::apply_wakeup_to_uop(Uop &uop) const {
 void Isu::clear_wake_state() {
   for_each_wake_slot([](auto &e) { e = {}; });
   for (auto &e : q_.wb_spec_q) e = {};
+  fp_wake_mask_ = 0;
   q_.div_busy = 0;
   q_.div_rob_idx = 0;
   q_.div_rob_flag = 0;
@@ -75,23 +76,28 @@ void Isu::init() {
     add_iq(cfg);
   }
   for (auto &q : iqs) {
-    q.in.grant_gate = [this](const Uop &u, int port) { return grant_gate(u, port, true); };
-    q.in.gate_probe = [this](const Uop &u, int port) { return grant_gate(u, port, false); };
-    q.in.presel_ok = [this](const Uop &u, int port) {
-      const UopType t = decode_uop_type(u.op);
-      if (port == 1) {
-        if (t == UOP_DIV) return !div_busy_eff_;
-        return !in.exe2iss->div_wb_in2;
-      }
-      if (t == UOP_FDIV && fdiv_cnt_eff_ > 0) return false;
-      const int lat = get_latency(t, u->func7, u->is_word);
-      return wb_busy_.free(port, (t == UOP_FDIV) ? lat + 1 : lat);
-    };
-    q.in.on_refuse = [](int why, bool lost) {
-      g_pmu_back.iss_ref[why - 1]++;
-      if (lost) g_pmu_back.iss_lost[why - 1]++;
-    };
+    q.in.cb_ctx = this;
+    q.in.grant_gate = &Isu::grant_gate_cb;
+    q.in.gate_probe = &Isu::gate_probe_cb;
+    q.in.presel_ok = &Isu::presel_ok_cb;
+    q.in.on_refuse = &Isu::on_refuse_cb;
   }
+}
+
+bool Isu::presel_ok(const Uop &u, int port) const {
+  const UopType t = decode_uop_type(u.op);
+  if (port == 1) {
+    if (t == UOP_DIV) return !div_busy_eff_;
+    return !in.exe2iss->div_wb_in2;
+  }
+  if (t == UOP_FDIV && fdiv_cnt_eff_ > 0) return false;
+  const int lat = get_latency(t, u->func7, u->is_word);
+  return wb_busy_.free(port, (t == UOP_FDIV) ? lat + 1 : lat);
+}
+
+void Isu::on_refuse_cb(int why, bool lost) {
+  g_pmu_back.iss_ref[why - 1]++;
+  if (lost) g_pmu_back.iss_lost[why - 1]++;
 }
 
 // Each IQ resets its default IO.
@@ -100,7 +106,7 @@ void Isu::begin_cycle() {
 }
 
 // Cycles until the result of a uop is available; 1 means fast wakeup (the consumer can issue next cycle).
-int Isu::get_latency(UopType uop, wire<7> func7, bool word) {
+int Isu::get_latency(UopType uop, wire<7> func7, bool word) const {
   if (uop == UOP_MUL) return MUL_MAX_LATENCY;
   if (uop == UOP_DIV) return div_latency(word);
   if (uop == UOP_FMA) return FP_FMA_LAT;
@@ -124,14 +130,16 @@ void Isu::ready() {
 
 // Dispatch requests enter their queue, with this cycle's wakeups applied first (a readable source must not enter busy).
 void Isu::enq() {
+  const uint8_t l1_spec_m = in.lsu_awake->spec_l1_mask;
+  const uint64_t eb_ep = exu_byp_epoch_;
   for (int i = 0; i < IQ_NUM; i++) {
     auto &q = iqs[i];
     const int width = (i == IQ_MEM) ? MAX_IQ_DISPATCH_WIDTH : configs[i].dispatch_width;
     int mem_sub_cnt[3] = {0, 0, 0};
+    int enq_n = 0;
     for (int w = 0; w < width; w++) {
-      auto &slot = q.in.enq_reqs[w];
-      slot.valid = false;  // the payload is only read when valid
       if (!in.dis2iss->req[i][w].valid) continue;
+      auto &slot = q.in.enq_reqs[enq_n++];
       slot.uop = in.dis2iss->req[i][w].uop;
       slot.sub_iq = in.dis2iss->req[i][w].sub_iq;
       if (i == IQ_MEM) {
@@ -142,9 +150,9 @@ void Isu::enq() {
       slot.spec_t1 = 0;
       slot.src_byp = 0;
       const auto &u = slot.uop;
-      if (const uint8_t m = in.lsu_awake->spec_l1_mask) {
+      if (l1_spec_m) {
         for (int k = 0; k < LSU_LOAD_WB_WIDTH; k++) {
-          if (!(m & (1u << k))) continue;
+          if (!(l1_spec_m & (1u << k))) continue;
           const uint32_t wp = in.lsu_awake->wake[k].preg;
           const bool h1 = u->src1_en && u->src1_preg == wp;
           const bool h2 = (i != IQ_MEM) && u->src2_en && u->src2_preg == wp;
@@ -155,24 +163,15 @@ void Isu::enq() {
         }
       }
       if (i != IQ_FP) {
-        static constexpr int mul_base = LSU_LOAD_WB_WIDTH;
-        static constexpr int mul_end = mul_base + count_ports_with_mask(OP_MASK_MUL);
-        static constexpr int fast_base = mul_end + count_ports_with_mask(OP_MASK_DIV);
-        static constexpr int fast_end = fast_base + ALU_NUM;
-        auto is_exu_byp = [&](uint32_t preg) -> bool {
-          if (preg == 0 || preg >= PRF_NUM) return false;
-          for (int c = mul_base; c < mul_end; c++)
-            if (out.iss_awake.wake[c].valid && out.iss_awake.wake[c].preg == preg) return true;
-          for (int c = fast_base; c < fast_end; c++)
-            if (out.iss_awake.wake[c].valid && out.iss_awake.wake[c].preg == preg) return true;
-          return false;
-        };
-        if (u->src1_en && is_exu_byp(u->src1_preg)) slot.src_byp |= 1u;
-        if (i != IQ_MEM && u->src2_en && is_exu_byp(u->src2_preg)) slot.src_byp |= 2u;
+        if (u->src1_en && u->src1_preg != 0 && u->src1_preg < PRF_NUM && exu_byp_at_[u->src1_preg] == eb_ep)
+          slot.src_byp |= 1u;
+        if (i != IQ_MEM && u->src2_en && u->src2_preg != 0 && u->src2_preg < PRF_NUM && exu_byp_at_[u->src2_preg] == eb_ep)
+          slot.src_byp |= 2u;
       }
       if (isutr_on() && slot.uop->rob_idx == 14) std::fprintf(stderr, "ISUTR %llu ENQ q=%d op=%d rob=%d src1=%d(en%d busy%d) src2=%d(en%d busy%d) dest=%d\n", (unsigned long long)g_dbg_cycle, i, (int)slot.uop.op, (int)slot.uop->rob_idx, (int)slot.uop->src1_preg, (int)slot.uop->src1_en, (int)slot.uop.src1_busy, (int)slot.uop->src2_preg, (int)slot.uop->src2_en, (int)slot.uop.src2_busy, (int)slot.uop->dest_preg);
       slot.valid = true;
     }
+    q.in.enq_n = enq_n;
     if (i == IQ_MEM) {
       Assert(mem_sub_cnt[0] <= IQ_LD_ENQ_WIDTH && mem_sub_cnt[1] <= IQ_LD_ENQ_WIDTH &&
              mem_sub_cnt[2] <= IQ_STA_ENQ_WIDTH && "IQ_MEM sub-queue enqueue width exceeded");
@@ -342,16 +341,24 @@ void Isu::calc_latency_next(const Regs &q) {
     return ((sm & cn_port_mask) != 0) || (rp != 0 && ((rf_cn & (1u << (rp - 1))) != 0));
   };
 
-  for (size_t i = 0; i < std::size(q.fp_wake_slots); i++) {
-    d.fp_wake_slots[i] = {};
-    if (q.fp_wake_slots[i].valid && q.fp_wake_slots[i].countdown > 0 &&
-        !entry_cancelled(q.fp_wake_slots[i].spec_mask, q.fp_wake_slots[i].rf_port)) {
-      d.fp_wake_slots[i] = q.fp_wake_slots[i];
-      d.fp_wake_slots[i].countdown--;
-      d.fp_wake_slots[i].spec_mask = 0;
-      d.fp_wake_slots[i].rf_port = 0;
-    }
+  uint32_t next_fp_mask = 0;
+  if (uint32_t fm = fp_wake_mask_) {
+    do {
+      const int i = __builtin_ctz(fm);
+      fm &= fm - 1;
+      if (q.fp_wake_slots[i].valid && q.fp_wake_slots[i].countdown > 0 &&
+          !entry_cancelled(q.fp_wake_slots[i].spec_mask, q.fp_wake_slots[i].rf_port)) {
+        d.fp_wake_slots[i] = q.fp_wake_slots[i];
+        d.fp_wake_slots[i].countdown--;
+        d.fp_wake_slots[i].spec_mask = 0;
+        d.fp_wake_slots[i].rf_port = 0;
+        next_fp_mask |= (1u << i);
+      } else {
+        d.fp_wake_slots[i] = {};
+      }
+    } while (fm);
   }
+  fp_wake_mask_ = next_fp_mask;
 
   for (auto &e : d.fast_spec_q) e = {};
   for (auto &e : d.wb_spec_q) e = {};
@@ -410,7 +417,12 @@ void Isu::calc_latency_next(const Regs &q) {
     bool ok = true;  // the placement must not sit inside Assert (it has to run in every build)
     if (op == UOP_MUL) ok = MUL_MAX_LATENCY > 1 && free_slot(d.mul_wake_pipe[0], 0);
     else if (op == UOP_DIV) ok = true;   // woken dynamically by Exu::ready() one cycle before completion
-    else if (op == UOP_FMA || op == UOP_FMISC || op == UOP_FDIV || op == UOP_I2F) ok = free_slot(d.fp_wake_slots, lat - 1);
+    else if (op == UOP_FMA || op == UOP_FMISC || op == UOP_FDIV || op == UOP_I2F) {
+      ok = false;
+      for (int s = 0; s < ISU_FP_WAKE_SLOT_NUM; s++) {
+        if (!d.fp_wake_slots[s].valid) { put(d.fp_wake_slots[s], lat - 1); fp_wake_mask_ |= (1u << s); ok = true; break; }
+      }
+    }
     Assert(ok && "delayed-wakeup slots full");
   }
 }
@@ -454,14 +466,17 @@ void Isu::awake() {
   auto entry_cancelled = [&](uint8_t sm, uint8_t rp) -> bool {
     return ((sm & cn_port_mask) != 0) || (rp != 0 && ((rf_cn & (1u << (rp - 1))) != 0));
   };
-  {  // the FP slots fire on the FPW_CH channels after the fast ones, in slot order
+  if (uint32_t fm = fp_wake_mask_) {  // the FP slots fire on the FPW_CH channels after the fast ones, in slot order
     int ch = fast_base + ALU_NUM;
-    for (int i = 0; i < ISU_FP_WAKE_SLOT_NUM; i++)
+    do {
+      const int i = __builtin_ctz(fm);
+      fm &= fm - 1;
       if (q.fp_wake_slots[i].valid && q.fp_wake_slots[i].countdown == 0 &&
           !entry_cancelled(q.fp_wake_slots[i].spec_mask, q.fp_wake_slots[i].rf_port)) {
         Assert(ch < fast_base + ALU_NUM + FPW_CH && "more FP wake-ups in one cycle than channels");
         drive(ch++, q.fp_wake_slots[i].dest_preg, "Delayed writeback collision");
       }
+    } while (fm);
   }
   if (MUL_MAX_LATENCY > 1)
     for (int i = 0; i < ISU_MUL_WAKE_SLOT_NUM; i++) {
@@ -490,6 +505,7 @@ void Isu::awake() {
   uint8_t woken_exu_byp[WAKE_CH_ALL];
   int n_woken = 0;
   const uint64_t ep = ++out.iss_awake.epoch;
+  const uint64_t eb_ep = ++exu_byp_epoch_;
   const int mul_end = mul_base + count_ports_with_mask(OP_MASK_MUL);
   const int fast_end = fast_base + ALU_NUM;
   for (int i = 0; i < WAKE_CH_ALL; i++)
@@ -504,6 +520,7 @@ void Isu::awake() {
       woken_spec[n_woken] = sm;
       woken_exu_byp[n_woken++] = eb;
       if (bus[i].preg < TAG_NUM) out.iss_awake.woke_at[bus[i].preg] = ep;
+      if (eb && bus[i].preg != 0 && bus[i].preg < PRF_NUM) exu_byp_at_[bus[i].preg] = eb_ep;
     }
   { static const bool tr = std::getenv("ISSUE_TRACE") != nullptr;
     if (tr && trace_win::ok() && n_woken) { std::fprintf(stderr, "[WK] cyc=%lld p:", (long long)sim_time); for (int i = 0; i < n_woken; i++) std::fprintf(stderr, " %u", woken[i]); std::fprintf(stderr, "\n"); } }
@@ -527,9 +544,21 @@ void Isu::flush() {
   if (flush_all) {
     clear_wake_state();
   } else if (in.dec_bcast->mispred) {
-    for_each_wake_slot([&](auto &e) {
+    for (auto &stage : q_.mul_wake_pipe) for (auto &e : stage)
       if (e.valid && is_younger_rob(e.rob_idx, e.rob_flag, r_idx, r_flag)) e = {};
-    });
+    if (uint32_t fm = fp_wake_mask_) {
+      do {
+        const int s = __builtin_ctz(fm);
+        fm &= fm - 1;
+        auto &e = q_.fp_wake_slots[s];
+        if (e.valid && is_younger_rob(e.rob_idx, e.rob_flag, r_idx, r_flag)) {
+          e = {};
+          fp_wake_mask_ &= ~(1u << s);
+        }
+      } while (fm);
+    }
+    for (auto &e : q_.fast_spec_q)
+      if (e.valid && is_younger_rob(e.rob_idx, e.rob_flag, r_idx, r_flag)) e = {};
     if (q_.div_busy && is_younger_rob(q_.div_rob_idx, q_.div_rob_flag, r_idx, r_flag)) {
       q_.div_busy = 0;
       q_.div_rob_idx = 0;

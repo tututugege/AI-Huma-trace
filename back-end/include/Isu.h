@@ -134,10 +134,18 @@ public:
 
 private:
   void add_iq(const IssueQueueConfig &cfg);
-  int get_latency(UopType uop_type, wire<7> func7, bool word = false);
+  int get_latency(UopType uop_type, wire<7> func7, bool word = false) const;
   int grant_gate(const Uop &u, int port, bool reserve);   // extra grant conditions (port completion cycle, FP write port): GateRefuse
+  bool presel_ok(const Uop &u, int port) const;
+  static int grant_gate_cb(void *ctx, const Uop &u, int port) { return static_cast<Isu *>(ctx)->grant_gate(u, port, true); }
+  static int gate_probe_cb(void *ctx, const Uop &u, int port) { return static_cast<Isu *>(ctx)->grant_gate(u, port, false); }
+  static bool presel_ok_cb(void *ctx, const Uop &u, int port) { return static_cast<const Isu *>(ctx)->presel_ok(u, port); }
+  static void on_refuse_cb(int why, bool lost);
   void apply_wakeup_to_uop(Uop &uop) const;
   void clear_wake_state();
+  uint64_t exu_byp_at_[PRF_NUM] = {};
+  uint64_t exu_byp_epoch_ = 0;
+  uint32_t fp_wake_mask_ = 0;
   // Apply f to every delayed-wakeup slot of the working copy (MUL pipeline stages, DIV and FP slots, fast-spec entries).
   template <class F> void for_each_wake_slot(F f) {   // the wake slots (registers)
     for (auto &stage : q_.mul_wake_pipe) for (auto &e : stage) f(e);
