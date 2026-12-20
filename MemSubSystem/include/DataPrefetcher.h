@@ -794,21 +794,9 @@ class TimelyStrideHw {
   // Advance all 3 pipeline stages + latency EWMA + stream queues on clock edge (matches dcache_pf_tstride.sv)
   void step(uint32_t cyc, bool trn_v, uint32_t trn_pc, uint32_t trn_vline, uint32_t trn_pline, bool trn_vaneg,
             const LatFb &lat_fb, bool l1_ack, bool l2_ack) {
-    // --- Stage 1 combinational: UniTab[32] CAM + stride match + EWMA ---
-    int s1_hit_idx = -1;
-    for (int i = 0; i < UNIS; i++) {
-      if (uni[i].v && uni[i].pc == trn_pc) { s1_hit_idx = i; break; }
-    }
-    int s1_vic_idx = -1;
-    for (int i = 0; i < UNIS; i++) if (!uni[i].v) { s1_vic_idx = i; break; }
-    if (s1_vic_idx < 0) {
-      s1_vic_idx = 0;
-      for (int i = 0; i < UNIS; i++) if (uni[i].lru == UNIS - 1) { s1_vic_idx = i; break; }
-    }
-    const bool s1_hit_any = (s1_hit_idx >= 0);
-    const int s1_e = s1_hit_any ? s1_hit_idx : s1_vic_idx;
-    const uint8_t s1_old_lru = s1_hit_any ? uni[s1_e].lru : uint8_t(UNIS - 1);
-
+    // --- Stage 1 combinational: UniTab[32] CAM + stride match + EWMA (only when trn_v) ---
+    int s1_e = 0;
+    uint8_t s1_old_lru = uint8_t(UNIS - 1);
     bool s1_alloc_new = false;
     bool s1_reset_hwm = false;
     bool s1_step_hit = false;
@@ -820,6 +808,21 @@ class TimelyStrideHw {
     Pipe1 next_p1;
 
     if (trn_v) {
+      int s1_hit_idx = -1;
+      int s1_vic_idx = -1;
+      int s1_lru_idx = 0;
+      for (int i = 0; i < UNIS; i++) {
+        if (uni[i].v) {
+          if (uni[i].pc == trn_pc && s1_hit_idx < 0) s1_hit_idx = i;
+          if (uni[i].lru == UNIS - 1) s1_lru_idx = i;
+        } else if (s1_vic_idx < 0) {
+          s1_vic_idx = i;
+        }
+      }
+      if (s1_vic_idx < 0) s1_vic_idx = s1_lru_idx;
+      const bool s1_hit_any = (s1_hit_idx >= 0);
+      s1_e = s1_hit_any ? s1_hit_idx : s1_vic_idx;
+      s1_old_lru = s1_hit_any ? uni[s1_e].lru : uint8_t(UNIS - 1);
       if (!s1_hit_any) {
         s1_alloc_new = true;
         s1_reset_hwm = true;
@@ -1417,7 +1420,7 @@ class DataPrefetcher {
     }
     bertihw_.cyc = (bertihw_.cyc + 1u) & BertiHw::CYC_MASK;
     clear_in();
-    reqq.tick(); stride.tick();
+    reqq.tick();
   }
 
   void seq_berti() {

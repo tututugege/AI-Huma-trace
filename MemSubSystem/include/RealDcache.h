@@ -44,7 +44,6 @@ struct S1S2Reg {
         reg<2>     vcolor = 0;       // VIPT VA[13:12]
         reg<8>     wmask = 0;        // 8-bit 8B word-bank mask
         uint64_t   dbg_bmask = 0;
-        uint8_t    dbg_data[64] = {};
     } stores[DCACHE_STORE_PORTS];
 };
 // Comb phases in this block's own ports (MemSubsystem::init binds them; scripts/comb/modules.py checks them):
@@ -94,7 +93,6 @@ private:
         reg<2> vcolor = 0;
         reg<8> wmask = 0;
         uint64_t dbg_bmask = 0;
-        uint8_t dbg_data[64] = {};
     };
     struct BankRetryState {
         BankRetryLoad loads[LSU_LDU_COUNT];
@@ -208,6 +206,13 @@ private:
     RespMeta resp_meta_cur_[LSU_LDU_COUNT + DCACHE_STORE_PORTS]{};   // register
     RespMeta resp_meta_nxt_[LSU_LDU_COUNT + DCACHE_STORE_PORTS]{};
     DcacheS1Reg s1_q_{};                                        // register
+    // Sideband 64B data buffers for VIPT_DATA_CHECK=1 only (zero traffic when disabled)
+    uint8_t s1s2_store_dbg_cur_[DCACHE_STORE_PORTS][64] = {};
+    uint8_t s1s2_store_dbg_nxt_[DCACHE_STORE_PORTS][64] = {};
+    uint8_t retry_store_dbg_cur_[DCACHE_STORE_PORTS][64] = {};
+    uint8_t retry_store_dbg_nxt_[DCACHE_STORE_PORTS][64] = {};
+    uint8_t retry_issue_dbg_[DCACHE_STORE_PORTS][64] = {};
+    uint8_t pending_write_dbg_[DCACHE_STORE_PORTS][64] = {};
     void stage1();
     void stage2();
     void drive_response();

@@ -81,9 +81,11 @@ public:
   uint64_t series_next = 0, ncycles = 0;
   uint64_t identity_violations = 0;
 
+  inline void add(PmuEvent e, uint64_t n = 1) { total[e] += static_cast<uint16_t>(n); }
   void init_from_env();
   void reset();
   void accumulate();  // add `cur` to the totals, update the time series
+  void finish_cycle();  // direct-accumulation cycle book-keeping (series dump + ncycles)
   void report(uint64_t instructions);  // print the counters and the top-down tree, write the CSV files
   void close();
 

@@ -60,22 +60,8 @@ void Pmu::reset() {
   if (series) { std::fclose(series); series = nullptr; }
 }
 
-void Pmu::accumulate() {
-  for (int e = 0; e < PMU_NUM; e++) total[e] += cur.v[e];
+void Pmu::finish_cycle() {
   ncycles++;
-  // slot identity: every slot of the cycle is in exactly one bucket
-  const uint64_t slots = cur.v[PMU_SLOT_FIRE] + cur.v[PMU_SLOT_KILLED] + cur.v[PMU_SLOT_FE_EMPTY] +
-                         cur.v[PMU_SLOT_BE_ROB_FULL] + cur.v[PMU_SLOT_BE_FLUSH_WAIT] + cur.v[PMU_SLOT_BE_SERIAL] +
-                         cur.v[PMU_SLOT_BE_LDQ_FULL] + cur.v[PMU_SLOT_BE_STQ_FULL] + cur.v[PMU_SLOT_BE_IQ_FULL];
-  if (slots != DECODE_WIDTH) identity_violations++;
-  uint64_t iq_sub = 0;  // the IQ stall split must add up to SLOT_BE_IQ_FULL
-  for (int q = 0; q < IQ_PMU_NUM; q++) iq_sub += cur.v[PMU_SLOT_BE_IQ_SPACE_INT + q] + cur.v[PMU_SLOT_BE_IQ_WIDTH_INT + q];
-  if (iq_sub != cur.v[PMU_SLOT_BE_IQ_FULL]) identity_violations++;
-  // the empty slots: recovery, rename / IDU stall, ICache, ITLB, other, each in exactly one
-  if (cur.v[PMU_SLOT_FE_EMPTY] != cur.v[PMU_SLOT_FE_RECOV_MISPRED] + cur.v[PMU_SLOT_FE_RECOV_FLUSH] + cur.v[PMU_SLOT_REN_NOPREG] +
-                                  cur.v[PMU_SLOT_REN_ROBFULL] + cur.v[PMU_SLOT_IDU_NOBRTAG] + cur.v[PMU_SLOT_FE_ICACHE] +
-                                  cur.v[PMU_SLOT_FE_ITLB] + cur.v[PMU_SLOT_FE_OTHER])
-    identity_violations++;
   if (interval && ncycles >= series_next) {
     if (!series) {
       series = std::fopen((out_prefix + "_series.csv").c_str(), "w");
@@ -95,6 +81,24 @@ void Pmu::accumulate() {
     }
     series_next += interval;
   }
+}
+
+void Pmu::accumulate() {
+  for (int e = 0; e < PMU_NUM; e++) total[e] += cur.v[e];
+  // slot identity: every slot of the cycle is in exactly one bucket
+  const uint64_t slots = cur.v[PMU_SLOT_FIRE] + cur.v[PMU_SLOT_KILLED] + cur.v[PMU_SLOT_FE_EMPTY] +
+                         cur.v[PMU_SLOT_BE_ROB_FULL] + cur.v[PMU_SLOT_BE_FLUSH_WAIT] + cur.v[PMU_SLOT_BE_SERIAL] +
+                         cur.v[PMU_SLOT_BE_LDQ_FULL] + cur.v[PMU_SLOT_BE_STQ_FULL] + cur.v[PMU_SLOT_BE_IQ_FULL];
+  if (slots != DECODE_WIDTH) identity_violations++;
+  uint64_t iq_sub = 0;  // the IQ stall split must add up to SLOT_BE_IQ_FULL
+  for (int q = 0; q < IQ_PMU_NUM; q++) iq_sub += cur.v[PMU_SLOT_BE_IQ_SPACE_INT + q] + cur.v[PMU_SLOT_BE_IQ_WIDTH_INT + q];
+  if (iq_sub != cur.v[PMU_SLOT_BE_IQ_FULL]) identity_violations++;
+  // the empty slots: recovery, rename / IDU stall, ICache, ITLB, other, each in exactly one
+  if (cur.v[PMU_SLOT_FE_EMPTY] != cur.v[PMU_SLOT_FE_RECOV_MISPRED] + cur.v[PMU_SLOT_FE_RECOV_FLUSH] + cur.v[PMU_SLOT_REN_NOPREG] +
+                                  cur.v[PMU_SLOT_REN_ROBFULL] + cur.v[PMU_SLOT_IDU_NOBRTAG] + cur.v[PMU_SLOT_FE_ICACHE] +
+                                  cur.v[PMU_SLOT_FE_ITLB] + cur.v[PMU_SLOT_FE_OTHER])
+    identity_violations++;
+  finish_cycle();
 }
 
 void Pmu::close() {

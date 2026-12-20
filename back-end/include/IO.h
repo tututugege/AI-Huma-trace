@@ -438,7 +438,7 @@ struct StoreReq {
   wire<2> vcolor = 0;      // VIPT VA[13:12] carried from Micro-WCB
   wire<8> wmask = 0;       // 8-bit 8B word-bank dirty mask (from 64-bit byte_mask)
   uint64_t dbg_bmask = 0;  // Shadow data-coherence verifier payload (VIPT_DATA_CHECK=1 only)
-  uint8_t dbg_data[64] = {};
+  const uint8_t *dbg_data = nullptr;
 };
 
 

@@ -221,7 +221,6 @@ private:
     bool is_bypass = false;
     bool stale_drop = false;
     uint8_t beats_done = 0;
-    LineData data{};
     uint8_t waiter_cnt = 0;
     MshrWaiter waiters[kMaxWaiters]{};
   };
@@ -236,7 +235,12 @@ private:
     uint8_t up_id = 0;
     bool is_bypass = false;
     uint64_t strb = ~0ull;
-    LineData data{};
+  };
+
+  struct SnapTpEnt {
+    OpKind kind = OpKind::NONE;
+    uint8_t mshr_slot = 0;
+    uint32_t addr = 0;
   };
 
   struct Slice {
@@ -266,6 +270,8 @@ private:
 
     std::vector<MshrEnt> mshr;
     std::vector<VqdEnt> vqd;
+    std::vector<LineData> mshr_data;
+    std::vector<LineData> vqd_data;
 
     bool tag_wr_busy_q = false;
     bool tag_rd_hold_q = false;
@@ -279,9 +285,11 @@ private:
 
     // Start-of-cycle snapshots for decoupled Steps 2-5 (Wave 1c)
     std::vector<MshrEnt> snap_mshr;
+    std::vector<LineData> snap_mshr_data;
     std::vector<VqdEnt> snap_vqd;
-    std::vector<PipeEnt> snap_tp;
-    std::vector<PipeEnt> snap_dp;
+    std::vector<LineData> snap_vqd_data;
+    std::vector<SnapTpEnt> snap_tp;
+    uint32_t snap_dp_cnt = 0;
     uint32_t snap_rout_cnt = 0;
     uint32_t snap_wr_cnt = 0;
     uint32_t snap_rd_cnt = 0;
@@ -298,6 +306,8 @@ private:
     bool snap_any_mshr_active = false;
     bool snap_any_vqd_active = false;
     bool snap_idle_clean = false;
+    uint16_t snap_mshr_busy_mask = 0;
+    uint16_t snap_vqd_busy_mask = 0;
 
     void reset(uint32_t slice_id, const AXI_L3Config &cfg);
     void capture_snapshot(bool track_data);

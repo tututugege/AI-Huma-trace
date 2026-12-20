@@ -64,6 +64,7 @@ private:
   uint32_t fifo_, accept_cd_, drain_cd_;
   bool drain_mode_;
   std::deque<Resp> resp_;
+  std::vector<uint8_t> wdone_;
   // read side
   std::vector<RdTxn> rd_;
   size_t rr_;

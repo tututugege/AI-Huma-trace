@@ -235,21 +235,20 @@ void Exu::seq() {
     port_slot_valid[p] = false;
     const auto &re = q_.rr_q.iss_entry[p];
     if (!re.valid || (re.spec_mask & cn_mask) || (out.exe2iss.rf_cancel_mask & (1u << p))) continue;
-    Uop iu = re.uop;   // (there is no register file: the operand values are facts of the trace)
-    if (needs_ftq_pc(p, iu)) {
-      const FtqPc r = ftq->ftq_pc(iu->ftq_idx, iu->ftq_offset);
-      iu->pc = r.pc;
-      iu->ftq_pred_taken = r.pred_taken;
-      iu->ftq_next_pc = r.next_pc;
-    } else {
-      iu->pc = 0;
-      iu->ftq_pred_taken = false;
-      iu->ftq_next_pc = 0;
-    }
-    ExuInst uop = iu;
-    if (is_br_killed(uop, (*in.dec_bcast))) continue;
+    if (is_br_killed(re.uop, (*in.dec_bcast))) continue;
     port_slot_valid[p] = true;
-    port_slot[p] = uop;
+    ExuInst &slot = port_slot[p];
+    slot = ExuInst(re.uop);   // (there is no register file: the operand values are facts of the trace)
+    if (needs_ftq_pc(p, slot)) {
+      const FtqPc r = ftq->ftq_pc(slot->ftq_idx, slot->ftq_offset);
+      slot->pc = r.pc;
+      slot->ftq_pred_taken = r.pred_taken;
+      slot->ftq_next_pc = r.next_pc;
+    } else {
+      slot->pc = 0;
+      slot->ftq_pred_taken = false;
+      slot->ftq_next_pc = 0;
+    }
   }
   // Stage 2: ISS -> RR pipeline register (dropping branch-killed grants)
   for (int p = 0; p < ISSUE_WIDTH; p++) {

@@ -35,14 +35,6 @@ struct MSHRReq{
     uint16_t pc_hash = 0; // EXP-058: 12-bit load PC hash -> AXI ARUSER -> LLC Bingo
     uint8_t vcolor = 0;   // VIPT target virtual color VA[13:12]
     bool dirty_evict_seen = false; // Latch if normal dirty eviction matched PA while in 1-cycle pipe_req
-    // Shadow byte-merge payload for VIPT_DATA_CHECK=1 (not hardware timing state)
-    uint8_t dbg_word1 = 0;
-    uint8_t dbg_strb1 = 0;
-    uint64_t dbg_data1 = 0;
-    bool dbg_l2_valid = false;
-    uint8_t dbg_word2 = 0;
-    uint8_t dbg_strb2 = 0;
-    uint64_t dbg_data2 = 0;
 };
 
 struct MSHRFillReq{
@@ -152,7 +144,6 @@ struct PendingWrite {
     wire<8>     wmask    = 0;
     uint32_t    dbg_addr = 0;
     uint64_t    dbg_bmask = 0;
-    uint8_t     dbg_data[64] = {};
 };
 struct FillWrite {
     wire<1>     valid    = false;

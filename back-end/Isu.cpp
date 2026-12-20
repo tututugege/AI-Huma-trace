@@ -46,12 +46,6 @@ void Isu::clear_wake_state() {
   q_.ld_bgt_tog = 0;
 }
 
-extern uint64_t g_dbg_cycle;
-static bool isutr_on() {
-  static long lo = -1, hi = -1; static bool init = false;
-  if (!init) { init = true; if (const char *e = std::getenv("ROBTR")) std::sscanf(e, "%ld:%ld", &lo, &hi); }
-  return lo >= 0 && (long)g_dbg_cycle >= lo && (long)g_dbg_cycle <= hi;
-}
 // One issue queue per GLOBAL_IQ_CONFIG entry (the order matches the IQ enum); each claims its range of physical issue ports.
 void Isu::init() {
   iqs.clear();
@@ -171,7 +165,6 @@ void Isu::enq() {
         if (i != IQ_MEM && u->src2_en && u->src2_preg != 0 && u->src2_preg < PRF_NUM && exu_byp_at_[u->src2_preg] == eb_ep)
           slot.src_byp |= 2u;
       }
-      if (isutr_on() && slot.uop->rob_idx == 14) std::fprintf(stderr, "ISUTR %llu ENQ q=%d op=%d rob=%d src1=%d(en%d busy%d) src2=%d(en%d busy%d) dest=%d\n", (unsigned long long)g_dbg_cycle, i, (int)slot.uop.op, (int)slot.uop->rob_idx, (int)slot.uop->src1_preg, (int)slot.uop->src1_en, (int)slot.uop.src1_busy, (int)slot.uop->src2_preg, (int)slot.uop->src2_en, (int)slot.uop.src2_busy, (int)slot.uop->dest_preg);
       slot.valid = true;
     }
     q.in.enq_n = enq_n;
@@ -281,7 +274,6 @@ void Isu::issue() {
     for (int p = q.port_lo; p < q.port_hi; p++) {
       const auto &grant = q.out.issue_grants[p];
       if (!grant.valid) continue;
-      if (isutr_on() && grant.uop->rob_idx == 14) std::fprintf(stderr, "ISUTR %llu GRANT port=%d op=%d rob=%d\n", (unsigned long long)g_dbg_cycle, p, (int)grant.uop.op, (int)grant.uop->rob_idx);
       { static const bool tr = std::getenv("ISSUE_TRACE") != nullptr;   // ISSUE_TRACE=1 (+ FPR_DUMP window): every grant (queue, port, rob, pc, op) and every woken physical register
         if (tr && trace_win::ok()) std::fprintf(stderr, "[GR] cyc=%lld q=%d port=%d rob=%d pc=%llx op=%d dest=p%d src1=p%d/%d src2=p%d/%d\n", (long long)sim_time, qi, p, (int)grant.uop->rob_idx, (unsigned long long)grant.uop->pc, (int)grant.uop.op,
                                              (int)grant.uop->dest_preg, (int)grant.uop->src1_preg, (int)grant.uop.src1_busy, (int)grant.uop->src2_preg, (int)grant.uop.src2_busy); }

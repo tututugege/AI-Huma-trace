@@ -100,12 +100,11 @@ void SimDDR::retire_writes() {
 
 // DRAM time follows SimDDR::seq() ticks; also called for the ticks the simulator skips while the AXI subsystem is quiescent
 void SimDDR::ds3_advance(uint32_t n) {
-  std::vector<uint8_t> wdone;
   for (uint32_t i = 0; i < n; i++) {
     ds3_->d.tick();
-    wdone.clear();
-    ds3_->d.pump(wdone);
-    for (uint8_t id : wdone) resp_.push_back({id, 0});
+    wdone_.clear();
+    ds3_->d.pump(wdone_);
+    for (uint8_t id : wdone_) resp_.push_back({id, 0});
   }
 }
 

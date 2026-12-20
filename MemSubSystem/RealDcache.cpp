@@ -107,6 +107,7 @@ void RealDcache::init() {
 void RealDcache::stage1() {
     const Regs &q = q_;
     d.bank_retry = q.bank_retry;
+    if (g_vipt_dc.enabled) std::memcpy(retry_store_dbg_nxt_, retry_store_dbg_cur_, sizeof(retry_store_dbg_nxt_));
 
     auto line_id = [](uint32_t addr) -> uint32_t {
         return addr >> DCACHE_OFFSET_BITS;
@@ -450,7 +451,7 @@ void RealDcache::stage1() {
                           : (use_pending_retry ? pending_retry.dbg_bmask : new_retry.dbg_bmask);
         const uint8_t *req_dbg_data =
             lsu_req.valid ? lsu_req.dbg_data
-                          : (use_pending_retry ? pending_retry.dbg_data : new_retry.dbg_data);
+                          : (use_pending_retry ? retry_store_dbg_cur_[i] : retry_issue_dbg_[i]);
         S1S2Reg::StoreSlot &slot = d.s1s2.stores[i];
         int idx       = LSU_LDU_COUNT + i;
         if (use_pending_retry) {
@@ -460,6 +461,8 @@ void RealDcache::stage1() {
             Assert(!d.bank_retry.stores[i].valid &&
                    "DCache store bank retry latch overflow");
             d.bank_retry.stores[i] = new_retry;
+            if (g_vipt_dc.enabled && new_retry.dbg_bmask)
+                std::memcpy(retry_store_dbg_nxt_[i], retry_issue_dbg_[i], 64);
         }
         if(!req_valid){
             slot.valid = false;
@@ -481,7 +484,8 @@ void RealDcache::stage1() {
             slot.vcolor   = req_vcolor;
             slot.wmask    = req_wmask;
             slot.dbg_bmask = req_dbg_bmask;
-            if (req_dbg_bmask) std::memcpy(slot.dbg_data, req_dbg_data, 64);
+            if (g_vipt_dc.enabled && req_dbg_bmask && req_dbg_data)
+                std::memcpy(s1s2_store_dbg_nxt_[i], req_dbg_data, 64);
             slot.replayed = !bank_granted;
             slot.bank_conflict = !bank_granted;
             slot.perf_replay = use_hidden_retry ? true : lsu_req.replay;
@@ -579,15 +583,17 @@ void RealDcache::stage1() {
                 d.swb[free_slot] = SwbEntry{true, sidx, way, wmask};
                 target_k = free_slot;
             }
-            g_vipt_dc.on_swb_enqueue(target_k, sidx, way,
-                                     pending_writes_[i].dbg_bmask, pending_writes_[i].dbg_data);
+            if (g_vipt_dc.enabled) {
+                g_vipt_dc.on_swb_enqueue(target_k, sidx, way,
+                                         pending_writes_[i].dbg_bmask, pending_write_dbg_[i]);
+            }
         }
-    } else {
+    } else if (g_vipt_dc.enabled) {
         for (int i = 0; i < DCACHE_STORE_PORTS; ++i) {
             if (!pending_writes_[i].valid) continue;
             g_vipt_dc.on_l1_direct_write(static_cast<uint16_t>(pending_writes_[i].set_idx),
                                          static_cast<uint8_t>(pending_writes_[i].way_idx),
-                                         pending_writes_[i].dbg_bmask, pending_writes_[i].dbg_data);
+                                         pending_writes_[i].dbg_bmask, pending_write_dbg_[i]);
         }
     }
 
@@ -1102,7 +1108,7 @@ void RealDcache::stage2() {
                 bank_retry_issue_wires.stores[i].vcolor = slot.vcolor;
                 bank_retry_issue_wires.stores[i].wmask = slot.wmask;
                 bank_retry_issue_wires.stores[i].dbg_bmask = slot.dbg_bmask;
-                if (slot.dbg_bmask) std::memcpy(bank_retry_issue_wires.stores[i].dbg_data, slot.dbg_data, 64);
+                if (g_vipt_dc.enabled && slot.dbg_bmask) std::memcpy(retry_issue_dbg_[i], s1s2_store_dbg_cur_[i], 64);
 
                 continue;
             }
@@ -1128,8 +1134,10 @@ void RealDcache::stage2() {
             } else {
                 fill_req_merge_wires[i].valid = true;
             }
-            g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, slot.dbg_data);
-            g_vipt_dc.on_fill_req_merge(fill_req_already_in_s2 && fill_write_.valid, slot.dbg_bmask, slot.dbg_data);
+            if (g_vipt_dc.enabled) {
+                g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                g_vipt_dc.on_fill_req_merge(fill_req_already_in_s2 && fill_write_.valid, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+            }
 
             resp.valid  = true;
             resp.replay = ReplayType::HIT;
@@ -1162,8 +1170,10 @@ void RealDcache::stage2() {
                 pending_writes_[i].wmask = slot.wmask;
                 pending_writes_[i].dbg_addr = slot.addr;
                 pending_writes_[i].dbg_bmask = slot.dbg_bmask;
-                if (slot.dbg_bmask) std::memcpy(pending_writes_[i].dbg_data, slot.dbg_data, 64);
-                g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, slot.dbg_data);
+                if (g_vipt_dc.enabled) {
+                    if (slot.dbg_bmask) std::memcpy(pending_write_dbg_[i], s1s2_store_dbg_cur_[i], 64);
+                    g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                }
                 lru_updates_[LSU_LDU_COUNT + i] = {true, f.set_idx, hit_way};
             }
         }
@@ -1171,8 +1181,10 @@ void RealDcache::stage2() {
             const bool st_wb_mrg = !in.mshr2dcache->find_resp[iidx].valid && in.wb2dcache->merge_resp[i].valid;
             const bool st_wb_busy = !in.mshr2dcache->find_resp[iidx].valid && in.wb2dcache->merge_resp[i].busy;
             if (st_wb_mrg) {
-                g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, slot.dbg_data);
-                g_vipt_dc.on_store_wb_merge(slot.addr, slot.dbg_bmask, slot.dbg_data);
+                if (g_vipt_dc.enabled) {
+                    g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                    g_vipt_dc.on_store_wb_merge(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                }
                 resp.valid = true;
                 resp.replay = ReplayType::HIT;
                 resp.req_id = slot.req_id;
@@ -1185,8 +1197,10 @@ void RealDcache::stage2() {
             }
             else if(in.mshr2dcache->find_resp[iidx].valid){
                 out.dcache2mshr->mshr_req[iidx] = MSHRReq{.valid = true, .addr = slot.addr, .is_store = true, .lsu_origin = l1d_perf_is_lsu_req(slot.req_id), .vcolor = static_cast<uint8_t>(slot.vcolor)};
-                g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, slot.dbg_data);
-                g_vipt_dc.on_mshr_req_store(iidx, slot.dbg_bmask, slot.dbg_data);
+                if (g_vipt_dc.enabled) {
+                    g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                    g_vipt_dc.on_mshr_req_store(iidx, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                }
                 resp.valid = true;
                 resp.replay = ReplayType::HIT;
                 resp.req_id = slot.req_id;
@@ -1200,8 +1214,10 @@ void RealDcache::stage2() {
                 }
                 else {
                     out.dcache2mshr->mshr_req[iidx] = MSHRReq{.valid = true, .addr = slot.addr, .is_store = true, .lsu_origin = l1d_perf_is_lsu_req(slot.req_id), .vcolor = static_cast<uint8_t>(slot.vcolor)};
-                    g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, slot.dbg_data);
-                    g_vipt_dc.on_mshr_req_store(iidx, slot.dbg_bmask, slot.dbg_data);
+                    if (g_vipt_dc.enabled) {
+                        g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                        g_vipt_dc.on_mshr_req_store(iidx, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                    }
 
                     resp.valid = true;
                     resp.replay = ReplayType::HIT;
@@ -1261,6 +1277,10 @@ void RealDcache::stage2() {
 void RealDcache::seq() {
     // 1. Advance pipeline register.
     q_ = d;
+    if (g_vipt_dc.enabled) {
+        std::memcpy(s1s2_store_dbg_cur_, s1s2_store_dbg_nxt_, sizeof(s1s2_store_dbg_cur_));
+        std::memcpy(retry_store_dbg_cur_, retry_store_dbg_nxt_, sizeof(retry_store_dbg_cur_));
+    }
     switch (pf_probe_outcome_) {   // EXP-048 diagnostics
     case 1: g_pf_stats.pr_alloc++; break;
     case 2: g_pf_stats.pr_present++; break;

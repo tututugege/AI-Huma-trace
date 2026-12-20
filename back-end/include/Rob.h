@@ -31,6 +31,7 @@ public:
   void seq();
   // PMU (EXP-013): the oldest incomplete instruction of the head line (the one that blocks commit), if any
   bool pmu_head_incomplete(Uop &out, int &occupied_entries) const;
+  const Uop *pmu_head_incomplete_ptr(int &occupied_entries) const;
 
   RobBroadcastIO bc_prev_;   // the broadcast of the previous cycle (CFG_FLUSH_REG)
   struct PendFlush { bool v = false, fence_i = false, itlb = false, interrupt = false; uint64_t pc = 0; int64_t committing = -1; } pend_, pend_nxt_;   // the front-end redirect, delivered one cycle later

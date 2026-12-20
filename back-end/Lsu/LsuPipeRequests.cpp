@@ -266,7 +266,7 @@ void RealLsu::wcb_drain(bool drain_issued[LSU_WCB_ENTRIES]) {
   p.wmask = wm;
   if (g_vipt_dc.enabled) {
     p.dbg_bmask = e.byte_mask;
-    std::memcpy(p.dbg_data, wcb_dbg_cur_[pick], 64);
+    p.dbg_data = wcb_dbg_cur_[pick];
   }
   pnxt.wcb[pick].st = WCB_INFLIGHT;
   drain_issued[pick] = true;

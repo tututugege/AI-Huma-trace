@@ -81,8 +81,8 @@ public:
   void init();
   void comb_alloc();
   void seq();
-  // PMU (EXP-013): classify this cycle's DECODE_WIDTH dispatch slots into the event vector (read-only, after comb_dispatch)
-  void pmu_slots(struct PmuVec &ev, bool recovering, bool recovering_by_flush, int &be_slots) const;
+  // PMU (EXP-013): classify this cycle's DECODE_WIDTH dispatch slots directly into Pmu totals (read-only, after comb_dispatch)
+  void pmu_slots(class Pmu &pmu, bool recovering, bool recovering_by_flush, int &be_slots) const;
 
 private:
   Regs q_;
