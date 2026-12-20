@@ -606,13 +606,25 @@ class BertiHw {
     }
   }
 
-  void start_gen(const TrnEv &a) {
+  // Peek current tournament winner without mutating gen state (matches dcache_pf_berti_gen.sv tournament)
+  struct GenPeek {
+    bool v = false;
+    bool same_page = false;
+    bool llc = false;
+    int best_m = 0;
+    uint32_t sp_line = 0;
+    uint8_t vcolor = 0;
+    uint64_t xp_va = 0;
+  };
+  GenPeek gen_best;   // W4-4: 1-cycle registered output buffer between u_gen tournament and dcache_pf arb/xq
+
+  bool start_gen(const TrnEv &a) {
     int e = -1;
     for (int i = 0; i < DPCS; i++) if (tab[i].v && tab[i].pc == a.pc) { e = i; break; }
-    if (e < 0) return;
+    if (e < 0) return false;
     uint16_t mask = 0;
     for (int m = 0; m < DDELTAS; m++) if (tab[e].dl[m].v && tab[e].dl[m].st != 0) mask |= uint16_t(1u << m);
-    if (!mask) return;
+    if (!mask) return false;
     gen.mask = mask;
     for (int m = 0; m < DDELTAS; m++) {
       gen.d[m] = tab[e].dl[m].d;
@@ -623,18 +635,10 @@ class BertiHw {
     gen.pline = a.pline;
     gen.vaneg = a.vaneg;
     gen.left = DEG;
+    gen_best = GenPeek{};
+    return true;
   }
 
-  // Peek current tournament winner without mutating gen state (matches dcache_pf_berti_gen.sv combinational output)
-  struct GenPeek {
-    bool v = false;
-    bool same_page = false;
-    bool llc = false;
-    int best_m = 0;
-    uint32_t sp_line = 0;
-    uint8_t vcolor = 0;
-    uint64_t xp_va = 0;
-  };
   GenPeek peek_gen() const {
     GenPeek r;
     if (gen.left == 0 || gen.mask == 0) return r;
@@ -659,6 +663,18 @@ class BertiHw {
   void ack_gen(int best_m) {
     gen.mask &= uint16_t(~(1u << best_m));
     gen.left--;
+  }
+  void step_gen_reg(bool trig_go, bool gen_ack) {
+    if (trig_go) return;
+    if (!gen_best.v || gen_ack) {
+      GenPeek nxt = peek_gen();
+      if (nxt.v) {
+        gen_best = nxt;
+        ack_gen(nxt.best_m);
+      } else {
+        gen_best = GenPeek{};
+      }
+    }
   }
 };
 
@@ -1233,16 +1249,23 @@ class DataPrefetcher {
     // 2. Push previous cycle's registered L1 candidate to reqq; arbitrate 3 channels (L1 reqq, L2 ext_pf, xq)
     if (push_r_v_) push_candidate(push_r_line_, /*llc=*/false, push_r_vcolor_);
 
-    const bool xa_pop = (g_pf_xans_n > 0);
-    const PfXAns xa_head = xa_pop ? g_pf_xans[0] : PfXAns{};
-    if (xa_pop) {
-      for (int i = 1; i < g_pf_xans_n; i++) g_pf_xans[i - 1] = g_pf_xans[i];
-      g_pf_xans_n--;
+    // W4-4: 1-cycle registered pf_xans input buffer (xans_r_) -> xa_q_ (matches dcache_pf xans_r_*_q)
+    for (int q = 0; q < xans_r_n_; q++) {
+      if (xa_cnt_ < 8) xa_q_[xa_cnt_++] = xans_r_[q];
     }
+    const bool xa_pop = (xa_cnt_ > 0);
+    const PfXAns xa_head = xa_pop ? xa_q_[0] : PfXAns{};
+    if (xa_pop) {
+      for (int i = 1; i < xa_cnt_; i++) xa_q_[i - 1] = xa_q_[i];
+      xa_cnt_--;
+    }
+    xans_r_n_ = 0;
+    for (int q = 0; q < g_pf_xans_n && xans_r_n_ < 4; q++) xans_r_[xans_r_n_++] = g_pf_xans[q];
+    g_pf_xans_n = 0;
 
     const TimelyStrideHw::StreamPeek ts_l1 = tstride_.peek_l1();
     const TimelyStrideHw::StreamPeek ts_l2 = tstride_.peek_l2();
-    const BertiHw::GenPeek gp = bertihw_.peek_gen();
+    const BertiHw::GenPeek gp = bertihw_.gen_best;
 
     // Channel A: L1 reqq (priority: xans[!llc] > ts_l1[sp] > gen[sp & !llc])
     bool next_push_v = false;
@@ -1293,7 +1316,6 @@ class DataPrefetcher {
     const bool ts_l1_ack = ts_l1_sp_win || ts_l1_xp_win;
     const bool ts_l2_ack = ts_l2_sp_win || ts_l2_xp_win || ts_l2_xp_drop;
     const bool gen_ack   = gen_l1_sp_win || gen_l2_sp_win || gen_xp_win;
-    if (gen_ack) bertihw_.ack_gen(gp.best_m);
 
     push_r_v_ = next_push_v; push_r_line_ = next_push_line; push_r_llc_ = false; push_r_vcolor_ = next_push_vcolor;
     ext_pf_r_v_ = next_ext_v; ext_pf_r_line_ = next_ext_line;
@@ -1340,6 +1362,7 @@ class DataPrefetcher {
     // 4. Pop 1 training event from trnq -> hist + tab trigger + tstride 3-stage step
     int pfl_rd_idx = -1;
     BertiHw::TrnEv trn_ev{};
+    bool trig_go = false;
     const bool trn_pop = (bertihw_.trnq_n > 0);
     if (trn_pop) {
       trn_ev = bertihw_.trnq[0];
@@ -1363,8 +1386,9 @@ class DataPrefetcher {
         }
       }
       bertihw_.record(trn_ev.pc, trn_ev.vline);
-      bertihw_.start_gen(trn_ev);
+      trig_go = bertihw_.start_gen(trn_ev);
     }
+    bertihw_.step_gen_reg(trig_go, gen_ack);
 
     // Step TimelyStrideHw (uses registered lat_fb_q_ from previous cycle)
     tstride_.step(bertihw_.cyc, trn_pop, trn_ev.pc, trn_ev.vline, trn_ev.pline, trn_ev.vaneg,
@@ -1587,6 +1611,10 @@ class DataPrefetcher {
   uint32_t push_r_line_ = 0;
   bool push_r_llc_ = false;
   uint8_t push_r_vcolor_ = 0;
+  PfXAns xa_q_[8] = {};
+  int xa_cnt_ = 0;
+  PfXAns xans_r_[4] = {};
+  int xans_r_n_ = 0;
   uint32_t brf_[256] = {};   // recently pushed lines + 1 (0 = empty)
   int brf_n_ = 0, brf_ptr_ = 0;
   uint64_t st_rfilt_ = 0;
