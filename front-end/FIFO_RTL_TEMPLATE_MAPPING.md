@@ -1,8 +1,10 @@
 # Front-end FIFO RTL Template Mapping
 
-> **Historical (structure before 2026-11-16).** The front end is now `FrontCore` (front-end/front_core.h) with the FIFO classes in
-> front-end/fifo/front_fifo.h and `ICacheTop`; module form, contracts and generated schedules: docs/SCHEDULING.md.
-> Kept because rtl/docs link here.
+> **Historical (structure before 2026-11-16).** The front end is now `FrontCore` (`front-end/front_core.h`) with a **single**
+> `FrontFifo<InstFifo>` (`front-end/fifo/front_fifo.h`, `INSTRUCTION_FIFO_SIZE=16`, mapped to `rtl/rtl/frontend/inst_fifo.sv`).
+> `fetch_address_FIFO` and `front2back_FIFO` no longer exist; `PTAB` lives inside `BpuPipe` (`PQ=64` checkpoints), and `FTQ`
+> is `FtqIbuf` (`FTQ_SIZE=64`). Current module form, contracts and generated schedules: [../docs/SCHEDULING.md](../docs/SCHEDULING.md).
+> The sections below describe the superseded 4-FIFO layout for historical reference only.
 
 适用范围：`front-end/fifo/`
 

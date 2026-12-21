@@ -1,5 +1,7 @@
 # AXI Interconnect Kit Interface Specification
 
+> **trace-model copy (2026-12-21):** Active memory hierarchy on `main` uses `AXI_L2.cpp` + `AXI_L3.cpp` (EXP-076); `AXI_Interconnect.cpp` / `AXI_LLC.cpp` are unlinked legacy files, and `AXI_SUBMODULE_MODE` / `AXI_SUBMODULE_OFFSET` / `mode=0/2` runtime controls were removed. Section 1.6 below is historical.
+
 This document lists:
 
 1. Interconnect upstream interfaces

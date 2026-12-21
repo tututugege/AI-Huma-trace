@@ -1,6 +1,6 @@
 # AXI Interconnect Kit（中文说明）
 
-> **trace-model 副本（2026-11-15）：** 运行时 submodule 控制（`mode` 0 / 2、LLC 映射窗口、切换模式时的 flush 重配置、`AXI_SUBMODULE_MODE` / `AXI_SUBMODULE_OFFSET`）和多拍分频已从本副本删除，LLC 固定为模式 1；下文相关描述仅作历史。
+> **trace-model 副本（2026-12-21，`trace-model @ 8d9fbae`）：** 自 EXP-076 起，`trace-model/Makefile` 仅编译 **`axi_interconnect/AXI_L2.cpp`**（1 MiB 8 路 4-bank 1RW）与 **`axi_interconnect/AXI_L3.cpp`**（16 MiB 16 路 4-slice 1RW），不再链接 `AXI_Interconnect.cpp` 或 `AXI_LLC.cpp`（遗留源码）。运行时 submodule 控制（`mode` 0 / 2、LLC 映射窗口、切换模式时的 flush 重配置、`AXI_SUBMODULE_MODE` / `AXI_SUBMODULE_OFFSET`）和多拍分频已删除；`CMakeLists.txt`、`AXI_Router_AXI4.cpp`、`*_test.cpp` 与 `demos/` 不在本副本中；`SimDDR` 后端已接入 **DRAMsim3**（`sim_ddr/include/SimDDR_DS3.h`）。下文仅作上游 kit 历史参考。
 
 这是从原模拟器中抽离出的独立 AXI4 内存子系统。
 
@@ -71,7 +71,7 @@
 
 `AXI_LLC` 位于 AXI4 interconnect 之后，建模共享统一缓存。
 
-kit 自身的默认配置（trace-model 在 `include/config.h` 里覆盖：`CONFIG_AXI_LLC_SIZE_BYTES` 4 MiB、16 路、8 个 MSHR、lookup 3；DDR 用 SimDDR 后面的 DRAMsim3，见 `sim_ddr/include/SimDDR_DS3.h`）：
+kit 自身的默认配置（`trace-model/include/config.h` 兼容宏为 `CONFIG_AXI_LLC_SIZE_BYTES` 4 MiB、16 路、`CONFIG_AXI_LLC_MSHR_NUM` 16、lookup 3，运行时实际使用 `AXI_L2`/`AXI_L3`；DDR 用 SimDDR 后面的 DRAMsim3，见 `sim_ddr/include/SimDDR_DS3.h`）：
 
 - `8MB`
 - `64B` cache line

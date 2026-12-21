@@ -1,5 +1,7 @@
 # AXI_LLC 详细设计说明（中文）
 
+> **trace-model 副本（2026-12-21）：** 自 EXP-076 起，`trace-model/Makefile` 仅编译 **`AXI_L2.cpp`**（1 MiB 8 路 4-bank 1RW）与 **`AXI_L3.cpp`**（16 MiB 16 路 4-slice 1RW）；本文描述的 `AXI_LLC`（及 `AXI_Router_AXI4`、`mode=0/2`）已不再链接，仅作历史参考。
+
 本文档描述 `axi-interconnect-kit` 当前 AXI4-only 版本中的 `AXI_LLC` 设计与语义边界。
 
 ## 1. 术语约定
@@ -57,7 +59,7 @@ upstream read/write masters
 
 ### 3.1 地址与容量
 
-当前默认配置（kit 自身的默认；trace-model 的 `include/config.h` 把容量覆盖为 4 MiB）：
+当前默认配置（kit 自身的默认；`trace-model/include/config.h` 兼容宏为 4 MiB / 16 路 / 16 MSHR / lookup 3）：
 
 - capacity: `8MB`
 - line size: `64B`

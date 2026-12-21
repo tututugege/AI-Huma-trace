@@ -1,7 +1,7 @@
 # trace-model
 
 AI-Huma 项目(function-model + trace-model + rtl)的时序模型与架构探索平台。
-它是 cycle-accurate、RTL 风格的乱序 RISC-V core 模型（`rv64gc` + `Sv39`，8 宽译码/提交、256 项 ROB / 256 项 INT PRF、块级取指(同页跨行 2-Fetch)、单套 3-block ahead FTB + ExBlockTage + ITT 的 BPU、分级 LSU + 512 项 Store Sets + L1 推测唤醒、统一 L2 TLB/PWC、三级全真 1RW Cache 层次：64 KiB 8-bank L1D + Berti / 1 MiB 4-bank L2 + BOP+Bingo / 16 MiB 4-slice SRRIP L3 + Stream PF、DRAMsim3 DDR4-3200）。想法先在这里测量（周期、IPC、SPEC06 386 点、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。
+它是 cycle-accurate、RTL 风格的乱序 RISC-V core 模型（`rv64gc` + `Sv39` + `Zicond`，8 宽译码/提交、256 项 ROB / 256 项 INT PRF（`4B×4R`）、`DISBUF=16`、稀疏 `REN_CKPT=4`、块级取指（同页跨行 2-Fetch）、Smart-uFTB（`32×8w` Compact 2-Slot）+ 4-Bank `2048×4w` 主 FTB + `AFTB-4K`（`512×8w`）3-block ahead FTB + ExBlockTage + ITT + 统一 S3（`BackTAGE 4t` + `Compact SC` + `LoopPredHw`）、分级 LSU（`64 ldmeta` / `24 RQ` / `64 RawQ` / `64 STQ`）+ `4×64B` Micro-WCB + 512 项 Store Sets + L1 推测唤醒、统一 `2048` 项 L2 STLB（`4w`, `8 SP`, `32 PWC`）、三级全真 1RW Cache 层次：64 KiB 16-bank L1D（1 store port, `SWB=4`）+ Timely-Berti / 1 MiB 4-bank L2 + BOP+Bingo / 16 MiB 4-slice SRRIP L3 + Stream PF（32 项）、DRAMsim3 DDR4-3200）。想法先在这里测量（周期、IPC、SPEC06 386 点、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。
 
 模型不计算值。分支方向/目标、地址、store 数据和 CSR 写数据来自 trace bridge(`bridge/TraceBridge.*`)提供的 fact;
 bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(同级的 `function-model` 仓库,编成 `librefcpu`;
@@ -51,27 +51,28 @@ ISA：`rv64gc`（`XLEN=64`、`FP=1`、`RVC=1` 默认开启，与 RTL 一致）�
 | [docs/STYLE.md](docs/STYLE.md) | 代码风格的完整规则 |
 | [docs/ENV_VARS.md](docs/ENV_VARS.md) | 运行期环境变量及默认值：运行与 RTL 对照、设计空间参数、调试打印三类（默认配置 = RTL 配置，与 RTL 比周期不需要任何环境变量） |
 | [docs/archive/LSU_PIPE.md](docs/archive/LSU_PIPE.md), [docs/archive/LSU_PIPE_IPC.md](docs/archive/LSU_PIPE_IPC.md) | 分级 LSU 的早期规格与 IPC 研究（历史，已归档；现状以代码和 `rtl/docs/modules/lsu.md` 为准） |
-| [front-end/](front-end/), [axi-interconnect-kit/](axi-interconnect-kit/) | 前端编码规范，vendored 的 AXI/LLC/DDR kit |
+| [front-end/](front-end/), [axi-interconnect-kit/](axi-interconnect-kit/) | 前端历史编码规范，vendored 的 AXI/L2/L3/DDR kit（现行编译 `AXI_L2.cpp`/`AXI_L3.cpp`） |
 
 ## 构建
 
 需要 C++20 编译器、zlib,以及与本仓库同级的 `function-model` 仓库(`function-model` 符号链接)。DRAMsim3 是 git
 submodule `third_party/DRAMsim3`(`git submodule update --init third_party/DRAMsim3`);Makefile 把它编进
-`build_dramsim3/libdramsim3.a`(固定延迟的旧 SimDDR 已删除)。
+`build_dramsim3/libdramsim3.a`(`LTO=1` 时为 `build_dramsim3_lto/libdramsim3.a`;固定延迟的旧 SimDDR 已删除)。
 
 rv64(main 上唯一的配置;rv32 在分支 `rv32-legacy`):
 
 ```bash
 gmake -j4 LDFLAGS="-lz"                               # build/simulator;第一次会先构建 function-model(见下)
+gmake LTO=1 -j4 LDFLAGS="-lz"                         # 开启 ThinLTO / LTO auto（集群 SPEC06 发布构建推荐，约 +6% 提速）
 ```
 
-function-model(`librefcpu`)由 Makefile 自己构建:取 `../function-model` 仓库里固定的版本 `FM_REV`(`git archive`,与那个 checkout
+function-model(`librefcpu`)由 Makefile 自己构建:取 `../function-model` 仓库里固定的版本 `FM_REV`(当前 `18982de`, `git archive`,与那个 checkout
 当前在哪个分支无关),用本次构建相同的 `XLEN` / `RVC`(FP=1)编进 `$(BUILD_DIR)/fm-<rev>-x<XLEN>c<RVC>/`。所以不会再链到一份旧的、
 配置不同的共享库(2026-11-19 之前常见的错误:门禁大面积失败或周期悄悄不对)。模型需要更新的 function-model 时,有意识地改 `FM_REV`
 (rtl 的 `scripts/env.sh` 里同名变量一起改)。`REFCPU_LIB` / `REFCPU_INC` 仍可显式指定(服务器上的静态构建),这时由使用者保证配置一致。
 
 改过编译选项后用干净的 `BUILD_DIR`。配置宏(`CFG_*`,见 `include/config.h`)用
-`gmake EXTRA_CXXFLAGS="-DCFG_...=..." BUILD_DIR=build_x` 覆盖。核频:`gmake CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。其它 Makefile 变量:`DEBUG=1`(调试构建)、`FM_GIT` / `FM_REV`(function-model 的来源与固定版本)、`SOFTFLOAT_LIB`、`DS3_DIR` / `DS3_LIB`(用别处构建好的 DRAMsim3)。
+`gmake EXTRA_CXXFLAGS="-DCFG_...=..." BUILD_DIR=build_x` 覆盖。核频:`gmake CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。其它 Makefile 变量:`DEBUG=1`(调试构建)、`LTO=1`(链接时优化)、`FM_GIT` / `FM_REV`(function-model 的来源与固定版本)、`SOFTFLOAT_LIB`、`DS3_DIR` / `DS3_LIB`(用别处构建好的 DRAMsim3)。
 
 ## 运行
 

@@ -7,7 +7,7 @@
 `SimCpu::cycle()`（SimCpu.cpp）分三段：
 
 1. **拍头**：I-cache 端口寄存器（`icache_port_regs_seq`）、周期计数。
-2. **comb 阶段**：`// BEGIN GENERATED ... // END GENERATED` 之间的 约 40 行，每行是一个模块的一个 comb 阶段（`back.rob->comb_commit()`、`front.core->icache.comb_fetch()`……）。这一段由 `scripts/comb/gen_top_order.py` 从各模块的契约生成，**不要手改**。前端的 `FrontCore::comb()` 也是同样生成的。随后是 `back.pmu_sample()`。
+2. **comb 阶段**：`// BEGIN GENERATED ... // END GENERATED` 之间的 **43** 行（22 个模块、43 个阶段；`comb_graph.py` 另计 `cycle:glue` 共 44 个），每行是一个模块的一个 comb 阶段（`back.rename->comb_rename()`、`back.rob->comb_commit()`、`front.core->icache.comb_fetch()`……）。这一段由 `scripts/comb/gen_top_order.py` 从各模块的契约生成，**不要手改**。前端的 `FrontCore::comb()`（9 个阶段）也是同样生成的。随后是 `back.pmu_sample()`。
 3. **时钟沿**：各 top 的 `seq()`（`front.seq_core`、`b2f`、`f2b`、`back`、`csr`、`mem_subsystem`、`axi`）。
 
 comb 阶段只算本拍的输出和线信号；寄存器在 seq 里更新（写法见 README 的"建模方式"和"代码风格"两节）。
@@ -83,7 +83,7 @@ python3 scripts/comb/gen_top_order.py --write  # 写回 SimCpu.cpp / front_top.c
 | CSR 文件 `csr_state()`（SimCpu::csr） | 只有 `csr.seq()`（时钟沿）和检查点恢复 | comb 里任何时候读都是本拍开头的值 |
 | uop 池 `uop_pool[id]` | 静态字段：译码、Rename、Dispatch 各写一次，只写有效槽 | 写在前面的流水级，读在后面的流水级；id 0 是公用空条目，写它会在退出时报错 |
 | trace bridge（`tbhook::*`） | ROB 提交 / flush、mispredict；各处查事实 | `TB_ORDER` 声明先后 |
-| `msd::taint`（LSU_MS_DATA 旧值表） | LSU 写回、Rename 分配、LSU 的 flush 处理 | 写回和读者（EXU）之间的先后按 RTL 的一拍延迟建模（`release` 的 `until`） |
+| `msd::taint`（MsData 旧值表） | LSU 写回、Rename 分配、LSU 的 flush 处理 | 写回和读者（EXU）之间的先后按 RTL 的一拍延迟建模（`release` 的 `until`） |
 | 设备寄存器 `IoBacking`（`io_read / io_write`） | 加载器、外设模型、AXI 的 MMIO 路径和 UART | 运行中由外设模型（`PeripheralAxi` / `PeripheralModel`）和 AXI 互连的旧 MMIO 路径读写；两者之间的先后**没有**被工具检查，改这两处时要人工确认 |
 | PMU 事件总线 `g_pmu_*` | 各模块置位 | 只有拍末的 `pmu_sample` 读 |
 | 模块直接读别的模块的寄存器（指针成员：`Rob::ftq`、`FrontControl::bpu_pipe`、`Exu::ftq`） | 被读模块的 seq | 读的是寄存器；BPU 的 `State` 在 `comb_front` 里原地写，`decide()` 在同一拍更早（`ctrl.control`）读，这一先后由契约保证（`ctrl.control` 产出 `pipe_dec` 给 `comb_front`） |

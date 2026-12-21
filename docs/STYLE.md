@@ -42,7 +42,7 @@ schedule: [SCHEDULING.md](SCHEDULING.md); the modelling approach in short: the R
   write-back busy tables; the LSU's memory-dependence predictor; the D-cache arrays: DcacheArrays in RealDcache).
   Exceptions (each listed with its ordering argument in SCHEDULING.md section 5): the CSR file (`SimCpu::csr`, read
   through `csr_state()`, written only at the edge), the uop pool (`uop_pool[]`, back-end/UopPool.cpp: the in-flight uops' write-once fields), the
-  device registers (`IoBacking`), LSU_MS_DATA's taint table (`msd::taint`), the cycle counter `sim_time`, PMU event buses
+  device registers (`IoBacking`), MsData's taint table (`msd::taint`), the cycle counter `sim_time`, PMU event buses
   (`g_pmu_*`). A uop travels as an id plus its per-copy bits; its static fields are read from the pool (`u->field`).
 * The run and RTL-comparison environment variables are read in one place, `sim_env()` (include/env.h); design-space
   parameters and debug prints are read where they are used. docs/ENV_VARS.md lists all of them.

@@ -1,6 +1,6 @@
 # AXI Interconnect Kit
 
-> **trace-model copy (2026-11-15):** the runtime submodule controls (`mode` 0 / 2, the mapped LLC window, the flush-and-reconfigure handshake, `AXI_SUBMODULE_MODE` / `AXI_SUBMODULE_OFFSET`) and the multi-tick divider were deleted from this vendored copy; the LLC always runs in mode 1. The sections below that describe them are history.
+> **trace-model copy (2026-12-21, `trace-model @ 8d9fbae`):** Since EXP-076, `trace-model/Makefile` compiles **`axi_interconnect/AXI_L2.cpp`** (1 MiB 8-way 4-bank 1RW) and **`axi_interconnect/AXI_L3.cpp`** (16 MiB 16-way 4-slice 1RW), NOT `AXI_Interconnect.cpp` or `AXI_LLC.cpp` (both remain unlinked legacy files). The runtime submodule controls (`mode` 0 / 2, mapped LLC window, flush-and-reconfigure handshake, `AXI_SUBMODULE_MODE` / `AXI_SUBMODULE_OFFSET`) and the multi-tick divider were removed; `CMakeLists.txt`, `AXI_Router_AXI4.cpp`, `*_test.cpp`, and `demos/` are not present in this vendored copy; `SimDDR` uses **DRAMsim3** (`sim_ddr/include/SimDDR_DS3.h`). The sections below describe the upstream kit for historical reference.
 
 Standalone AXI4 memory subsystem extracted from the simulator.
 
@@ -78,7 +78,7 @@ Terminology used in this repository:
 
 `AXI_LLC` sits behind the AXI4 interconnect and models a shared unified cache.
 
-Default configuration of the kit itself (the trace-model overrides it in `include/config.h`: `CONFIG_AXI_LLC_SIZE_BYTES` 4 MiB, 16 ways, 8 MSHRs, lookup 3; its DDR is DRAMsim3 behind SimDDR, `sim_ddr/include/SimDDR_DS3.h`):
+Default configuration of the upstream kit itself (note: `trace-model`'s `include/config.h` sets `CONFIG_AXI_LLC_SIZE_BYTES` to 4 MiB, 16 ways, `CONFIG_AXI_LLC_MSHR_NUM` 16, lookup 3 for compat headers, while runtime uses `AXI_L2`/`AXI_L3`; its DDR is DRAMsim3 behind SimDDR, `sim_ddr/include/SimDDR_DS3.h`):
 
 - `8MB`
 - `64B` line

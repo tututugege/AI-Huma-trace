@@ -1,5 +1,7 @@
 # AXI Interconnect Kit 接口规格（中文）
 
+> **trace-model 副本（2026-12-21）：** `main` 现行编译 `AXI_L2.cpp` + `AXI_L3.cpp`（EXP-076）；`AXI_Interconnect.cpp` / `AXI_LLC.cpp` 为未链接的遗留文件，运行时 `AXI_SUBMODULE_MODE` / `AXI_SUBMODULE_OFFSET` 与 `mode=0/2` 已删除，下文 1.6 节仅作历史参考。
+
 本文档列出：
 
 1. Interconnect 上游接口
