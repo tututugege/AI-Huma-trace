@@ -709,6 +709,15 @@ class TimelyStrideHw {
     uint32_t last_l2 = 0;
   };
 
+  struct Pipe1a {
+    bool v = false;
+    uint8_t idx = 0;
+    uint32_t vline = 0;
+    uint32_t pline = 0;
+    bool vaneg = false;
+    uint32_t cyc = 0;
+  };
+
   struct Pipe1 {
     bool v = false;
     uint8_t idx = 0;
@@ -761,6 +770,7 @@ class TimelyStrideHw {
 
   UniE uni[UNIS];
   uint16_t lat_avg = 64;
+  Pipe1a p1a;
   Pipe1 p1;
   Pipe2 p2;
   StreamE l1_q[STRM_N];
@@ -807,95 +817,96 @@ class TimelyStrideHw {
   StreamPeek peek_l1() const { return peek_stream(l1_q, l1_head, l1_cnt); }
   StreamPeek peek_l2() const { return peek_stream(l2_q, l2_head, l2_cnt); }
 
-  // Advance all 3 pipeline stages + latency EWMA + stream queues on clock edge (matches dcache_pf_tstride.sv)
+  // Advance all 4 pipeline stages (S1a->S1b->S2->S3) + latency EWMA + stream queues on clock edge
+  // (matches dcache_pf_tstride.sv W5-D 1-cycle S1a->S1b cut)
   void step(uint32_t cyc, bool trn_v, uint32_t trn_pc, uint32_t trn_vline, uint32_t trn_pline, bool trn_vaneg,
             const LatFb &lat_fb, bool l1_ack, bool l2_ack) {
-    // --- Stage 1 combinational: UniTab[32] CAM + stride match + EWMA (only when trn_v) ---
-    int s1_e = 0;
-    uint8_t s1_old_lru = uint8_t(UNIS - 1);
-    bool s1_alloc_new = false;
-    bool s1_reset_hwm = false;
-    bool s1_step_hit = false;
-    bool s1_ignore = false;
-    bool s1_mismatch = false;
-    int8_t s1_new_stride = 0;
-    uint8_t s1_new_conf = 0;
-    uint16_t s1_new_per = 0;
+    // --- Stage 1a combinational: UniTab[32] PC CAM + alloc/LRU ---
+    int s1a_hit_idx = -1;
+    for (int i = 0; i < UNIS; i++) {
+      if (uni[i].v && uni[i].pc == trn_pc) { s1a_hit_idx = i; break; }
+    }
+    int s1a_vic_idx = -1;
+    for (int i = 0; i < UNIS; i++) if (!uni[i].v) { s1a_vic_idx = i; break; }
+    if (s1a_vic_idx < 0) {
+      s1a_vic_idx = 0;
+      for (int i = 0; i < UNIS; i++) if (uni[i].lru == UNIS - 1) { s1a_vic_idx = i; break; }
+    }
+    const bool s1a_hit_any = (s1a_hit_idx >= 0);
+    const int s1a_e = s1a_hit_any ? s1a_hit_idx : s1a_vic_idx;
+    const uint8_t s1a_old_lru = s1a_hit_any ? uni[s1a_e].lru : uint8_t(UNIS - 1);
+    const bool s1a_alloc_new = trn_v && !s1a_hit_any;
+    Pipe1a next_p1a;
+    if (trn_v && s1a_hit_any) {
+      next_p1a = {true, uint8_t(s1a_hit_idx), trn_vline, trn_pline, trn_vaneg, cyc};
+    }
+
+    // --- Stage 1b combinational: stride match + Q4 period EWMA (from registered p1a) ---
+    bool s1b_reset_hwm = false;
+    bool s1b_step_hit = false;
+    bool s1b_per_we = false;
+    bool s1b_ignore = false;
+    bool s1b_mismatch = false;
+    int8_t s1b_new_stride = 0;
+    uint8_t s1b_new_conf = 0;
+    uint16_t s1b_np = 0;
     Pipe1 next_p1;
 
-    if (trn_v) {
-      int s1_hit_idx = -1;
-      int s1_vic_idx = -1;
-      int s1_lru_idx = 0;
-      for (int i = 0; i < UNIS; i++) {
-        if (uni[i].v) {
-          if (uni[i].pc == trn_pc && s1_hit_idx < 0) s1_hit_idx = i;
-          if (uni[i].lru == UNIS - 1) s1_lru_idx = i;
-        } else if (s1_vic_idx < 0) {
-          s1_vic_idx = i;
+    if (p1a.v) {
+      const UniE &u = uni[p1a.idx];
+      const int32_t d32 = int32_t(p1a.vline - u.last_vline);
+      const int32_t s32 = int32_t(u.stride);
+      const bool is_k1 = (u.stride != 0) && (d32 == s32);
+      const bool is_k2 = (u.stride != 0) && (u.conf >= 2) && (d32 == (s32 << 1));
+      const bool is_k3 = (u.stride != 0) && (u.conf >= 2) && (d32 == ((s32 << 1) + s32));
+      const bool is_k4 = (u.stride != 0) && (u.conf >= 2) && (d32 == (s32 << 2));
+      const bool is_strag = (u.stride != 0) && (u.conf >= 3) && (d32 == -s32 || d32 == -(s32 << 1));
+      if (is_k1 || is_k2 || is_k3 || is_k4) {
+        s1b_step_hit = true;
+        s1b_new_conf = (u.conf < 7) ? uint8_t(u.conf + 1) : uint8_t(7);
+        const uint32_t dt = (p1a.cyc - u.last_t) & CYC_MASK;
+        uint16_t new_per = u.per_q4;
+        if (dt <= 255u) {
+          s1b_per_we = true;
+          uint32_t sq4 = 0;
+          if (is_k1)      sq4 = (dt << 4);
+          else if (is_k2) sq4 = (dt << 3);
+          else if (is_k3) sq4 = ((dt << 4) + (dt << 2) + dt) >> 2;
+          else            sq4 = (dt << 2);
+          if (sq4 < 4u) sq4 = 4u;
+          if (sq4 > 4095u) sq4 = 4095u;
+          uint32_t np = (u.per_q4 == 0) ? sq4 : (uint32_t(u.per_q4) - (uint32_t(u.per_q4) >> 3) + (sq4 >> 3));
+          if (np < 4u) np = 4u;
+          if (np > 4095u) np = 4095u;
+          s1b_np = uint16_t(np);
+          new_per = s1b_np;
         }
-      }
-      if (s1_vic_idx < 0) s1_vic_idx = s1_lru_idx;
-      const bool s1_hit_any = (s1_hit_idx >= 0);
-      s1_e = s1_hit_any ? s1_hit_idx : s1_vic_idx;
-      s1_old_lru = s1_hit_any ? uni[s1_e].lru : uint8_t(UNIS - 1);
-      if (!s1_hit_any) {
-        s1_alloc_new = true;
-        s1_reset_hwm = true;
+        if (s1b_new_conf >= 3) {
+          uint16_t lat_use = u.lat_ewma ? u.lat_ewma : lat_avg;
+          if (lat_use < 8u) lat_use = 8u;
+          if (lat_use > 1024u) lat_use = 1024u;
+          uint16_t per_use = new_per ? new_per : uint16_t(64);
+          if (per_use < 4u) per_use = 4u;
+          if (per_use > 4095u) per_use = 4095u;
+          next_p1 = {true, p1a.idx, p1a.vline, p1a.pline, p1a.vaneg, u.stride, lat_use, per_use};
+        }
+      } else if (d32 == 0 || is_strag) {
+        s1b_ignore = true;
       } else {
-        const UniE &u = uni[s1_e];
-        const int32_t d32 = int32_t(trn_vline - u.last_vline);
-        const int32_t s32 = int32_t(u.stride);
-        const bool is_k1 = (u.stride != 0) && (d32 == s32);
-        const bool is_k2 = (u.stride != 0) && (u.conf >= 2) && (d32 == (s32 << 1));
-        const bool is_k3 = (u.stride != 0) && (u.conf >= 2) && (d32 == ((s32 << 1) + s32));
-        const bool is_k4 = (u.stride != 0) && (u.conf >= 2) && (d32 == (s32 << 2));
-        const bool is_strag = (u.stride != 0) && (u.conf >= 3) && (d32 == -s32 || d32 == -(s32 << 1));
-        if (d32 == 0 || is_strag) {
-          s1_ignore = true;
-        } else if (is_k1 || is_k2 || is_k3 || is_k4) {
-          s1_step_hit = true;
-          s1_new_conf = (u.conf < 7) ? uint8_t(u.conf + 1) : uint8_t(7);
-          const uint32_t dt = (cyc - u.last_t) & CYC_MASK;
-          s1_new_per = u.per_q4;
-          if (dt <= 255u) {
-            uint32_t sq4 = 0;
-            if (is_k1)      sq4 = (dt << 4);
-            else if (is_k2) sq4 = (dt << 3);
-            else if (is_k3) sq4 = ((dt << 4) + (dt << 2) + dt) >> 2; // dt * 21 / 4 = 5.25 * dt (0 divider)
-            else            sq4 = (dt << 2);
-            if (sq4 < 4u) sq4 = 4u;
-            if (sq4 > 4095u) sq4 = 4095u;
-            uint32_t np = (u.per_q4 == 0) ? sq4 : (uint32_t(u.per_q4) - (uint32_t(u.per_q4) >> 3) + (sq4 >> 3));
-            if (np < 4u) np = 4u;
-            if (np > 4095u) np = 4095u;
-            s1_new_per = uint16_t(np);
-          }
-          if (s1_new_conf >= 3) {
-            uint16_t lat_use = u.lat_ewma ? u.lat_ewma : lat_avg;
-            if (lat_use < 8u) lat_use = 8u;
-            if (lat_use > 1024u) lat_use = 1024u;
-            uint16_t per_use = s1_new_per ? s1_new_per : uint16_t(64);
-            if (per_use < 4u) per_use = 4u;
-            if (per_use > 4095u) per_use = 4095u;
-            next_p1 = {true, uint8_t(s1_e), trn_vline, trn_pline, trn_vaneg, u.stride, lat_use, per_use};
-          }
+        s1b_mismatch = true;
+        s1b_new_conf = (u.conf > 0) ? uint8_t(u.conf - 1) : uint8_t(0);
+        if (s1b_new_conf == 0) {
+          s1b_reset_hwm = true;
+          s1b_new_stride = (d32 >= -64 && d32 <= 64) ? int8_t(d32) : int8_t(0);
         } else {
-          s1_mismatch = true;
-          s1_new_conf = (u.conf > 0) ? uint8_t(u.conf - 1) : uint8_t(0);
-          if (s1_new_conf == 0) {
-            s1_reset_hwm = true;
-            s1_new_stride = (d32 >= -64 && d32 <= 64) ? int8_t(d32) : int8_t(0);
-          } else {
-            s1_new_stride = u.stride;
-          }
+          s1b_new_stride = u.stride;
         }
       }
     }
 
     // --- Stage 2 combinational: zero-divider tSteps + stride offsets (from registered p1) ---
     Pipe2 next_p2;
-    if (p1.v && !(s1_reset_hwm && p1.idx == uint8_t(s1_e))) {
+    if (p1.v && !(s1b_reset_hwm && p1.idx == p1a.idx) && !(s1a_alloc_new && p1.idx == uint8_t(s1a_e))) {
       const uint8_t ts = approx_tsteps(p1.lat, p1.per);
       const uint8_t pre = uint8_t((ts - 1u < 4u) ? (ts - 1u) : 4u);
       const uint8_t l2cap = uint8_t((ts < 8u) ? ts : 8u);
@@ -918,7 +929,7 @@ class TimelyStrideHw {
     StreamE l1_new{}, l2_new{};
     bool s3_upd_l1_hwm = false, s3_upd_l2_hwm = false;
     uint32_t s3_new_l1_hwm = 0, s3_new_l2_hwm = 0;
-    const bool s3_act = p2.v && !(s1_reset_hwm && p2.idx == uint8_t(s1_e));
+    const bool s3_act = p2.v && !(s1b_reset_hwm && p2.idx == p1a.idx) && !(s1a_alloc_new && p2.idx == uint8_t(s1a_e));
 
     if (s3_act) {
       st_trig++;
@@ -993,39 +1004,43 @@ class TimelyStrideHw {
     if (s3_upd_l1_hwm) { uni[p2.idx].l1_hwm_v = true; uni[p2.idx].last_l1 = s3_new_l1_hwm; }
     if (s3_upd_l2_hwm) { uni[p2.idx].l2_hwm_v = true; uni[p2.idx].last_l2 = s3_new_l2_hwm; }
 
-    // 3. Stage 1 UniTab commit (overrides lat_ewma/hwm on s1_alloc_new/s1_reset_hwm)
+    // 3. Stage 1b UniTab commit (overrides S3 HWM on s1b_reset_hwm)
+    if (s1b_step_hit) {
+      uni[p1a.idx].conf = s1b_new_conf;
+      if (s1b_per_we) uni[p1a.idx].per_q4 = s1b_np;
+      uni[p1a.idx].last_vline = p1a.vline;
+      uni[p1a.idx].last_t = p1a.cyc;
+    } else if (s1b_mismatch) {
+      uni[p1a.idx].conf = s1b_new_conf;
+      uni[p1a.idx].stride = s1b_new_stride;
+      if (s1b_reset_hwm) {
+        uni[p1a.idx].per_q4 = 0;
+        uni[p1a.idx].l1_hwm_v = false;
+        uni[p1a.idx].l2_hwm_v = false;
+      }
+      uni[p1a.idx].last_vline = p1a.vline;
+      uni[p1a.idx].last_t = p1a.cyc;
+    }
+    (void)s1b_ignore;
+
+    // 4. Stage 1a LRU & alloc commit (overrides lat_ewma/hwm/S1b on s1a_alloc_new)
     if (trn_v) {
       for (int i = 0; i < UNIS; i++) {
-        if (uni[i].v && i != s1_e && uni[i].lru < s1_old_lru) uni[i].lru++;
+        if (uni[i].v && i != s1a_e && uni[i].lru < s1a_old_lru) uni[i].lru++;
       }
-      uni[s1_e].lru = 0;
-      if (s1_alloc_new) {
-        uni[s1_e] = UniE{};
-        uni[s1_e].v = true;
-        uni[s1_e].pc = trn_pc;
-        uni[s1_e].lru = 0;
-        uni[s1_e].last_vline = trn_vline;
-        uni[s1_e].last_t = cyc;
-      } else if (s1_step_hit) {
-        uni[s1_e].conf = s1_new_conf;
-        uni[s1_e].per_q4 = s1_new_per;
-        uni[s1_e].last_vline = trn_vline;
-        uni[s1_e].last_t = cyc;
-      } else if (s1_mismatch) {
-        uni[s1_e].conf = s1_new_conf;
-        uni[s1_e].stride = s1_new_stride;
-        if (s1_reset_hwm) {
-          uni[s1_e].per_q4 = 0;
-          uni[s1_e].l1_hwm_v = false;
-          uni[s1_e].l2_hwm_v = false;
-        }
-        uni[s1_e].last_vline = trn_vline;
-        uni[s1_e].last_t = cyc;
+      uni[s1a_e].lru = 0;
+      if (s1a_alloc_new) {
+        uni[s1a_e] = UniE{};
+        uni[s1a_e].v = true;
+        uni[s1a_e].pc = trn_pc;
+        uni[s1a_e].lru = 0;
+        uni[s1a_e].last_vline = trn_vline;
+        uni[s1a_e].last_t = cyc;
       }
-      (void)s1_ignore;
     }
 
-    // 4. Advance pipeline regs
+    // 5. Advance pipeline regs
+    p1a = next_p1a;
     p1 = next_p1;
     p2 = next_p2;
 
@@ -1321,46 +1336,56 @@ class DataPrefetcher {
     push_r_v_ = next_push_v; push_r_line_ = next_push_line; push_r_llc_ = false; push_r_vcolor_ = next_push_vcolor;
     ext_pf_r_v_ = next_ext_v; ext_pf_r_line_ = next_ext_line;
 
-    // 3. Shared decoupled pfi/pfl/infl CAM lookups with LATEFIX (using 1-cycle registered fill_r_q_)
+    // 3. Stage F1: pfi/infl fill CAM match (from 1-cycle registered fill_r_q_); W5-D F1->F2 pipeline cut
     const uint32_t fill_pline = fill_r_line_;
     int pfi_fill_idx = -1;
-    uint32_t pfi_fill_diff = 0;
-    uint16_t pf_fill_lat = 0;
+    uint32_t pfi_fill_t = 0;
     if (fill_r_v_) {
       for (int i = 0; i < BertiHw::PFI_N; i++) {
         if (bertihw_.pfi[i].v && bertihw_.pfi[i].pline == fill_pline) {
           pfi_fill_idx = i;
-          pfi_fill_diff = (bertihw_.cyc - bertihw_.pfi[i].t) & BertiHw::CYC_MASK;
-          pf_fill_lat = uint16_t(pfi_fill_diff > 4095u ? 4095u : pfi_fill_diff);
+          pfi_fill_t = bertihw_.pfi[i].t;
           break;
         }
       }
     }
-    int pfl_wr_idx = -1;
-    if (fill_r_v_ && fill_r_is_pf_ && pfi_fill_idx >= 0) {
-      for (int k = 0; k < BertiHw::PFL_N; k++) {
-        if (bertihw_.pfl[k].v && bertihw_.pfl[k].pline == fill_pline) { pfl_wr_idx = k; break; }
-      }
-    }
-    // Demand fill lookup in infl (uses LATEFIX full prefetch latency when demand caught up to in-flight prefetch)
-    TimelyStrideHw::LatFb next_lat_fb{};
+    int infl_fill_idx = -1;
+    uint32_t infl_fill_pc = 0, infl_fill_vline = 0, infl_fill_t = 0;
     if (fill_r_v_ && !fill_r_is_pf_) {
       for (int i = 0; i < BertiHw::INFL; i++) {
         if (bertihw_.infl[i].v && bertihw_.infl[i].pline == fill_pline) {
-          uint32_t diff = (bertihw_.cyc - bertihw_.infl[i].t) & BertiHw::CYC_MASK;
-          uint16_t lat12 = uint16_t(diff > 4095u ? 4095u : diff);
-          if (pfi_fill_idx >= 0 && pfi_fill_diff <= 4000u && pf_fill_lat > lat12) {
-            lat12 = pf_fill_lat;
-          }
-          bertihw_.push_srch({bertihw_.infl[i].pc, bertihw_.infl[i].vline, bertihw_.infl[i].t, lat12});
-          next_lat_fb = {true, bertihw_.infl[i].pc, lat12};
-          bertihw_.infl[i].v = false;
+          infl_fill_idx = i;
+          infl_fill_pc = bertihw_.infl[i].pc;
+          infl_fill_vline = bertihw_.infl[i].vline;
+          infl_fill_t = bertihw_.infl[i].t;
           break;
         }
       }
     }
 
-    // 4. Pop 1 training event from trnq -> hist + tab trigger + tstride 3-stage step
+    const bool infl_fl_any = (infl_fill_idx >= 0);
+    // 3b. Stage F2: latency arithmetic, LATEFIX compare, pfl CAM write, srchq push & lat_fb (from f1_*_q_)
+    const uint32_t f2_pfi_diff = (f1_cyc_q_ - f1_pfi_t_q_) & BertiHw::CYC_MASK;
+    const uint16_t f2_pf_fill_lat = uint16_t(f2_pfi_diff > 4095u ? 4095u : f2_pfi_diff);
+    const uint32_t f2_dem_diff = (f1_cyc_q_ - f1_infl_t_q_) & BertiHw::CYC_MASK;
+    const uint16_t f2_dem_lat = uint16_t(f2_dem_diff > 4095u ? 4095u : f2_dem_diff);
+    const uint16_t f2_fl_lat =
+        (f1_pfi_v_q_ && f2_pfi_diff <= 4000u && f2_pf_fill_lat > f2_dem_lat) ? f2_pf_fill_lat : f2_dem_lat;
+
+    int pfl_wr_idx = -1;
+    if (f1_pfi_is_pf_q_ && f1_pfi_v_q_) {
+      for (int k = 0; k < BertiHw::PFL_N; k++) {
+        if (bertihw_.pfl[k].v && bertihw_.pfl[k].pline == f1_pfi_pline_q_) { pfl_wr_idx = k; break; }
+      }
+    }
+
+    TimelyStrideHw::LatFb next_lat_fb{};
+    if (f1_infl_v_q_) {
+      bertihw_.push_srch({f1_infl_pc_q_, f1_infl_vline_q_, f1_infl_t_q_, f2_fl_lat});
+      next_lat_fb = {true, f1_infl_pc_q_, f2_fl_lat};
+    }
+
+    // 4. Pop 1 training event from trnq -> hist + tab trigger + tstride 4-stage step
     int pfl_rd_idx = -1;
     BertiHw::TrnEv trn_ev{};
     bool trig_go = false;
@@ -1371,8 +1396,11 @@ class DataPrefetcher {
       bertihw_.trnq_n--;
       if (trn_ev.miss) {
         bool have = false;
-        for (int i = 0; i < BertiHw::INFL; i++) if (bertihw_.infl[i].v && bertihw_.infl[i].pline == trn_ev.pline) have = true;
+        for (int i = 0; i < BertiHw::INFL; i++) {
+          if (i != infl_fill_idx && bertihw_.infl[i].v && bertihw_.infl[i].pline == trn_ev.pline) have = true;
+        }
         if (!have) {
+          if (infl_fill_idx >= 0) { bertihw_.infl[infl_fill_idx].v = false; infl_fill_idx = -1; }
           bertihw_.infl[bertihw_.infl_ptr] = {true, trn_ev.pline, trn_ev.vline, trn_ev.pc, bertihw_.cyc};
           bertihw_.infl_ptr = (bertihw_.infl_ptr + 1) & (BertiHw::INFL - 1);
         }
@@ -1389,27 +1417,37 @@ class DataPrefetcher {
       bertihw_.record(trn_ev.pc, trn_ev.vline);
       trig_go = bertihw_.start_gen(trn_ev);
     }
+    if (infl_fill_idx >= 0) bertihw_.infl[infl_fill_idx].v = false;
     bertihw_.step_gen_reg(trig_go, gen_ack);
 
     // Step TimelyStrideHw (uses registered lat_fb_q_ from previous cycle); skip completely when idle.
-    if (trn_pop || tstride_.p1.v || tstride_.p2.v || lat_fb_q_.v || ts_l1_ack || ts_l2_ack) {
+    if (trn_pop || tstride_.p1a.v || tstride_.p1.v || tstride_.p2.v || lat_fb_q_.v || ts_l1_ack || ts_l2_ack) {
       tstride_.step(bertihw_.cyc, trn_pop, trn_ev.pc, trn_ev.vline, trn_ev.pline, trn_ev.vaneg,
                     lat_fb_q_, ts_l1_ack, ts_l2_ack);
     }
     lat_fb_q_ = next_lat_fb;
 
-    // Commit pfi and pfl updates (using 1-cycle registered s2_pf_alloc pfi_r_q_, matching dcache_pf_berti_hist.sv)
+    // Commit pfi (F1) and pfl (F2) updates
     if (pfi_r_v_) bertihw_.pf_issued(pfi_r_line_);
     if (pfi_fill_idx >= 0) bertihw_.pfi[pfi_fill_idx].v = false;
-    if (fill_r_v_ && fill_r_is_pf_ && pfi_fill_idx >= 0) {
+    if (f1_pfi_is_pf_q_ && f1_pfi_v_q_) {
       if (pfl_wr_idx >= 0) {
-        bertihw_.pfl[pfl_wr_idx].lat = pf_fill_lat;
+        bertihw_.pfl[pfl_wr_idx].lat = f2_pf_fill_lat;
       } else {
-        bertihw_.pfl[bertihw_.pfl_ptr] = {true, fill_pline, pf_fill_lat};
+        bertihw_.pfl[bertihw_.pfl_ptr] = {true, f1_pfi_pline_q_, f2_pf_fill_lat};
         bertihw_.pfl_ptr = (bertihw_.pfl_ptr + 1) & (BertiHw::PFL_N - 1);
       }
     }
     if (pfl_rd_idx >= 0) bertihw_.pfl[pfl_rd_idx].v = false;
+    f1_infl_v_q_ = infl_fl_any;
+    f1_infl_pc_q_ = infl_fill_pc;
+    f1_infl_vline_q_ = infl_fill_vline;
+    f1_infl_t_q_ = infl_fill_t;
+    f1_pfi_v_q_ = (pfi_fill_idx >= 0);
+    f1_pfi_is_pf_q_ = fill_r_is_pf_;
+    f1_pfi_pline_q_ = fill_pline;
+    f1_pfi_t_q_ = pfi_fill_t;
+    f1_cyc_q_ = bertihw_.cyc;
     pfi_r_v_ = s2_pf_alloc_v;
     pfi_r_line_ = s2_pf_alloc_line;
     fill_r_v_ = fill_in.valid;
@@ -1609,6 +1647,15 @@ class DataPrefetcher {
   BertiPf berti_;
   BertiHw bertihw_;
   TimelyStrideHw tstride_;
+  bool f1_infl_v_q_ = false;
+  uint32_t f1_infl_pc_q_ = 0;
+  uint32_t f1_infl_vline_q_ = 0;
+  uint32_t f1_infl_t_q_ = 0;
+  bool f1_pfi_v_q_ = false;
+  bool f1_pfi_is_pf_q_ = false;
+  uint32_t f1_pfi_pline_q_ = 0;
+  uint32_t f1_pfi_t_q_ = 0;
+  uint32_t f1_cyc_q_ = 0;
   TimelyStrideHw::LatFb lat_fb_q_;
   bool pfi_r_v_ = false;
   uint32_t pfi_r_line_ = 0;
