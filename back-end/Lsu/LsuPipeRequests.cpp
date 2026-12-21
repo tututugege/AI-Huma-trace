@@ -92,6 +92,11 @@ void RealLsu::flush() {
       }
     }
   }
+  if (in.rob_bcast->flush) {
+    // Clear speculative LR on any ROB flush; clear any reservation on trap/interrupt (R-7 alignment).
+    if (in.rob_bcast->exception || nxt.lrsc_unit.reserve_spec)
+      nxt.lrsc_unit.reserve_valid = false;
+  }
 
   const DecBroadcastIO &dec = (*in.dec_bcast);
   if (dec.mispred) {

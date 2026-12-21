@@ -545,8 +545,10 @@ private:
 
     if (d.walk_state == WalkState::L1_WAIT_RESP || d.walk_state == WalkState::L2_WAIT_RESP) {
       const uint8_t level = d.walk_level;
-      // Sv39: PTE bits 63:54 are reserved (Svnapot / Svpbmt are not implemented): a PTE with any of them set faults
-      const bool reserved_bits = (pte >> 54) != 0;
+      // Sv39: PTE bits 63:54 are reserved (Svnapot / Svpbmt not implemented), and bits 53:30 exceed
+      // the 32-bit physical address space (PA >= 4 GiB) -> fault (aligned with function-model).
+      const bool reserved_bits = (pte >> 30) != 0;
+      const bool non_leaf_rsvd = (pte & (PTE_D | PTE_A | PTE_U)) != 0;
       // the PPN bits below a superpage's level must be zero (Sv32: PPN[0] = pte[19:10]; Sv39: PPN[level-1:0])
       const uint64_t ppn = (pte >> 10) & 0xFFFFFFFFFFFull;
       const uint32_t vpn_bits = 9;
@@ -578,8 +580,8 @@ private:
           }
           publish_leaf(level);
         }
-      } else if (level == 0) {
-        publish_fault();   // a pointer where a leaf is required
+      } else if (level == 0 || non_leaf_rsvd) {
+        publish_fault();   // a pointer at level 0, or non-leaf PTE with reserved D/A/U set
       } else {
         const uint32_t own_vpn = static_cast<uint32_t>((wc.req.vaddr >> 12) & 0x7FFFFFFu);
         const uint32_t own_root = static_cast<uint32_t>(wc.req.satp & 0xFFFFFu);

@@ -38,9 +38,11 @@ extern volatile uint64_t g_mtrap_cnt, g_mcause, g_mepc, g_mtval, g_mstatus_trap;
 extern volatile uint64_t g_strap_cnt, g_scause, g_sepc, g_stval, g_sstatus_trap;
 extern volatile uint64_t g_d05_leaked;
 
-/* 4KiB-aligned Sv39 root page table for D06 */
+/* 4KiB-aligned Sv39 root & L1 page tables for D06 / D22 */
 static uint64_t g_sv39_l2[512] __attribute__((section(".sv39_pt"), aligned(4096)));
+static uint64_t g_sv39_l1[512] __attribute__((section(".sv39_pt"), aligned(4096)));
 static volatile uint64_t g_d06_probe_word = 0xdeadbeefcafebabeULL;
+static volatile uint64_t g_d23_lrsc_word = 0x1122334455667788ULL;
 
 static void clear_trap_logs(void) {
     g_mtrap_cnt = 0; g_mcause = ~0ULL; g_mepc = 0; g_mtval = 0; g_mstatus_trap = 0;
@@ -576,10 +578,125 @@ static void test_d21(void) {
     else    report_fail("D21", "WFI privilege / mstatus.TW check broken");
 }
 
+/* ---- D22: Sv39 non-leaf PTE reserved D/A/U bits & PA >= 4 GiB fault ---- */
+static void test_d22(void) {
+    int ok = 1;
+    reset_handlers_and_deleg();
+
+    for (int i = 0; i < 512; i++) {
+        g_sv39_l2[i] = 0;
+        g_sv39_l1[i] = 0;
+    }
+    /* Map 0x80000000..0x801fffff via L2[2] -> L1[0] (2MiB megapage leaf) */
+    uint64_t probe_va = (uint64_t)&g_d06_probe_word;
+    uint64_t vpn1 = (probe_va >> 21) & 0x1FFULL;
+    g_sv39_l1[vpn1] = (((probe_va & ~0x1FFFFFULL) >> 12) << 10) | 0xCFULL; /* V|R|W|X|A|D */
+    uint64_t l1_ptr_base = (((uint64_t)g_sv39_l1) >> 12) << 10;
+    uint64_t satp_val = (8ULL << 60) | (((uint64_t)g_sv39_l2) >> 12);
+    CSRW(satp, satp_val);
+
+    /* 22a/b/c: non-leaf PTE with U(0x10), A(0x40), or D(0x80) set must Load Page Fault (13) */
+    uint64_t bad_bits[3] = { 0x10ULL, 0x40ULL, 0x80ULL };
+    for (int b = 0; b < 3; b++) {
+        g_sv39_l2[2] = l1_ptr_base | 0x01ULL | bad_bits[b];
+        asm volatile("sfence.vma" ::: "memory");
+        clear_trap_logs();
+        asm volatile(
+            "mv a1, %0\n"
+            "li a2, 1\n"
+            "la a0, fn_d06_mprv_load\n"
+            "call run_in_mmode_catch\n"
+            :: "r"(&g_d06_probe_word)
+            : "a0", "a1", "a2", "ra", "t0", "t1", "t2", "memory"
+        );
+        if (g_mtrap_cnt != 1 || g_mcause != 13ULL) ok = 0;
+    }
+
+    /* 22d: valid non-leaf PTE (D=A=U=0) succeeds */
+    g_sv39_l2[2] = l1_ptr_base | 0x01ULL;
+    asm volatile("sfence.vma" ::: "memory");
+    clear_trap_logs();
+    asm volatile(
+        "mv a1, %0\n"
+        "li a2, 1\n"
+        "la a0, fn_d06_mprv_load\n"
+        "call run_in_mmode_catch\n"
+        :: "r"(&g_d06_probe_word)
+        : "a0", "a1", "a2", "ra", "t0", "t1", "t2", "memory"
+    );
+    if (g_mtrap_cnt != 0) ok = 0;
+
+    /* 22e: leaf PTE with PA >= 4 GiB (PPN bit 20 / pte[30] = 1) faults on 32-bit PA SoC */
+#ifndef TARGET_SPIKE
+    g_sv39_l2[2] = ((0x80000000ULL >> 12) << 10) | (1ULL << 30) | 0xCFULL;
+    asm volatile("sfence.vma" ::: "memory");
+    clear_trap_logs();
+    asm volatile(
+        "mv a1, %0\n"
+        "li a2, 1\n"
+        "la a0, fn_d06_mprv_load\n"
+        "call run_in_mmode_catch\n"
+        :: "r"(&g_d06_probe_word)
+        : "a0", "a1", "a2", "ra", "t0", "t1", "t2", "memory"
+    );
+    if (g_mtrap_cnt != 1 || g_mcause != 13ULL) ok = 0;
+#endif
+
+    CSRW(satp, 0ULL);
+    asm volatile("sfence.vma" ::: "memory");
+    if (ok) report_pass("D22", "Sv39 non-leaf D/A/U & PA>=4GiB fault, clean non-leaf passes");
+    else    report_fail("D22", "Sv39 non-leaf D/A/U or PA>=4GiB check broken");
+}
+
+/* ---- D23: LR/SC reservation cleared on trap (R-7), preserved across MRET ---- */
+static void test_d23(void) {
+    int ok = 1;
+    reset_handlers_and_deleg();
+    uint64_t val = 0, sc_res = 1;
+
+    /* 23a: clean lr.d + sc.d succeeds (sc_res == 0) */
+    asm volatile(
+        "lr.d %0, (%2)\n"
+        "sc.d %1, %0, (%2)\n"
+        : "=&r"(val), "=&r"(sc_res)
+        : "r"(&g_d23_lrsc_word)
+        : "memory"
+    );
+    if (sc_res != 0ULL) ok = 0;
+
+    /* 23b: lr.d -> trap (illegal_inst) -> sc.d must fail (sc_res != 0, R-7) */
+    clear_trap_logs();
+    asm volatile("lr.d %0, (%1)\n" : "=r"(val) : "r"(&g_d23_lrsc_word) : "memory");
+    run_in_mmode_catch(fn_mmode_illegal);
+    asm volatile("sc.d %0, %1, (%2)\n" : "=r"(sc_res) : "r"(val), "r"(&g_d23_lrsc_word) : "memory");
+    if (g_mtrap_cnt != 1 || sc_res == 0ULL) ok = 0;
+
+    /* 23c: lr.d -> mret (no trap, ckpt2stub pattern) -> sc.d still succeeds */
+    asm volatile(
+        "lr.d %0, (%2)\n"
+        "la t0, 1f\n"
+        "csrw mepc, t0\n"
+        "csrr t0, mstatus\n"
+        "li t1, (3 << 11)\n"
+        "or t0, t0, t1\n"
+        "csrw mstatus, t0\n"
+        "mret\n"
+        "1:\n"
+        "sc.d %1, %0, (%2)\n"
+        : "=&r"(val), "=&r"(sc_res)
+        : "r"(&g_d23_lrsc_word)
+        : "t0", "t1", "memory"
+    );
+    if (sc_res != 0ULL) ok = 0;
+
+    if (ok) report_pass("D23", "LR/SC cleared on trap (R-7), preserved across MRET");
+    else    report_fail("D23", "LR/SC trap-clear / MRET-preserve check broken");
+}
+
 int main(void) {
     park_platform_timer();
     reset_handlers_and_deleg();
-    puts_uart("=== priv_csr_trap (D01-D08, D10-D11, D13-D21) ===\n");
+    puts_uart("=== priv_csr_trap (D01-D08, D10-D11, D13-D23) ===\n");
 
     test_d01();
     test_d02();
@@ -600,6 +717,8 @@ int main(void) {
     test_d19();
     test_d20();
     test_d21();
+    test_d22();
+    test_d23();
 
     puts_uart("SUMMARY priv_csr_trap: pass=");
     put_dec((uint64_t)g_pass_cnt);
