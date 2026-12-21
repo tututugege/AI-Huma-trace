@@ -1,10 +1,10 @@
 # AI-Huma / trace-model:项目记录
 
 AI-Huma 是整个项目(AI 与人协作;也是对 Rem 魔法的致意),由三部分组成:
-- `function-model`(`~/work/AI-Huma/function-model`):功能级 RISC-V core(rv64;rv32 只在分支 `rv32-legacy`;`XLEN` 是编译期参数,默认 64);
+- `function-model`(`../function-model`):功能级 RISC-V core(rv64;rv32 只在分支 `rv32-legacy`;`XLEN` 是编译期参数,默认 64);
   编成 `librefcpu.a`。这里通过符号链接 `function-model/` -> `../function-model`(AI-Huma 布局中的同级仓库)使用。
 - `trace-model`(本仓库):项目的时序模型与探索平台,事实(fact)由 function model 提供。
-- `rtl`(`~/work/AI-Huma/rtl`):SystemVerilog 实现;其配置包由本仓库的 `include/config.h` 生成(`rtl/scripts/gen_cfg.sh`),
+- `rtl`(`../rtl`):SystemVerilog 实现;其配置包由本仓库的 `include/config.h` 生成(`rtl/scripts/gen_cfg.sh`),
   合入 main 时 RTL 必须逐程序对上本模型的周期数。
 全项目规则(分支、合并流程、记录、TODO)在 AI-Huma 仓库:`docs/WORKFLOW.md`、`docs/GUIDE.md`;
 每次合并的性能/验证表是那边的 `docs/MAIN_RECORDS.md`。本仓库入口:[../README.md](../README.md);
@@ -42,7 +42,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 - PMU / TMA(`back-end/Pmu*.cpp`,`PMU=1`,EXP-013;AI-Huma 仓库的 `docs/PMU.md`)。
 
 ## 配置开关(include/config.h)
-尺寸是 `CFG_*` 宏,可用 `-D` 覆盖(`gmake EXTRA_CXXFLAGS="-D..." BUILD_DIR=build_area/<name>`);RTL 包生成器
+尺寸是 `CFG_*` 宏,可用 `-D` 覆盖(`make EXTRA_CXXFLAGS="-D..." BUILD_DIR=build_area/<name>`);RTL 包生成器
 (`rtl/scripts/gen_cfg.sh`)用相同的默认值并接受相同的覆盖。`CFG_*` 宏没有运行期覆盖;运行期变量(预取器、替换策略、DSE)见 [ENV_VARS.md](ENV_VARS.md)。`XLEN` 由 Makefile 设置(默认 64,`!=64` 触发 `#error`)并导出为 `XLEN_BITS`。
 不带 `CFG_` 前缀的 `constexpr`(如 `IQ_INT_SIZE`、`IQ_MEM_ENQ_WIDTH`、`BPU_*`)是固定值,要改得改代码。
 - 宽度与窗口:`CFG_BACKEND_FETCH_WIDTH`(= `FETCH_WIDTH`)、`CFG_MAX_BR_NUM`(32)、`CFG_ROB_NUM`(256)、`CFG_PRF_NUM`(256)、`CFG_FPRF_NUM`(96)、`CFG_IBUF_SIZE`(64)、`DISBUF_SIZE`(16)、`CFG_REN_CKPT_NUM`(4)/`CFG_REN_CKPT_INTERVAL`(32);
@@ -52,7 +52,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 - 队列:`CFG_LDQ_SIZE` 64(`ldmeta`)、`CFG_LSU_RQ_SIZE` 24(`ReplayQueue`)、`CFG_LSU_RAWQ_SIZE` 64(`RawQueue`)、`CONFIG_STQ_SIZE` 64;D-cache `CFG_DCACHE_MSHR` 16、`DCACHE_WB_ENTRIES` 8、`DCACHE_STORE_PORTS` 1、`DCACHE_SWB_ENTRIES` 4;
 - move elimination:总是开,没有引用计数上界(见下);
 - LSU:`LSU_MDP_BITS` 9、`LSU_MDP_SSID_BITS` 5、`LSU_MDP_CONF_BITS` 4、`LSU_WCB_ENTRIES` 4、`LSU_WCB_ENQ_W` 4、`CFG_LSU_PIPE_RP` 4;
-- 存储:`CONFIG_CPU_FREQ_MHZ` 2000(`gmake CPU_FREQ_MHZ=...`)、`CONFIG_AXI_LLC_*`(compat 头保留,`AXI_L2`/`AXI_L3` 实际配置在 `AxiSubsystem.cpp`)、`CONFIG_DDR_*_LATENCY_NS`(合计 32 ns 固定非核延迟)。
+- 存储:`CONFIG_CPU_FREQ_MHZ` 2000(`make CPU_FREQ_MHZ=...`)、`CONFIG_AXI_LLC_*`(compat 头保留,`AXI_L2`/`AXI_L3` 实际配置在 `AxiSubsystem.cpp`)、`CONFIG_DDR_*_LATENCY_NS`(合计 32 ns 固定非核延迟)。
 
 ## 来源与历史
 - 从 tututugege/simulator 的 2f31e8d 分叉(`baseline.lock`)。这里的 `main` 就是原来的 `trace-distill` 分支。
@@ -60,7 +60,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
   (与本仓库同级检出的 function-model 仓库;2026-11-04 之前它是 git submodule)。
 - 合并前的 patch-queue 仓库(补丁 0001..0061、步骤文档)是 `../tututugege-trace`(如果存在);其文档在 d67b8f5 之前的 git 历史里,
   其测试/脚本在 `tests/` 和 `scripts/`。
-- 原始模型保留为基线可执行文件(`~/work/llm4trace/third_party/tututugege/baseline-sim/src`,2f31e8d + 精确的 kit 补丁);
+- 原始模型保留为基线可执行文件(`<baseline-sim/src>`,2f31e8d + 精确的 kit 补丁);
   2026-11-04 原模型的周期数已不再是目标(每次合入 main 的配置变更都会重新生成基线,见 `docs/MAIN_RECORDS.md`)。
 
 ## rv64(EXP-029,2026-11-12 合入)
@@ -71,10 +71,10 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 
 ## Gate(每次改动后运行)
 所有脚本都以仓库根作为 `<simulator-repo>`,例如 `scripts/run_gate.sh build/simulator results/gate`。
-1. `gmake LDFLAGS="-lz" -j4`(macOS 没有 -lstdc++fs,所以要覆盖 `LDFLAGS`)。DRAMsim3 默认开启(EXP-006):它是固定版本的 git submodule `third_party/DRAMsim3`(克隆后执行 `git submodule update --init third_party/DRAMsim3`),由 Makefile 编进 `build_dramsim3/libdramsim3.a`(`gmake dramsim3`;不用 cmake,没有动态库)。核频:`gmake CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。改过编译选项后用干净的 `BUILD_DIR`。
+1. `make LDFLAGS="-lz" -j4`(macOS 可用 `gmake`,没有 -lstdc++fs,所以要覆盖 `LDFLAGS`)。DRAMsim3 默认开启(EXP-006):它是固定版本的 git submodule `third_party/DRAMsim3`(克隆后执行 `git submodule update --init third_party/DRAMsim3`),由 Makefile 编进 `build_dramsim3/libdramsim3.a`(`make dramsim3`;不用 cmake,没有动态库)。核频:`make CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。改过编译选项后用干净的 `BUILD_DIR`。
 1b. function-model 由 Makefile 按固定版本 `FM_REV` 自动构建(见 [../README.md](../README.md) 构建一节),需要 function-model 仓库与本仓库同级。
 2. `scripts/build_tests.sh . build/tests`,再加 `scripts/build_tests.sh . build/tests memory-stress-small smc-addi smc-div pf-stress`
-   (Homebrew LLVM,riscv64;额外程序默认不构建)。
+   (需 RISC-V 交叉工具链 LLVM/GCC;额外程序默认不构建)。
 3. `scripts/run_gate.sh build/simulator results/gate`:62 个测试(cpu-tests 与 `tests/extra` 的额外程序;`memory-stress`、`load-store` 和 `smc-*` 被脚本排除,见其 `grep -v`),通过 = 周期数等于 `results/baseline/baseline.csv`
    (2026-11-19 以新默认配置(= RTL 配置:两个 INT 队列、合并访存队列、`FLUSH_REG` 等 13 个 `CFG_*` 默认值,EXP-044)重新生成,62 个程序周期都变了,几何平均 +1.96%;更早:2026-11-11 以 compact ROB(EXP-028)为默认,2026-11-09 带 write buffer(EXP-024);`baseline_nopf.csv` 是同一基线的关预取版本:`PF_ENABLE=0` 可复现,2026-11-19 同时重新生成)。
    全部以 difftest Success 结束。关预取版:`PF_ENABLE=0 BASELINE=results/baseline/baseline_nopf.csv bash scripts/run_gate.sh ...`。2026-11-28(exp/fe-2ahead)删 20 个 `FE_*` 开关时三张基线以新默认配置重写。默认配置即等于 RTL 配置,与 RTL 比周期无需任何环境变量。

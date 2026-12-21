@@ -1,7 +1,11 @@
 # trace-model
 
 AI-Huma 项目(function-model + trace-model + rtl)的时序模型与架构探索平台。
-它是 cycle-accurate、RTL 风格的乱序 RISC-V core 模型（`rv64gc` + `Sv39` + `Zicond`，8 宽译码/提交、256 项 ROB / 256 项 INT PRF（`4B×4R`）、`DISBUF=16`、稀疏 `REN_CKPT=4`、块级取指（同页跨行 2-Fetch）、Smart-uFTB（`32×8w` Compact 2-Slot）+ 4-Bank `2048×4w` 主 FTB + `AFTB-4K`（`512×8w`）3-block ahead FTB + ExBlockTage + ITT + 统一 S3（`BackTAGE 4t` + `Compact SC` + `LoopPredHw`）、分级 LSU（`64 ldmeta` / `24 RQ` / `64 RawQ` / `64 STQ`）+ `4×64B` Micro-WCB + 512 项 Store Sets + L1 推测唤醒、统一 `2048` 项 L2 STLB（`4w`, `8 SP`, `32 PWC`）、三级全真 1RW Cache 层次：64 KiB 16-bank L1D（1 store port, `SWB=4`）+ Timely-Berti / 1 MiB 4-bank L2 + BOP+Bingo / 16 MiB 4-slice SRRIP L3 + Stream PF（32 项）、DRAMsim3 DDR4-3200）。想法先在这里测量（周期、IPC、SPEC06 386 点、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。
+它是 cycle-accurate、RTL 风格的乱序 RISC-V 处理器核模型（`rv64gc` + `Sv39` + `Zicond`）。想法先在这里测量（周期、IPC、SPEC06、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。核心配置概览：
+
+- **前端**：块级取指（同页跨行 2-Fetch）、精简 2-Slot `uFTB-256`（`32×8w`）+ 3-Block Ahead FTB（4K 项 `512×8w`）+ 8K 主 FTB + 分层 TAGE-SC-L（前级 Skew-TAGE + 后级 4 表长历史 TAGE + 统计校正器 SC + 64 项循环预测器）+ ITT。
+- **后端**：8 宽译码/提交、256 项 ROB、256 项 INT PRF（`4B×4R`）、16 项 `DisBuf`、稀疏 `K=4` 重命名检查点。
+- **访存与 Cache**：分级 LSU（`64 ldmeta` / `24 RQ` / `64 RawQ` / `64 STQ`）+ 后提交 `4×64B` 写合并缓冲（WCB）+ 512 项 Store Sets + L1 推测唤醒；统一 2048 项 L2 STLB（`4w`, `8 SP`, `32 PWC`）；三级纯 1RW Cache 层次——64 KiB L1D（1 store port, `SWB=4`）+ 自研 Timely-Berti 统一预取器（基于 Berti 延迟量测扩展）/ 1 MiB 4-bank L2（BOP + Bingo）/ 16 MiB 4-slice SRRIP L3（32 项 Stream 预取）+ DRAMsim3 DDR4-3200。
 
 模型不计算值。分支方向/目标、地址、store 数据和 CSR 写数据来自 trace bridge(`bridge/TraceBridge.*`)提供的 fact;
 bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(同级的 `function-model` 仓库,编成 `librefcpu`;
@@ -62,17 +66,17 @@ submodule `third_party/DRAMsim3`(`git submodule update --init third_party/DRAMsi
 rv64(main 上唯一的配置;rv32 在分支 `rv32-legacy`):
 
 ```bash
-gmake -j4 LDFLAGS="-lz"                               # build/simulator;第一次会先构建 function-model(见下)
-gmake LTO=1 -j4 LDFLAGS="-lz"                         # 开启 ThinLTO / LTO auto（集群 SPEC06 发布构建推荐，约 +6% 提速）
+make -j4 LDFLAGS="-lz"                                # build/simulator（macOS 可用 gmake）；第一次会先构建 function-model(见下)
+make LTO=1 -j4 LDFLAGS="-lz"                          # 开启 ThinLTO / LTO auto（集群 SPEC06 发布构建推荐，约 +6% 提速）
 ```
 
-function-model(`librefcpu`)由 Makefile 自己构建:取 `../function-model` 仓库里固定的版本 `FM_REV`(当前 `18982de`, `git archive`,与那个 checkout
+function-model(`librefcpu`)由 Makefile 自己构建:取 `../function-model` 仓库里固定的版本 `FM_REV`(当前 `d5b6e47`, `git archive`,与那个 checkout
 当前在哪个分支无关),用本次构建相同的 `XLEN` / `RVC`(FP=1)编进 `$(BUILD_DIR)/fm-<rev>-x<XLEN>c<RVC>/`。所以不会再链到一份旧的、
 配置不同的共享库(2026-11-19 之前常见的错误:门禁大面积失败或周期悄悄不对)。模型需要更新的 function-model 时,有意识地改 `FM_REV`
 (rtl 的 `scripts/env.sh` 里同名变量一起改)。`REFCPU_LIB` / `REFCPU_INC` 仍可显式指定(服务器上的静态构建),这时由使用者保证配置一致。
 
 改过编译选项后用干净的 `BUILD_DIR`。配置宏(`CFG_*`,见 `include/config.h`)用
-`gmake EXTRA_CXXFLAGS="-DCFG_...=..." BUILD_DIR=build_x` 覆盖。核频:`gmake CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。其它 Makefile 变量:`DEBUG=1`(调试构建)、`LTO=1`(链接时优化)、`FM_GIT` / `FM_REV`(function-model 的来源与固定版本)、`SOFTFLOAT_LIB`、`DS3_DIR` / `DS3_LIB`(用别处构建好的 DRAMsim3)。
+`make EXTRA_CXXFLAGS="-DCFG_...=..." BUILD_DIR=build_x` 覆盖。核频:`make CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。其它 Makefile 变量:`DEBUG=1`(调试构建)、`LTO=1`(链接时优化)、`FM_GIT` / `FM_REV`(function-model 的来源与固定版本)、`SOFTFLOAT_LIB`、`DS3_DIR` / `DS3_LIB`(用别处构建好的 DRAMsim3)。
 
 ## 运行
 
@@ -88,7 +92,7 @@ SIM_MAX_CYCLES=1000000 ./build/simulator prog.bin      # N 个周期后停止(�
 ## Gate(每次改动后运行)
 
 ```bash
-scripts/build_tests.sh . build/tests                   # Homebrew LLVM,riscv64;额外程序:... build/tests memory-stress-small smc-addi smc-div pf-stress
+scripts/build_tests.sh . build/tests                   # 需 RISC-V 交叉工具链（LLVM/GCC）；额外程序:... build/tests memory-stress-small smc-addi smc-div pf-stress
 bash scripts/run_gate.sh build/simulator results/gate  # 并行;通过 = 周期数等于 results/baseline/baseline.csv
 ```
 
