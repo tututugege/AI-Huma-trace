@@ -30,7 +30,11 @@ enum enum_number_csr_code {
   number_sie = 0x104,
   number_sip = 0x144,
   number_satp = 0x180,
+  number_mvendorid = 0xf11,
+  number_marchid = 0xf12,
+  number_mimpid = 0xf13,
   number_mhartid = 0xf14,
+  number_mconfigptr = 0xf15,
   number_misa = 0x301,
   number_time = 0xc01,
   number_timeh = 0xc81,
@@ -101,7 +105,11 @@ inline int cvt_number_to_csr(int csr_idx) {
     return csr_sip;
   case number_satp:
     return csr_satp;
+  case number_mvendorid:
+  case number_marchid:
+  case number_mimpid:
   case number_mhartid:
+  case number_mconfigptr:
     return csr_mhartid;
   case number_misa:
     return csr_misa;

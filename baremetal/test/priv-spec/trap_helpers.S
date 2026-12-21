@@ -447,4 +447,55 @@ fn_d06_mprv_load:
     csrc mstatus, t2
     ret
 
+/* D20: Mandatory Machine Info CSRs (0xf11 mvendorid, 0xf12 marchid, 0xf13 mimpid, 0xf15 mconfigptr) */
+    .align 2
+    .globl fn_write_mvendorid
+fn_write_mvendorid:
+    li   t0, 1
+    csrw 0xf11, t0
+    ret
+
+    .align 2
+    .globl fn_write_marchid
+fn_write_marchid:
+    li   t0, 1
+    csrw 0xf12, t0
+    ret
+
+    .align 2
+    .globl fn_write_mimpid
+fn_write_mimpid:
+    li   t0, 1
+    csrw 0xf13, t0
+    ret
+
+    .align 2
+    .globl fn_write_mconfigptr
+fn_write_mconfigptr:
+    li   t0, 1
+    csrw 0xf15, t0
+    ret
+
+    .align 2
+    .globl fn_read_mvendorid_lower
+fn_read_mvendorid_lower:
+    csrr t0, 0xf11
+    ecall
+1:  j 1b
+
+    .align 2
+    .globl fn_read_mconfigptr_lower
+fn_read_mconfigptr_lower:
+    csrr t0, 0xf15
+    ecall
+1:  j 1b
+
+/* D21: WFI in lower privilege modes (U-mode / S-mode TW=1 must trap illegal_inst) */
+    .align 2
+    .globl fn_exec_wfi
+fn_exec_wfi:
+    wfi
+    ecall
+1:  j 1b
+
     .option pop

@@ -26,6 +26,13 @@ extern void fn_mmode_ecall(void);
 extern void fn_smode_wait_irq(void);
 extern uint64_t fn_rvc_2b_jump(void);
 extern void fn_d06_mprv_load(void);
+extern void fn_write_mvendorid(void);
+extern void fn_write_marchid(void);
+extern void fn_write_mimpid(void);
+extern void fn_write_mconfigptr(void);
+extern void fn_read_mvendorid_lower(void);
+extern void fn_read_mconfigptr_lower(void);
+extern void fn_exec_wfi(void);
 
 extern volatile uint64_t g_mtrap_cnt, g_mcause, g_mepc, g_mtval, g_mstatus_trap;
 extern volatile uint64_t g_strap_cnt, g_scause, g_sepc, g_stval, g_sstatus_trap;
@@ -50,7 +57,7 @@ static void reset_handlers_and_deleg(void) {
     asm volatile("sfence.vma" ::: "memory");
     CSRW(mtvec, (uint64_t)m_trap_handler);
     CSRW(stvec, (uint64_t)s_trap_handler);
-    CSRC(mstatus, MSTATUS_MIE | MSTATUS_SIE | MSTATUS_MPRV | MSTATUS_TVM | MSTATUS_TSR);
+    CSRC(mstatus, MSTATUS_MIE | MSTATUS_SIE | MSTATUS_MPRV | MSTATUS_TVM | MSTATUS_TW | MSTATUS_TSR);
 }
 
 /* ---- D01: CSR privilege check + TVM satp check ---- */
@@ -492,10 +499,87 @@ static void test_d19(void) {
     }
 }
 
+/* ---- D20: Mandatory RO-0 Machine Info CSRs (mvendorid/marchid/mimpid/mconfigptr) ---- */
+static void test_d20(void) {
+    int ok = 1;
+    reset_handlers_and_deleg();
+
+    /* 20a: M-mode reads succeed (AI-Huma returns 0 for all 4; Spike reports marchid=5) */
+    uint64_t v_vendor = CSRR(0xf11);
+    uint64_t v_arch   = CSRR(0xf12);
+    uint64_t v_imp    = CSRR(0xf13);
+    uint64_t v_cfg    = CSRR(0xf15);
+#ifdef TARGET_SPIKE
+    if (v_vendor != 0 || v_arch != 5 || v_imp != 0 || v_cfg != 0) ok = 0;
+#else
+    if (v_vendor != 0 || v_arch != 0 || v_imp != 0 || v_cfg != 0) ok = 0;
+#endif
+
+    /* 20b: M-mode writes to all 4 RO CSRs trap illegal_inst (2) */
+    void (*wr_fns[4])(void) = {
+        fn_write_mvendorid, fn_write_marchid, fn_write_mimpid, fn_write_mconfigptr
+    };
+    for (int i = 0; i < 4; i++) {
+        clear_trap_logs();
+        run_in_mmode_catch(wr_fns[i]);
+        if (g_mtrap_cnt != 1 || g_mcause != 2ULL) ok = 0;
+    }
+
+    /* 20c: S-mode & U-mode reads trap illegal_inst (2) */
+    clear_trap_logs();
+    run_in_mode(1, 0, fn_read_mvendorid_lower);
+    if (g_mtrap_cnt != 1 || g_mcause != 2ULL) ok = 0;
+
+    clear_trap_logs();
+    run_in_mode(0, 0, fn_read_mconfigptr_lower);
+    if (g_mtrap_cnt != 1 || g_mcause != 2ULL) ok = 0;
+
+    if (ok) report_pass("D20", "mvendorid/marchid/mimpid/mconfigptr RO-0 + priv/write traps");
+    else    report_fail("D20", "Machine Info CSRs read/write/priv behavior broken");
+}
+
+/* ---- D21: WFI privilege & mstatus.TW=1 check ---- */
+static void test_d21(void) {
+    int ok = 1;
+    reset_handlers_and_deleg();
+
+    /* 21a: M-mode WFI with TW=0 and TW=1 both succeed (no trap) */
+    clear_trap_logs();
+    asm volatile("wfi");
+    CSRS(mstatus, MSTATUS_TW);
+    asm volatile("wfi");
+    CSRC(mstatus, MSTATUS_TW);
+    if (g_mtrap_cnt != 0) ok = 0;
+
+    /* 21b: S-mode WFI with TW=0 succeeds (reaches ecall -> mcause=9) */
+    clear_trap_logs();
+    run_in_mode(1, 0, fn_exec_wfi);
+    if (g_mtrap_cnt != 1 || g_mcause != 9ULL) ok = 0;
+
+    /* 21c: S-mode WFI with TW=1 traps illegal_inst (mcause=2, mtval=0x10500073) */
+    clear_trap_logs();
+    run_in_mode(1, MSTATUS_TW, fn_exec_wfi);
+    if (g_mtrap_cnt != 1 || g_mcause != 2ULL || g_mtval != 0x10500073ULL) ok = 0;
+
+    /* 21d: U-mode WFI with TW=0 traps illegal_inst (mcause=2, mtval=0x10500073) */
+    clear_trap_logs();
+    run_in_mode(0, 0, fn_exec_wfi);
+    if (g_mtrap_cnt != 1 || g_mcause != 2ULL || g_mtval != 0x10500073ULL) ok = 0;
+
+    /* 21e: U-mode WFI with TW=1 traps illegal_inst (mcause=2, mtval=0x10500073) */
+    clear_trap_logs();
+    run_in_mode(0, MSTATUS_TW, fn_exec_wfi);
+    if (g_mtrap_cnt != 1 || g_mcause != 2ULL || g_mtval != 0x10500073ULL) ok = 0;
+
+    CSRC(mstatus, MSTATUS_TW);
+    if (ok) report_pass("D21", "WFI M/S(TW=0) legal, S(TW=1) & U trap illegal_inst with mtval");
+    else    report_fail("D21", "WFI privilege / mstatus.TW check broken");
+}
+
 int main(void) {
     park_platform_timer();
     reset_handlers_and_deleg();
-    puts_uart("=== priv_csr_trap (D01-D08, D10-D11, D13-D19) ===\n");
+    puts_uart("=== priv_csr_trap (D01-D08, D10-D11, D13-D21) ===\n");
 
     test_d01();
     test_d02();
@@ -514,6 +598,8 @@ int main(void) {
     test_d17();
     test_d18();
     test_d19();
+    test_d20();
+    test_d21();
 
     puts_uart("SUMMARY priv_csr_trap: pass=");
     put_dec((uint64_t)g_pass_cnt);

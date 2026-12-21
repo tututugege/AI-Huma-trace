@@ -226,8 +226,10 @@ void Csr::csr_write(const Regs &q, Regs &d) {
   if (!(w.commit && w.we)) return;
 
   const int csr_idx = w.idx;
-  // D02/D03: mhartid and misa are hardwired read-only
+  // D02/D03: mhartid and misa (plus mandatory RO-0 Machine Info CSRs) are hardwired read-only
   if (csr_idx == number_mhartid || csr_idx == number_misa) return;
+  if (csr_idx == number_mvendorid || csr_idx == number_marchid ||
+      csr_idx == number_mimpid || csr_idx == number_mconfigptr) return;
 
   // D12: for mip/sip RMW, old_val reads stored software bits (seip_sw only, NOT seip_ext).
   const xlen_t deleg = q.CSR_RegFile[csr_mideleg] & kDelegBits;

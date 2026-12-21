@@ -15,6 +15,7 @@ bool is_known_csr(uint32_t c) {
   case number_mscratch: case number_mstatus: case number_mideleg: case number_medeleg: case number_sepc:
   case number_stvec: case number_scause: case number_sscratch: case number_stval: case number_sstatus:
   case number_sie: case number_sip: case number_satp: case number_mhartid: case number_misa:
+  case number_mvendorid: case number_marchid: case number_mimpid: case number_mconfigptr:
     return true;
   case number_fflags: case number_frm: case number_fcsr:
     return true;

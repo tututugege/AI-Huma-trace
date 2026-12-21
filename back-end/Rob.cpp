@@ -34,6 +34,7 @@ inline bool rob_is_exception(const Uop &u) { return rob_is_page_fault(u) || u.il
 inline bool rob_is_priv_illegal(const Uop &u, uint8_t priv, xlen_t mstatus) {
   const InstType t = rob_type(u);
   const bool tvm = ((mstatus >> 20) & 1u) != 0;
+  const bool tw  = ((mstatus >> 21) & 1u) != 0;
   const bool tsr = ((mstatus >> 22) & 1u) != 0;
   if (t == CSR) {
     const uint32_t csr_addr = static_cast<uint32_t>(u->csr_idx);
@@ -47,6 +48,7 @@ inline bool rob_is_priv_illegal(const Uop &u, uint8_t priv, xlen_t mstatus) {
   if (t == MRET) return priv != 3u;
   if (t == SRET) return (priv == 0u) || (priv == 1u && tsr);
   if (t == SFENCE_VMA) return (priv == 0u) || (priv == 1u && tvm);
+  if (t == WFI) return (priv == 0u) || (priv == 1u && tw);
   return false;
 }
 inline bool rob_is_wfi(const Uop &u) { return rob_type(u) == WFI; }
@@ -234,7 +236,7 @@ void Rob::single_actions(const Uop &u, bool priv_illegal) {
   const bool flush_inst = rob_is_flush_inst(u), wfi = rob_is_wfi(u), intr = out.rob2csr.interrupt_resp;
   if (flush_inst || intr || wfi) {
     xlen_t pc = 0;
-    if (flush_inst || intr) {
+    if (flush_inst || intr || priv_illegal) {
       Assert(!is_empty());
       pc = head_pc_.pc;
       bc.is_rvc = head_pc_.is_rvc;
