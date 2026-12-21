@@ -71,7 +71,7 @@ inline int div_radix4_latency(const ExuInst &inst) {
   }
   if (b_mag == 0 || a_mag < b_mag) return 3;
   const int diff = __builtin_clzll(b_mag) - __builtin_clzll(a_mag);
-  const int iters = (diff >> 1) + 1;
+  const int iters = (diff + 3) >> 1;
   return 1 + (iters < 2 ? 2 : iters);
 }
 

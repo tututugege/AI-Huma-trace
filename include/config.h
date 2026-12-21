@@ -423,16 +423,16 @@ constexpr int IQ_INT_ENQ_WIDTH = 4;
 #define CFG_FP_I2F_LAT 3     // integer -> FP moves and conversions (issued from an integer port)
 #endif
 #ifndef CFG_FP_FDIV_S_LAT
-#define CFG_FP_FDIV_S_LAT 12
+#define CFG_FP_FDIV_S_LAT 16
 #endif
 #ifndef CFG_FP_FDIV_D_LAT
-#define CFG_FP_FDIV_D_LAT 20
+#define CFG_FP_FDIV_D_LAT 31
 #endif
 #ifndef CFG_FP_FSQRT_S_LAT
-#define CFG_FP_FSQRT_S_LAT 14
+#define CFG_FP_FSQRT_S_LAT 13
 #endif
 #ifndef CFG_FP_FSQRT_D_LAT
-#define CFG_FP_FSQRT_D_LAT 24
+#define CFG_FP_FSQRT_D_LAT 27
 #endif
 constexpr int FP_FMA_LAT = CFG_FP_FMA_LAT - 1, FP_MISC_LAT = CFG_FP_MISC_LAT - 1, FP_I2F_LAT = CFG_FP_I2F_LAT - 1;
 constexpr int FP_FDIV_S_LAT = CFG_FP_FDIV_S_LAT - 1, FP_FDIV_D_LAT = CFG_FP_FDIV_D_LAT - 1;
@@ -584,7 +584,7 @@ constexpr int LSU_RAWQ_SIZE = CFG_LSU_RAWQ_SIZE;  // physical sidecar RAW violat
 #define CONFIG_MUL_LATENCY 3
 #endif
 #ifndef CONFIG_DIV_LATENCY
-#define CONFIG_DIV_LATENCY 33
+#define CONFIG_DIV_LATENCY 34
 #endif
 constexpr int MUL_MAX_LATENCY = CONFIG_MUL_LATENCY;
 constexpr int DIV_MAX_LATENCY = CONFIG_DIV_LATENCY;
