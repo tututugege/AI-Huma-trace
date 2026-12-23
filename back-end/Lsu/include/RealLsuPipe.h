@@ -262,6 +262,7 @@ struct LsuPipeState {
   wire<1> vio_pending = 0;                  // W10A: stage-2 pure-FF violation pending (matches lp_rawq |vio_req_q)
   uint32_t ldq_mask = 0;                    // bit i set iff ldq[i].st != L_EMPTY (LSU_RQ_SIZE <= 32)
   uint32_t ldq_rpw_mask = 0;                // bit i set iff ldq[i].st == L_RPW
+  uint32_t ldq_rdy_mask = 0;                // bit i set iff ldq[i].st == L_RDY
   uint32_t ldq_wbp_mask = 0;                // bit i set iff ldq[i].st == L_WBP
   uint32_t ldq_miss_mask = 0;               // bit i set iff ldq[i].st != L_EMPTY && ldq[i].miss
   uint64_t ldmeta_mask = 0;                 // bit i set iff ldmeta[i].v != 0 (LDQ_SIZE <= 64)
@@ -309,6 +310,22 @@ struct PCycle {
   uint8_t wcb_enq_pop = 0;       // bit rank (0..3): committed STQ head+rank accepted into Micro-WCB this cycle
   bool wcb_drain_hit = false;    // Micro-WCB drain completed (REPLAY_HIT) this cycle
   uint8_t wcb_drain_hit_mask = 0; // per-slot bitmask of Micro-WCB slots freed (HIT) this cycle
+};
+
+// Compact SoA shadow of registered pcur_.stq[STQ_SIZE] for branchless AVX2/NEON STQ CAM & trp lookup.
+struct StqCamSoa {
+  uint64_t live_mask = 0;
+  uint64_t va_only_mask = 0;
+  uint64_t pa_mask = 0;
+  uint64_t pa_wrap_mask = 0;
+  uint64_t unk_mask = 0;
+  uint64_t ss_v_mask = 0;
+  uint64_t trp_mask = 0;
+  alignas(32) uint32_t pa_lo_b[STQ_SIZE] = {};
+  alignas(32) uint32_t pa_hi_b[STQ_SIZE] = {};
+  alignas(32) uint16_t va_lo[STQ_SIZE] = {};
+  alignas(32) uint16_t va_hi[STQ_SIZE] = {};
+  alignas(32) uint8_t ssid[STQ_SIZE] = {};
 };
 
 }  // namespace lp

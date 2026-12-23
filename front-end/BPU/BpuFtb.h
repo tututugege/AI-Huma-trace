@@ -9,6 +9,7 @@
 #include "BpuExTage.h"
 #include "BpuLoopHw.h"
 #include "BpuSc.h"
+#include "simd_ops.h"
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -260,8 +261,10 @@ struct PlruArray {
 
 // Set-associative FTB table (used for S0 uFTB FF and S1/S2 Main FTB 4-Bank 1RW)
 struct FtbTab {
+  static constexpr uint16_t kInvalidTag = 0xFFFFu;
   int N = 0, W = 1, S = 1, set_bits = 0, tag_bits = 14, tgt_bits = 0;
   std::vector<FtbEnt> e;
+  std::vector<uint16_t> tags;  // compact SoA shadow: valid ? tag : 0xFFFFu (tag_bits <= 14 < 15)
   PlruArray plru;
   std::vector<uint8_t> rrpv;
   FtbWrBypass wrb;
@@ -279,9 +282,26 @@ struct FtbTab {
     tag_bits = tb;
     tgt_bits = tgtb;
     e.assign(static_cast<size_t>(S) * W, FtbEnt{});
+    tags.assign(static_cast<size_t>(S) * W, kInvalidTag);
     plru.init(S, W);
     rrpv.assign(static_cast<size_t>(S) * W, 3);
     wrb.reset();
+  }
+
+  inline void sync_tag(uint32_t s, int w) {
+    const FtbEnt &en = e[s * W + w];
+    tags[s * W + w] = en.valid ? en.tag : kInvalidTag;
+  }
+  inline void write_ent(uint32_t s, int w, const FtbEnt &ent) {
+    e[s * W + w] = ent;
+    tags[s * W + w] = ent.valid ? ent.tag : kInvalidTag;
+  }
+  inline int find_tag_way(uint32_t s, uint16_t t) const {
+    const uint16_t *row = &tags[s * W];
+    if (W == 8) return simd::find_u16_8(row, t);
+    if (W == 4) return simd::find_u16_4(row, t);
+    for (int w = 0; w < W; w++) if (row[w] == t) return w;
+    return -1;
   }
 
   uint32_t index(pc_t base) const {
@@ -301,13 +321,11 @@ struct FtbTab {
   const FtbEnt *lookup_ptr(pc_t base, uint32_t &set_out, uint8_t &way_out) const {
     const uint32_t s = index(base);
     const uint16_t t = tag(base);
-    for (int w = 0; w < W; w++) {
-      const FtbEnt &en = e[s * W + w];
-      if (en.valid && en.tag == t) {
-        set_out = s;
-        way_out = static_cast<uint8_t>(w);
-        return &en;
-      }
+    const int w = find_tag_way(s, t);
+    if (w >= 0) {
+      set_out = s;
+      way_out = static_cast<uint8_t>(w);
+      return &e[s * W + w];
     }
     return nullptr;
   }
@@ -315,17 +333,15 @@ struct FtbTab {
   bool lookup(pc_t base, FtbEnt &out, LookupMeta *meta_out = nullptr) const {
     const uint32_t s = index(base);
     const uint16_t t = tag(base);
-    int inv_w = -1;
-    for (int w = 0; w < W; w++) {
+    const int w = find_tag_way(s, t);
+    if (w >= 0) {
       const FtbEnt &en = e[s * W + w];
-      if (!en.valid && inv_w < 0) inv_w = w;
-      if (en.valid && en.tag == t) {
-        out = en;
-        if (meta_out) { meta_out->hit = true; meta_out->set = s; meta_out->way = static_cast<uint8_t>(w); meta_out->ent = en; }
-        return true;
-      }
+      out = en;
+      if (meta_out) { meta_out->hit = true; meta_out->set = s; meta_out->way = static_cast<uint8_t>(w); meta_out->ent = en; }
+      return true;
     }
     if (meta_out) {
+      const int inv_w = find_tag_way(s, kInvalidTag);
       meta_out->hit = false;
       meta_out->set = s;
       meta_out->way = (inv_w >= 0) ? static_cast<uint8_t>(inv_w) : plru.victim(s);
@@ -376,8 +392,10 @@ struct AftbWayWrb {
 
 // 3-Block Ahead 1-Bank 1RW SRAM FTB (512x8w -> 12x sm12_hsrf_512x72_wm, PC-only index, S2 FastFill only)
 struct AftbTab {
+  static constexpr uint16_t kInvalidTag = 0xFFFFu;
   int S = AFTB_SETS, W = AFTB_WAYS, B = AFTB_BANKS, set_bits = 9, tag_bits = AFTB_TAGB;
   std::vector<FtbEnt> e;
+  std::vector<uint16_t> tags;  // compact 16B/set tag shadow (valid ? tag : 0xFFFFu)
   PlruArray plru;
   AftbWayWrb wrb;
 
@@ -388,6 +406,7 @@ struct AftbTab {
     set_bits = ceil_log2_u32(static_cast<uint32_t>(S));
     tag_bits = AFTB_TAGB;
     e.assign(static_cast<size_t>(S) * W, FtbEnt{});
+    tags.assign(static_cast<size_t>(S) * W, kInvalidTag);
     plru.init(S, W);
     wrb.reset();
   }
@@ -404,29 +423,29 @@ struct AftbTab {
     return static_cast<uint16_t>(t & ((1u << tag_bits) - 1u));
   }
 
-  void read_set(pc_t key_base, FtbEnt out_set[AFTB_WAYS]) const {
+  void read_set(pc_t key_base, FtbEnt out_set[AFTB_WAYS], uint16_t out_tags[AFTB_WAYS] = nullptr) const {
     const uint32_t s = index(key_base);
     for (int w = 0; w < W; w++) out_set[w] = e[s * W + w];
+    if (out_tags) std::memcpy(out_tags, &tags[s * W], sizeof(uint16_t) * AFTB_WAYS);
+  }
+
+  const FtbEnt *match_set_ptr(pc_t cur_base, const FtbEnt in_set[AFTB_WAYS],
+                              const uint16_t in_tags[AFTB_WAYS],
+                              uint8_t &hit_way, bool &inv_v, uint8_t &inv_way) const {
+    const uint16_t tg = tag(cur_base);
+    const int hw = simd::find_u16_8(in_tags, tg);
+    const int iw = simd::find_u16_8(in_tags, kInvalidTag);
+    inv_v = (iw >= 0);
+    inv_way = (iw >= 0) ? static_cast<uint8_t>(iw) : 0;
+    hit_way = (hw >= 0) ? static_cast<uint8_t>(hw) : 0;
+    return (hw >= 0) ? &in_set[hw] : nullptr;
   }
 
   const FtbEnt *match_set_ptr(pc_t cur_base, const FtbEnt in_set[AFTB_WAYS],
                               uint8_t &hit_way, bool &inv_v, uint8_t &inv_way) const {
-    const uint16_t tg = tag(cur_base);
-    inv_v = false;
-    inv_way = 0;
-    hit_way = 0;
-    const FtbEnt *hit = nullptr;
-    for (int w = 0; w < W; w++) {
-      if (!in_set[w].valid && !inv_v) {
-        inv_v = true;
-        inv_way = static_cast<uint8_t>(w);
-      }
-      if (!hit && in_set[w].valid && in_set[w].tag == tg) {
-        hit = &in_set[w];
-        hit_way = static_cast<uint8_t>(w);
-      }
-    }
-    return hit;
+    uint16_t tmp_tags[AFTB_WAYS];
+    for (int w = 0; w < AFTB_WAYS; w++) tmp_tags[w] = in_set[w].valid ? in_set[w].tag : kInvalidTag;
+    return match_set_ptr(cur_base, in_set, tmp_tags, hit_way, inv_v, inv_way);
   }
 
   bool match_set(pc_t cur_base, const FtbEnt in_set[AFTB_WAYS], FtbEnt &out_ent,
@@ -454,6 +473,7 @@ struct AftbTab {
   void write_way(uint32_t s, uint8_t w, const FtbEnt &ent) {
     if (w >= W) return;
     e[s * W + w] = ent;
+    tags[s * W + w] = ent.valid ? ent.tag : kInvalidTag;
   }
 };
 
@@ -618,6 +638,7 @@ struct FtbAhPipe {
   uint16_t key_ex_fh[EX_FH_K][EX_TN] = {};
   FtbAhRaw raw{};
   FtbEnt aftb_set[AFTB_WAYS]{};
+  uint16_t aftb_tags[AFTB_WAYS] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
 };
 
 struct FtbRaw {
@@ -882,7 +903,7 @@ struct BpuFtb {
     info.uftb_hit = (u_ptr != nullptr);
     const FtbEnt *a_ptr = nullptr;
     if (ah_src && ah_src->valid) {
-      a_ptr = aftb_.match_set_ptr(base, ah_src->aftb_set, info.aftb_way, info.aftb_inv_v, info.aftb_inv_way);
+      a_ptr = aftb_.match_set_ptr(base, ah_src->aftb_set, ah_src->aftb_tags, info.aftb_way, info.aftb_inv_v, info.aftb_inv_way);
       info.aftb_hit = (a_ptr != nullptr);
     }
     // AFTB_PRIO=1: full 4-slot AFTB wins over Compact 2-Slot uFTB whenever AFTB hits

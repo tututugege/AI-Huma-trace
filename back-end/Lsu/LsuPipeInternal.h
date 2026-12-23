@@ -13,6 +13,7 @@
 #include "trace_hook.h"
 #include "MsData.h"
 #include "mmio_address_map.h"
+#include "simd_ops.h"
 #include "util.h"
 #include <algorithm>
 #include <cstdint>
@@ -35,6 +36,16 @@ namespace lsu_pipe_detail {
 
 
 inline uint32_t stq_rank(uint32_t idx, uint32_t head) { return (idx + STQ_SIZE - head) % STQ_SIZE; }
+inline uint64_t stq_ring_mask(uint32_t head, uint32_t count) {
+  static_assert(STQ_SIZE == 64, "stq_ring_mask assumes STQ_SIZE == 64");
+  if (count == 0) return 0ULL;
+  if (count >= STQ_SIZE) return ~0ULL;
+  const uint64_t lo = (1ULL << count) - 1ULL;
+  const uint32_t sh = head & (STQ_SIZE - 1);
+  if (sh + count <= STQ_SIZE) return lo << sh;
+  const uint32_t wrap = sh + count - STQ_SIZE;
+  return (lo << sh) | ((1ULL << wrap) - 1ULL);
+}
 inline uint32_t ld_width(uint32_t func3) { return get_mem_width(func3); }
 
 enum Rel { DISJOINT = 0, COVER = 1, PARTIAL = 2 };
@@ -106,6 +117,94 @@ inline CamRes stq_cam(const LsuPipeState &s, const LsuPipeState &n, stq_mask_t o
       r.v = true;
       r.idx = j;
     }
+  }
+  r.unk = unk_rank > best;
+  r.mdp_blk = r.v && best_unk && spec_ok;
+  r.lo_tag = static_cast<uint8_t>(r.v ? ((h + uint32_t(best) + 1u) % (2u * STQ_SIZE)) : h);
+  return r;
+}
+
+// Branchless AVX2/NEON SoA STQ CAM (exact equivalent of stq_cam(pcur, pcur, 0, l, true, spec_ok)).
+inline CamRes stq_cam_simd(const LsuPipeState &s, const StqCamSoa &soa, const PLdq &l, bool spec_ok) {
+  CamRes r;
+  const uint32_t head = s.stq_head;
+  const uint32_t h = (s.stq_head_flag ? STQ_SIZE : 0) + head;
+  const uint32_t b = (l.snap_flag ? STQ_SIZE : 0) + l.snap_idx;
+  const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), s.stq_count);
+  if (older == 0) {
+    r.lo_tag = static_cast<uint8_t>(h);
+    return r;
+  }
+  const uint64_t older_m = stq_ring_mask(head, older);
+  const uint32_t lw = ld_width(l.uop().func3);
+  uint64_t conflict_pa = 0ULL;
+  if (const uint64_t pa_m = older_m & soa.pa_mask) {
+    if (l.paddr <= 0xFFFFFFFFu - lw) {
+      const uint32_t l0_b = static_cast<uint32_t>(l.paddr) ^ 0x80000000u;
+      const uint32_t l1_b = static_cast<uint32_t>(l.paddr + lw) ^ 0x80000000u;
+      for (int c = 0; c < 8; ++c) {
+        const uint32_t cm = static_cast<uint32_t>(pa_m >> (c * 8)) & 0xFFu;
+        if (!cm) continue;
+        const uint32_t hm = simd::range_overlap_u32b_8(soa.pa_lo_b + c * 8, soa.pa_hi_b + c * 8, l0_b, l1_b) & cm;
+        conflict_pa |= static_cast<uint64_t>(hm) << (c * 8);
+      }
+    } else {
+      for (uint64_t m = pa_m; m; m &= m - 1) {
+        const int j = __builtin_ctzll(m);
+        if (range_rel(l.paddr, lw, s.stq[j].paddr, ld_width(s.stq[j].func3), 32) != DISJOINT)
+          conflict_pa |= 1ULL << j;
+      }
+    }
+  }
+  if (uint64_t wm = older_m & soa.pa_wrap_mask) {
+    for (; wm; wm &= wm - 1) {
+      const int j = __builtin_ctzll(wm);
+      if (range_rel(l.paddr, lw, s.stq[j].paddr, ld_width(s.stq[j].func3), 32) != DISJOINT)
+        conflict_pa |= 1ULL << j;
+    }
+  }
+  uint64_t conflict_va = 0ULL;
+  if (const uint64_t va_m = older_m & soa.va_only_mask) {
+    const uint16_t lv0 = static_cast<uint16_t>(l.vaddr & 0xFFFu);
+    const uint16_t lv1 = static_cast<uint16_t>(lv0 + lw);
+    for (int c = 0; c < 4; ++c) {
+      const uint32_t cm = static_cast<uint32_t>(va_m >> (c * 16)) & 0xFFFFu;
+      if (!cm) continue;
+      const uint32_t hm = simd::range_overlap_i16_16(soa.va_lo + c * 16, soa.va_hi + c * 16, lv0, lv1) & cm;
+      conflict_va |= static_cast<uint64_t>(hm) << (c * 16);
+    }
+  }
+  uint64_t conflict_unk = 0ULL;
+  if (const uint64_t unk_m = older_m & soa.unk_mask) {
+    if (!spec_ok) {
+      conflict_unk = unk_m;
+    } else {
+      uint64_t ss_blk = 0ULL;
+      if (const uint64_t ss_m = l.ss_v ? (unk_m & soa.ss_v_mask) : 0ULL) {
+        const uint8_t lssid = static_cast<uint8_t>(l.ssid);
+        if (ss_m & 0xFFFFFFFFULL)
+          ss_blk |= static_cast<uint64_t>(simd::eq_u8_32(soa.ssid, lssid)) & (ss_m & 0xFFFFFFFFULL);
+        if (ss_m >> 32)
+          ss_blk |= (static_cast<uint64_t>(simd::eq_u8_32(soa.ssid + 32, lssid)) << 32) & ss_m;
+      }
+      r.skip = unk_m & ~ss_blk;
+      conflict_unk = ss_blk;
+    }
+  }
+  const uint64_t conflict_m = conflict_pa | conflict_va | conflict_unk;
+  int best = -1;
+  bool best_unk = false;
+  if (conflict_m) {
+    const uint64_t rc = simd::rotr64(conflict_m, head);
+    best = 63 - __builtin_clzll(rc);
+    r.v = true;
+    r.idx = static_cast<uint8_t>((head + static_cast<uint32_t>(best)) & (STQ_SIZE - 1));
+    best_unk = ((conflict_unk >> r.idx) & 1ULL) != 0;
+  }
+  int unk_rank = -1;
+  if (r.skip) {
+    const uint64_t rs = simd::rotr64(static_cast<uint64_t>(r.skip), head);
+    unk_rank = 63 - __builtin_clzll(rs);
   }
   r.unk = unk_rank > best;
   r.mdp_blk = r.v && best_unk && spec_ok;

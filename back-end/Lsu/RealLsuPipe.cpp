@@ -22,7 +22,7 @@ void RealLsu::seq_pipe() {
   using namespace lp;
   const LsuPipeState &n = pnxt;
   LsuPipeState &c = pcur_;
-  uint32_t ldq_m = 0, ldq_rpw_m = 0, ldq_wbp_m = 0, ldq_miss_m = 0;
+  uint32_t ldq_m = 0, ldq_rpw_m = 0, ldq_rdy_m = 0, ldq_wbp_m = 0, ldq_miss_m = 0;
   static_assert(LSU_RQ_SIZE <= 32, "ldq bitmasks assume LSU_RQ_SIZE <= 32");
   for (int i = 0; i < LSU_RQ_SIZE; i++) {
     if (c.ldq[i].st != L_EMPTY || n.ldq[i].st != L_EMPTY) {
@@ -31,6 +31,7 @@ void RealLsu::seq_pipe() {
         const uint32_t b = 1u << i;
         ldq_m |= b;
         if (c.ldq[i].st == L_RPW) ldq_rpw_m |= b;
+        else if (c.ldq[i].st == L_RDY) ldq_rdy_m |= b;
         else if (c.ldq[i].st == L_WBP) ldq_wbp_m |= b;
         if (c.ldq[i].miss) ldq_miss_m |= b;
       }
@@ -46,6 +47,9 @@ void RealLsu::seq_pipe() {
 #endif
     }
   }
+  static_assert(STQ_SIZE == 64, "StqCamSoa assumes STQ_SIZE == 64");
+  const uint64_t old_stq_live = stq_ring_mask(c.stq_head, c.stq_count);
+  const uint64_t new_stq_live = stq_ring_mask(n.stq_head, n.stq_count);
 #ifdef LSU_SEQ_POISON
   bool live[STQ_SIZE] = {};
   for (uint32_t k = 0; k < c.stq_count; k++) live[(c.stq_head + k) % STQ_SIZE] = true;
@@ -54,24 +58,95 @@ void RealLsu::seq_pipe() {
     if (live[i]) c.stq[i] = n.stq[i];
     else { std::memset(&c.stq[i], 0xA5, sizeof(PStq)); std::memset(&pnxt.stq[i], 0xA5, sizeof(PStq)); }
   }
-#else
-  {
-    static_assert(STQ_SIZE <= 64 && is_power_of_two_u64(STQ_SIZE), "stq_mask assumes power-of-two STQ_SIZE <= 64");
-    auto ring_mask = [](uint32_t head, uint32_t count) -> uint64_t {
-      if (count == 0) return 0;
-      if (count >= STQ_SIZE) return (STQ_SIZE == 64) ? ~0ULL : ((1ULL << STQ_SIZE) - 1ULL);
-      const uint64_t lo = (1ULL << count) - 1ULL;
-      const uint32_t sh = head & (STQ_SIZE - 1);
-      if (sh + count <= STQ_SIZE) return lo << sh;
-      const uint32_t wrap = sh + count - STQ_SIZE;
-      return (lo << sh) | ((1ULL << wrap) - 1ULL);
-    };
-    uint64_t stq_mask = ring_mask(c.stq_head, c.stq_count) | ring_mask(n.stq_head, n.stq_count);
-    for (uint64_t m = stq_mask; m; m &= m - 1) {
-      const int i = __builtin_ctzll(m);
-      c.stq[i] = n.stq[i];
+  uint64_t va_only_m = 0, pa_m = 0, pa_wrap_m = 0, unk_m = 0, ssv_m = 0, trp_m = 0;
+  for (uint64_t m = new_stq_live; m; m &= m - 1) {
+    const int i = __builtin_ctzll(m);
+    const PStq &st = c.stq[i];
+    const uint64_t bit = 1ULL << i;
+    if (st.trp) trp_m |= bit;
+    if (!st.suppress) {
+      if (!st.va_v) {
+        unk_m |= bit;
+        if (st.ss_v) { ssv_m |= bit; stq_soa_.ssid[i] = static_cast<uint8_t>(st.ssid); }
+      } else if (st.pa_v) {
+        const uint32_t sw = ld_width(st.func3);
+        if (st.paddr <= 0xFFFFFFFFu - sw) {
+          pa_m |= bit;
+          stq_soa_.pa_lo_b[i] = st.paddr ^ 0x80000000u;
+          stq_soa_.pa_hi_b[i] = (st.paddr + sw) ^ 0x80000000u;
+        } else {
+          pa_wrap_m |= bit;
+        }
+      } else {
+        const uint32_t sw = ld_width(st.func3);
+        const uint16_t v0 = static_cast<uint16_t>(st.vaddr & 0xFFFu);
+        va_only_m |= bit;
+        stq_soa_.va_lo[i] = v0;
+        stq_soa_.va_hi[i] = static_cast<uint16_t>(v0 + sw);
+      }
     }
   }
+  stq_soa_.live_mask = new_stq_live;
+  stq_soa_.va_only_mask = va_only_m;
+  stq_soa_.pa_mask = pa_m;
+  stq_soa_.pa_wrap_mask = pa_wrap_m;
+  stq_soa_.unk_mask = unk_m;
+  stq_soa_.ss_v_mask = ssv_m;
+  stq_soa_.trp_mask = trp_m;
+#else
+  // Incremental SoA update: clip masks to new_stq_live in O(1), and only refresh slots whose CAM state changed.
+  uint64_t va_only_m = stq_soa_.va_only_mask & new_stq_live;
+  uint64_t pa_m = stq_soa_.pa_mask & new_stq_live;
+  uint64_t pa_wrap_m = stq_soa_.pa_wrap_mask & new_stq_live;
+  uint64_t unk_m = stq_soa_.unk_mask & new_stq_live;
+  uint64_t ssv_m = stq_soa_.ss_v_mask & new_stq_live;
+  uint64_t trp_m = stq_soa_.trp_mask & new_stq_live;
+  for (uint64_t m = old_stq_live | new_stq_live; m; m &= m - 1) {
+    const int i = __builtin_ctzll(m);
+    const uint64_t bit = 1ULL << i;
+    const PStq &ns = n.stq[i];
+    if (new_stq_live & bit) {
+      const PStq &cs = c.stq[i];
+      const bool changed = !(old_stq_live & bit) || cs.id != ns.id ||
+                           cs.va_v != ns.va_v || cs.pa_v != ns.pa_v ||
+                           cs.suppress != ns.suppress || cs.trp != ns.trp;
+      if (__builtin_expect(changed, 0)) {
+        const uint64_t nbit = ~bit;
+        va_only_m &= nbit; pa_m &= nbit; pa_wrap_m &= nbit;
+        unk_m &= nbit; ssv_m &= nbit; trp_m &= nbit;
+        if (ns.trp) trp_m |= bit;
+        if (!ns.suppress) {
+          if (!ns.va_v) {
+            unk_m |= bit;
+            if (ns.ss_v) { ssv_m |= bit; stq_soa_.ssid[i] = static_cast<uint8_t>(ns.ssid); }
+          } else if (ns.pa_v) {
+            const uint32_t sw = ld_width(ns.func3);
+            if (ns.paddr <= 0xFFFFFFFFu - sw) {
+              pa_m |= bit;
+              stq_soa_.pa_lo_b[i] = ns.paddr ^ 0x80000000u;
+              stq_soa_.pa_hi_b[i] = (ns.paddr + sw) ^ 0x80000000u;
+            } else {
+              pa_wrap_m |= bit;
+            }
+          } else {
+            const uint32_t sw = ld_width(ns.func3);
+            const uint16_t v0 = static_cast<uint16_t>(ns.vaddr & 0xFFFu);
+            va_only_m |= bit;
+            stq_soa_.va_lo[i] = v0;
+            stq_soa_.va_hi[i] = static_cast<uint16_t>(v0 + sw);
+          }
+        }
+      }
+    }
+    c.stq[i] = ns;
+  }
+  stq_soa_.live_mask = new_stq_live;
+  stq_soa_.va_only_mask = va_only_m;
+  stq_soa_.pa_mask = pa_m;
+  stq_soa_.pa_wrap_mask = pa_wrap_m;
+  stq_soa_.unk_mask = unk_m;
+  stq_soa_.ss_v_mask = ssv_m;
+  stq_soa_.trp_mask = trp_m;
 #endif
   // Update 256-bit registered STQ word bloom filter from cycle-start live STQ entries + accepted STAs (vaddr[10:3])
   pnxt.stq_bloom[0] = pnxt.stq_bloom[1] = pnxt.stq_bloom[2] = pnxt.stq_bloom[3] = 0;
@@ -122,6 +197,7 @@ void RealLsu::seq_pipe() {
   }
   c.ldq_mask = pnxt.ldq_mask = ldq_m;
   c.ldq_rpw_mask = pnxt.ldq_rpw_mask = ldq_rpw_m;
+  c.ldq_rdy_mask = pnxt.ldq_rdy_mask = ldq_rdy_m;
   c.ldq_wbp_mask = pnxt.ldq_wbp_mask = ldq_wbp_m;
   c.ldq_miss_mask = pnxt.ldq_miss_mask = ldq_miss_m;
   c.ldmeta_mask = pnxt.ldmeta_mask = next_ldmeta_m;

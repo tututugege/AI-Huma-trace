@@ -250,29 +250,14 @@ void DataPrefetcher::seq_berti_hw() {
 
   // 3. Stage F1: pfi/infl fill CAM match (from 1-cycle registered fill_r_q_); W5-D F1->F2 pipeline cut
   const uint32_t fill_pline = fill_r_line_;
-  int pfi_fill_idx = -1;
-  uint32_t pfi_fill_t = 0;
-  if (fill_r_v_) {
-    for (int i = 0; i < BertiHw::PFI_N; i++) {
-      if (bertihw_.pfi[i].v && bertihw_.pfi[i].pline == fill_pline) {
-        pfi_fill_idx = i;
-        pfi_fill_t = bertihw_.pfi[i].t;
-        break;
-      }
-    }
-  }
-  int infl_fill_idx = -1;
+  int pfi_fill_idx = fill_r_v_ ? bertihw_.find_pfi(fill_pline) : -1;
+  uint32_t pfi_fill_t = (pfi_fill_idx >= 0) ? bertihw_.pfi[pfi_fill_idx].t : 0;
+  int infl_fill_idx = (fill_r_v_ && !fill_r_is_pf_) ? bertihw_.find_infl(fill_pline) : -1;
   uint32_t infl_fill_pc = 0, infl_fill_vline = 0, infl_fill_t = 0;
-  if (fill_r_v_ && !fill_r_is_pf_) {
-    for (int i = 0; i < BertiHw::INFL; i++) {
-      if (bertihw_.infl[i].v && bertihw_.infl[i].pline == fill_pline) {
-        infl_fill_idx = i;
-        infl_fill_pc = bertihw_.infl[i].pc;
-        infl_fill_vline = bertihw_.infl[i].vline;
-        infl_fill_t = bertihw_.infl[i].t;
-        break;
-      }
-    }
+  if (infl_fill_idx >= 0) {
+    infl_fill_pc = bertihw_.infl[infl_fill_idx].pc;
+    infl_fill_vline = bertihw_.infl[infl_fill_idx].vline;
+    infl_fill_t = bertihw_.infl[infl_fill_idx].t;
   }
 
   const bool infl_fl_any = (infl_fill_idx >= 0);
@@ -284,12 +269,7 @@ void DataPrefetcher::seq_berti_hw() {
   const uint16_t f2_fl_lat =
       (f1_pfi_v_q_ && f2_pfi_diff <= 4000u && f2_pf_fill_lat > f2_dem_lat) ? f2_pf_fill_lat : f2_dem_lat;
 
-  int pfl_wr_idx = -1;
-  if (f1_pfi_is_pf_q_ && f1_pfi_v_q_) {
-    for (int k = 0; k < BertiHw::PFL_N; k++) {
-      if (bertihw_.pfl[k].v && bertihw_.pfl[k].pline == f1_pfi_pline_q_) { pfl_wr_idx = k; break; }
-    }
-  }
+  int pfl_wr_idx = (f1_pfi_is_pf_q_ && f1_pfi_v_q_) ? bertihw_.find_pfl(f1_pfi_pline_q_) : -1;
 
   TimelyStrideHw::LatFb next_lat_fb{};
   if (f1_infl_v_q_) {
@@ -307,29 +287,24 @@ void DataPrefetcher::seq_berti_hw() {
     for (int i = 1; i < bertihw_.trnq_n; i++) bertihw_.trnq[i - 1] = bertihw_.trnq[i];
     bertihw_.trnq_n--;
     if (trn_ev.miss) {
-      bool have = false;
-      for (int i = 0; i < BertiHw::INFL; i++) {
-        if (i != infl_fill_idx && bertihw_.infl[i].v && bertihw_.infl[i].pline == trn_ev.pline) have = true;
-      }
+      const bool have = bertihw_.find_infl(trn_ev.pline, infl_fill_idx) >= 0;
       if (!have) {
-        if (infl_fill_idx >= 0) { bertihw_.infl[infl_fill_idx].v = false; infl_fill_idx = -1; }
-        bertihw_.infl[bertihw_.infl_ptr] = {true, trn_ev.pline, trn_ev.vline, trn_ev.pc, bertihw_.cyc};
+        if (infl_fill_idx >= 0) { bertihw_.clr_infl(infl_fill_idx); infl_fill_idx = -1; }
+        bertihw_.set_infl(bertihw_.infl_ptr, trn_ev.pline, trn_ev.vline, trn_ev.pc, bertihw_.cyc);
         bertihw_.infl_ptr = (bertihw_.infl_ptr + 1) & (BertiHw::INFL - 1);
       }
     } else {
-      for (int i = 0; i < BertiHw::PFL_N; i++) {
-        if (bertihw_.pfl[i].v && bertihw_.pfl[i].pline == trn_ev.pline) {
-          bertihw_.push_srch({trn_ev.pc, trn_ev.vline, bertihw_.cyc, bertihw_.pfl[i].lat});
-          if (!next_lat_fb.v) next_lat_fb = {true, trn_ev.pc, bertihw_.pfl[i].lat};
-          pfl_rd_idx = i;
-          break;
-        }
+      const int i = bertihw_.find_pfl(trn_ev.pline);
+      if (i >= 0) {
+        bertihw_.push_srch({trn_ev.pc, trn_ev.vline, bertihw_.cyc, bertihw_.pfl[i].lat});
+        if (!next_lat_fb.v) next_lat_fb = {true, trn_ev.pc, bertihw_.pfl[i].lat};
+        pfl_rd_idx = i;
       }
     }
     bertihw_.record(trn_ev.pc, trn_ev.vline);
     trig_go = bertihw_.start_gen(trn_ev);
   }
-  if (infl_fill_idx >= 0) bertihw_.infl[infl_fill_idx].v = false;
+  if (infl_fill_idx >= 0) bertihw_.clr_infl(infl_fill_idx);
   bertihw_.step_gen_reg(trig_go, gen_ack);
 
   // Step TimelyStrideHw (uses registered lat_fb_q_ from previous cycle); skip completely when idle.
@@ -341,16 +316,16 @@ void DataPrefetcher::seq_berti_hw() {
 
   // Commit pfi (F1) and pfl (F2) updates
   if (pfi_r_v_) bertihw_.pf_issued(pfi_r_line_);
-  if (pfi_fill_idx >= 0) bertihw_.pfi[pfi_fill_idx].v = false;
+  if (pfi_fill_idx >= 0) bertihw_.clr_pfi(pfi_fill_idx);
   if (f1_pfi_is_pf_q_ && f1_pfi_v_q_) {
     if (pfl_wr_idx >= 0) {
       bertihw_.pfl[pfl_wr_idx].lat = f2_pf_fill_lat;
     } else {
-      bertihw_.pfl[bertihw_.pfl_ptr] = {true, f1_pfi_pline_q_, f2_pf_fill_lat};
+      bertihw_.set_pfl(bertihw_.pfl_ptr, f1_pfi_pline_q_, f2_pf_fill_lat);
       bertihw_.pfl_ptr = (bertihw_.pfl_ptr + 1) & (BertiHw::PFL_N - 1);
     }
   }
-  if (pfl_rd_idx >= 0) bertihw_.pfl[pfl_rd_idx].v = false;
+  if (pfl_rd_idx >= 0) bertihw_.clr_pfl(pfl_rd_idx);
   f1_infl_v_q_ = infl_fl_any;
   f1_infl_pc_q_ = infl_fill_pc;
   f1_infl_vline_q_ = infl_fill_vline;

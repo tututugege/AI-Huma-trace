@@ -3,6 +3,7 @@
 #include "types.h"
 #include "DseCap.h"
 #include "PfStats.h"
+#include "simd_ops.h"
 
 #include <cassert>
 #include <cstdio>
@@ -51,15 +52,31 @@ void MSHR::comb_outputs_dcache()
     out.mshr2dcache->free = dse_free(g_dse.mshr, (int)d.mshr_count + pipe_resv);
     out.mshr2dcache->release_event = nofill_released;
 
+    // Pre-gather live MSHR valid mask and addresses once for SIMD find_req lookup and probe export.
+    alignas(32) uint32_t live_addrs[DCACHE_MSHR_ENTRIES] = {};
+    uint32_t live_vm = 0;
+    if (d.mshr_count > 0) {
+        for (uint32_t j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
+            const MSHREntry &e = d.mshr_entries[j];
+            if (e.valid) {
+                live_vm |= (1u << j);
+                live_addrs[j] = e.addr;
+            }
+        }
+    }
+
     for(int i=0;i<LSU_LDU_COUNT + DCACHE_STORE_PORTS;i++){
         bool hit = false;
-        if (in.s1_q->find_req[i].valid) {
+        if (in.s1_q->find_req[i].valid && (live_vm != 0 || pipe_resv > 0)) {
             const uint32_t find_addr =
                 get_addr(in.s1_q->find_req[i].set_idx,
                          in.s1_q->find_req[i].tag, 0);
-            for (int j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
-                MSHREntry &e = d.mshr_entries[j];
-                if (e.valid && e.addr == find_addr) {
+            if (live_vm != 0) {
+                static_assert(DCACHE_MSHR_ENTRIES == 16, "MSHR SIMD assumes 16 entries");
+                const uint32_t hm = live_vm & simd::eq_u32_16(live_addrs, find_addr);
+                if (hm) {
+                    const int j = __builtin_ctz(hm);
+                    MSHREntry &e = d.mshr_entries[j];
                     hit = true;
                     if (e.is_prefetch && !in.s1_q->find_req[i].is_prefetch) {
                         // a demand request (load/store) merges into an in-flight prefetch: it must now fill the L1D,
@@ -72,10 +89,9 @@ void MSHR::comb_outputs_dcache()
                         e.no_fill = false;
                         g_pf_stats.late++;
                     }
-                    break;
                 }
             }
-            if (!hit) {
+            if (!hit && pipe_resv > 0) {
                 for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
                     if (!d.pipe_req[p].valid) continue;
                     const AddrFields pf = decode(d.pipe_req[p].addr);
@@ -99,7 +115,7 @@ void MSHR::comb_outputs_dcache()
     }
 
     bool pipe_match_hold = false;
-    if (q().axi_resp_hold_valid) {
+    if (q().axi_resp_hold_valid && pipe_resv > 0) {
         const MSHREntry &eh = d.mshr_entries[q().axi_resp_hold_id];
         for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
             if (!d.pipe_req[p].valid) continue;
@@ -109,13 +125,12 @@ void MSHR::comb_outputs_dcache()
     }
     // Expose MSHR lines, vcolors, and entries needing 3-Color Tag Probe
     out.mshr2dcache->probe_req = {};
-    out.mshr2dcache->mshr_valid_mask = 0;
+    out.mshr2dcache->mshr_valid_mask = live_vm;
     out.mshr2dcache->mshr_probe_need_mask = 0;
     bool found_probe = false;
-    for (uint32_t j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
+    for (uint32_t m = live_vm; m; m &= m - 1) {
+        const uint32_t j = static_cast<uint32_t>(__builtin_ctz(m));
         const MSHREntry &e = d.mshr_entries[j];
-        if (!e.valid) continue;
-        out.mshr2dcache->mshr_valid_mask |= (1u << j);
         out.mshr2dcache->mshr_line_addr[j] = e.addr;
         out.mshr2dcache->mshr_vcolor[j] = e.vcolor;
         if (!e.probe_done && !e.syn_wait_wb && !e.no_fill) {
@@ -159,21 +174,23 @@ void MSHR::comb_outputs_axi()
     clear_master_fields(*out.axi);
 
     // demand misses go out before prefetches (two fixed-priority passes over the entries)
-    for (int pass = 0; pass < 2 && !out.axi->req.valid; pass++) {
-        for(uint32_t i=0; i<DCACHE_MSHR_ENTRIES; i++){
-            const MSHREntry &ce = d.mshr_entries[i];
-            // Pure-FF AXI AR gating (ZERO combinational path from RealDcache::stage2 dirty_evict / probe_syn_dirty!).
-            // If an AR issues on the exact same cycle a dirty eviction hits this line, comb_inputs_dcache() latches
-            // syn_wait_wb + dirty_evict_seen and comb_inputs_axi() marks the accepted AR discard_spec=true next cycle.
-            if (ce.valid && !ce.issued && !ce.syn_wait_wb && !ce.discard_spec && !ce.dirty_evict_seen &&
-                ce.is_prefetch == (pass == 1))
-            {
-                out.axi->req.valid = true;
-                out.axi->req.addr = ce.addr;
-                out.axi->req.total_size = DCACHE_LINE_SIZE - 1;
-                out.axi->req.id = i;
-                out.axi->req.pc_hash = ce.pc_hash;
-                break;
+    if (d.mshr_count > 0) {
+        for (int pass = 0; pass < 2 && !out.axi->req.valid; pass++) {
+            for(uint32_t i=0; i<DCACHE_MSHR_ENTRIES; i++){
+                const MSHREntry &ce = d.mshr_entries[i];
+                // Pure-FF AXI AR gating (ZERO combinational path from RealDcache::stage2 dirty_evict / probe_syn_dirty!).
+                // If an AR issues on the exact same cycle a dirty eviction hits this line, comb_inputs_dcache() latches
+                // syn_wait_wb + dirty_evict_seen and comb_inputs_axi() marks the accepted AR discard_spec=true next cycle.
+                if (ce.valid && !ce.issued && !ce.syn_wait_wb && !ce.discard_spec && !ce.dirty_evict_seen &&
+                    ce.is_prefetch == (pass == 1))
+                {
+                    out.axi->req.valid = true;
+                    out.axi->req.addr = ce.addr;
+                    out.axi->req.total_size = DCACHE_LINE_SIZE - 1;
+                    out.axi->req.id = i;
+                    out.axi->req.pc_hash = ce.pc_hash;
+                    break;
+                }
             }
         }
     }

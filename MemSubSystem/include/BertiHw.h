@@ -1,5 +1,6 @@
 #pragma once
 #include "PfStats.h"
+#include "simd_ops.h"
 #include <algorithm>
 #include <cstdint>
 
@@ -46,13 +47,23 @@ class BertiHw {
 
   uint32_t cyc = 0;
   H hist[HSETS][HWAYS];
+  uint16_t hist_vm[HSETS] = {};
+  alignas(32) uint32_t hist_pc[HSETS][HWAYS] = {};
   uint8_t hptr[HSETS] = {};
   P tab[DPCS];
+  uint16_t tab_vm = 0;
+  alignas(32) uint32_t tab_pc[DPCS] = {};
   F infl[INFL];
+  uint16_t infl_vm = 0;
+  alignas(32) uint32_t infl_pline[INFL] = {};
   uint8_t infl_ptr = 0;
   PfI pfi[PFI_N];
+  uint16_t pfi_vm = 0;
+  alignas(32) uint32_t pfi_pline[PFI_N] = {};
   uint8_t pfi_ptr = 0;
   PfL pfl[PFL_N];
+  uint64_t pfl_vm = 0;
+  alignas(32) uint32_t pfl_pline[PFL_N] = {};
   uint8_t pfl_ptr = 0;
   TrnEv trnq[TRNQ_N];
   int trnq_n = 0;
@@ -83,14 +94,67 @@ class BertiHw {
 
   static int hset(uint32_t pc) { return int((pc >> 1) ^ (pc >> 4) ^ (pc >> 7)) & (HSETS - 1); }
 
+  inline int find_pfi(uint32_t pline) const {
+    if (!pfi_vm) return -1;
+    const uint32_t m = uint32_t(pfi_vm) & simd::eq_u32_16(pfi_pline, pline);
+    return m ? __builtin_ctz(m) : -1;
+  }
+  inline void set_pfi(int i, uint32_t pline, uint32_t t) {
+    pfi[i] = {true, pline, t};
+    pfi_pline[i] = pline;
+    pfi_vm |= uint16_t(1u << i);
+  }
+  inline void clr_pfi(int i) {
+    pfi[i].v = false;
+    pfi_vm &= uint16_t(~(1u << i));
+  }
+  inline int find_infl(uint32_t pline, int excl = -1) const {
+    uint32_t vm = infl_vm;
+    if (excl >= 0) vm &= ~(1u << excl);
+    if (!vm) return -1;
+    const uint32_t m = vm & simd::eq_u32_16(infl_pline, pline);
+    return m ? __builtin_ctz(m) : -1;
+  }
+  inline void set_infl(int i, uint32_t pline, uint32_t vline, uint32_t pc, uint32_t t) {
+    infl[i] = {true, pline, vline, pc, t};
+    infl_pline[i] = pline;
+    infl_vm |= uint16_t(1u << i);
+  }
+  inline void clr_infl(int i) {
+    infl[i].v = false;
+    infl_vm &= uint16_t(~(1u << i));
+  }
+  inline int find_pfl(uint32_t pline) const {
+    if (!pfl_vm) return -1;
+    for (int c = 0; c < PFL_N / 8; ++c) {
+      const uint32_t vm = uint32_t(pfl_vm >> (c * 8)) & 0xFFu;
+      if (!vm) continue;
+      const uint32_t m = vm & simd::eq_u32_8(pfl_pline + c * 8, pline);
+      if (m) return c * 8 + __builtin_ctz(m);
+    }
+    return -1;
+  }
+  inline void set_pfl(int i, uint32_t pline, uint16_t lat) {
+    pfl[i] = {true, pline, lat};
+    pfl_pline[i] = pline;
+    pfl_vm |= (1ULL << i);
+  }
+  inline void clr_pfl(int i) {
+    pfl[i].v = false;
+    pfl_vm &= ~(1ULL << i);
+  }
+  inline int find_tab(uint32_t pc) const {
+    if (!tab_vm) return -1;
+    const uint32_t m = uint32_t(tab_vm) & simd::eq_u32_16(tab_pc, pc);
+    return m ? __builtin_ctz(m) : -1;
+  }
+
   void pf_issued(uint32_t pline) {
-    for (int i = 0; i < PFI_N; i++) {
-      if (pfi[i].v && pfi[i].pline == pline) { pfi[i].t = cyc; return; }
-    }
-    for (int i = 0; i < PFI_N; i++) {
-      if (!pfi[i].v) { pfi[i] = {true, pline, cyc}; return; }
-    }
-    pfi[pfi_ptr] = {true, pline, cyc};
+    const int hit = find_pfi(pline);
+    if (hit >= 0) { pfi[hit].t = cyc; return; }
+    const uint32_t free_m = (~uint32_t(pfi_vm)) & ((1u << PFI_N) - 1u);
+    if (free_m) { set_pfi(__builtin_ctz(free_m), pline, cyc); return; }
+    set_pfi(pfi_ptr, pline, cyc);
     pfi_ptr = (pfi_ptr + 1) & (PFI_N - 1);
   }
 
@@ -100,39 +164,43 @@ class BertiHw {
 
   void on_fill(uint32_t pline, bool is_pf) {
     if (is_pf) {
-      for (int i = 0; i < PFI_N; i++) {
-        if (pfi[i].v && pfi[i].pline == pline) {
-          uint32_t diff = (cyc - pfi[i].t) & CYC_MASK;
-          uint16_t lat12 = uint16_t(diff > 4095u ? 4095u : diff);
-          pfi[i].v = false;
-          for (int k = 0; k < PFL_N; k++) {
-            if (pfl[k].v && pfl[k].pline == pline) { pfl[k].lat = lat12; return; }
-          }
-          pfl[pfl_ptr] = {true, pline, lat12};
-          pfl_ptr = (pfl_ptr + 1) & (PFL_N - 1);
-          return;
-        }
+      const int i = find_pfi(pline);
+      if (i >= 0) {
+        uint32_t diff = (cyc - pfi[i].t) & CYC_MASK;
+        uint16_t lat12 = uint16_t(diff > 4095u ? 4095u : diff);
+        clr_pfi(i);
+        const int k = find_pfl(pline);
+        if (k >= 0) { pfl[k].lat = lat12; return; }
+        set_pfl(pfl_ptr, pline, lat12);
+        pfl_ptr = (pfl_ptr + 1) & (PFL_N - 1);
+        return;
       }
       return;
     }
-    for (int i = 0; i < INFL; i++) {
-      if (infl[i].v && infl[i].pline == pline) {
-        uint32_t diff = (cyc - infl[i].t) & CYC_MASK;
-        uint16_t lat12 = uint16_t(diff > 4095u ? 4095u : diff);
-        push_srch({infl[i].pc, infl[i].vline, infl[i].t, lat12});
-        infl[i].v = false;
-        return;
-      }
+    const int i = find_infl(pline);
+    if (i >= 0) {
+      uint32_t diff = (cyc - infl[i].t) & CYC_MASK;
+      uint16_t lat12 = uint16_t(diff > 4095u ? 4095u : diff);
+      push_srch({infl[i].pc, infl[i].vline, infl[i].t, lat12});
+      clr_infl(i);
+      return;
     }
   }
 
   void record(uint32_t pc, uint32_t line) {
     const int s = hset(pc);
-    for (int w = 0; w < HWAYS; w++) {
-      if (hist[s][w].v && hist[s][w].pc == pc && hist[s][w].line == line) return;
+    if (uint32_t m = uint32_t(hist_vm[s]) & simd::eq_u32_16(hist_pc[s], pc)) {
+      do {
+        const int w = __builtin_ctz(m);
+        m &= m - 1;
+        if (hist[s][w].line == line) return;
+      } while (m);
     }
-    hist[s][hptr[s]] = {true, pc, line, cyc};
-    hptr[s] = (hptr[s] + 1) & (HWAYS - 1);
+    const int w = hptr[s];
+    hist[s][w] = {true, pc, line, cyc};
+    hist_pc[s][w] = pc;
+    hist_vm[s] |= uint16_t(1u << w);
+    hptr[s] = (w + 1) & (HWAYS - 1);
   }
 
   HistStage1 eval_hist_s1(const SrchEv &ev) const {
@@ -140,9 +208,11 @@ class BertiHw {
     h1.v = true;
     h1.pc = ev.pc;
     const int s = hset(ev.pc);
-    for (int w = 0; w < HWAYS; w++) {
+    uint32_t m = uint32_t(hist_vm[s]) & simd::eq_u32_16(hist_pc[s], ev.pc);
+    while (m) {
+      const int w = __builtin_ctz(m);
+      m &= m - 1;
       const H &h = hist[s][w];
-      if (!h.v || h.pc != ev.pc) continue;
       uint32_t age = (ev.t_dem - h.t) & CYC_MASK;
       if (age >= (1u << 19) || age < ev.lat) continue;
       int32_t d = int32_t(ev.line - h.line);
@@ -172,13 +242,14 @@ class BertiHw {
     TabStage1a s1a;
     if (!res.v) return s1a;
     const bool any_u = (res.uniq != 0);
-    int e = -1;
-    for (int i = 0; i < DPCS; i++) if (tab[i].v && tab[i].pc == res.pc) { e = i; break; }
+    int e = find_tab(res.pc);
     if (e < 0 && !any_u) return s1a;
     bool hit_pc = (e >= 0);
     if (e < 0) {
-      for (int i = 0; i < DPCS; i++) if (!tab[i].v) { e = i; break; }
-      if (e < 0) {
+      const uint32_t free_m = (~uint32_t(tab_vm)) & ((1u << DPCS) - 1u);
+      if (free_m) {
+        e = __builtin_ctz(free_m);
+      } else {
         e = 0;
         for (int i = 0; i < DPCS; i++) if (tab[i].lru == DPCS - 1) { e = i; break; }
       }
@@ -202,22 +273,28 @@ class BertiHw {
     s1.upd_idx = s1a.upd_idx;
     s1.old_lru = s1a.old_lru;
     s1.cnt = s1a.cnt;
-    bool matched_w[HWAYS] = {};
+    uint32_t matched_mask = 0;
+    const uint8_t *d_u8 = reinterpret_cast<const uint8_t *>(s1a.d);
     for (int m = 0; m < DDELTAS; m++) {
       s1.hit_dl[m] = s1a.cur_dl[m];
       if (!s1.hit_dl[m].v) continue;
-      bool hit_m = false;
-      for (int w = 0; w < HWAYS; w++) {
-        if (((s1a.uniq >> w) & 1u) && s1a.d[w] == s1.hit_dl[m].d) { hit_m = true; matched_w[w] = true; }
+      const uint32_t hm = uint32_t(s1a.uniq) & simd::eq_u8_16(d_u8, static_cast<uint8_t>(s1.hit_dl[m].d));
+      if (hm) {
+        matched_mask |= hm;
+        s1.hit_dl[m].cov++;
       }
-      if (hit_m) s1.hit_dl[m].cov++;
     }
-    int found = 0;
-    for (int w = 0; w < HWAYS && found < alloc_per_srch; w++) {
-      if (!((s1a.uniq >> w) & 1u) || matched_w[w]) continue;
-      if (found == 0) { s1.unm0_any = true; s1.unm0_d = s1a.d[w]; }
-      else            { s1.unm1_any = true; s1.unm1_d = s1a.d[w]; }
-      found++;
+    uint32_t unm = uint32_t(s1a.uniq) & ~matched_mask;
+    if (unm && alloc_per_srch >= 1) {
+      const int w0 = __builtin_ctz(unm);
+      unm &= unm - 1;
+      s1.unm0_any = true;
+      s1.unm0_d = s1a.d[w0];
+      if (unm && alloc_per_srch >= 2) {
+        const int w1 = __builtin_ctz(unm);
+        s1.unm1_any = true;
+        s1.unm1_d = s1a.d[w1];
+      }
     }
     return s1;
   }
@@ -231,6 +308,8 @@ class BertiHw {
     tab[e].v = true;
     tab[e].pc = s1.pc;
     tab[e].lru = 0;
+    tab_pc[e] = s1.pc;
+    tab_vm |= uint16_t(1u << e);
     P &p = tab[e];
     for (int m = 0; m < DDELTAS; m++) p.dl[m] = s1.hit_dl[m];
 
@@ -275,8 +354,7 @@ class BertiHw {
   GenPeek gen_best;   // W4-4: 1-cycle registered output buffer between u_gen tournament and dcache_pf arb/xq
 
   bool start_gen(const TrnEv &a) {
-    int e = -1;
-    for (int i = 0; i < DPCS; i++) if (tab[i].v && tab[i].pc == a.pc) { e = i; break; }
+    const int e = find_tab(a.pc);
     if (e < 0) return false;
     uint16_t mask = 0;
     for (int m = 0; m < DDELTAS; m++) if (tab[e].dl[m].v && tab[e].dl[m].st != 0) mask |= uint16_t(1u << m);

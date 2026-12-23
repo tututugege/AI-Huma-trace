@@ -1,4 +1,5 @@
 #include "AXI_L2.h"
+#include "simd_ops.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -611,10 +612,15 @@ void AXI_L2::resolve_bank_op(Bank &bk, PipeEnt &op, bool &next_tag_wr_busy, bool
   const size_t base = size_t(set) * bk.ways;
 
   int hit_way = -1;
-  for (uint32_t w = 0; w < bk.ways; ++w) {
-    if (bk.valid[base + w] && bk.tag[base + w] == tag) {
-      hit_way = int(w);
-      break;
+  if (bk.ways == 8) {
+    const uint32_t hm = simd::eq_u32_valid_8(&bk.tag[base], &bk.valid[base], tag);
+    if (hm) hit_way = __builtin_ctz(hm);
+  } else {
+    for (uint32_t w = 0; w < bk.ways; ++w) {
+      if (bk.valid[base + w] && bk.tag[base + w] == tag) {
+        hit_way = int(w);
+        break;
+      }
     }
   }
 

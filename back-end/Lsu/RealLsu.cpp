@@ -29,6 +29,7 @@ void RealLsu::init() {
   pw = {};
   ev_q_ = {};
   ev_d_ = {};
+  stq_soa_ = {};
   mdp_.reset();
   dtlb.reset();
 }

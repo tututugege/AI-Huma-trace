@@ -105,12 +105,33 @@ private:
     return ((a.vpn_masked ^ b.vpn_masked) & m) == 0;
   }
   void recompute_overlap();
+  void sync_soa_slot(int i, const FastKey &k) {
+    if (k.valid) {
+      soa_vpn_val_[i] = k.vpn_masked;
+      soa_vpn_mask_[i] = k.mask;
+      soa_asid_mask_[i] = k.global ? 0u : 0xFFFFu;
+      soa_asid_val_[i] = k.global ? 0u : static_cast<uint32_t>(k.asid);
+    } else {
+      soa_vpn_val_[i] = 0xFFFFFFFFu;
+      soa_vpn_mask_[i] = 0u;
+      soa_asid_mask_[i] = 0u;
+      soa_asid_val_[i] = 0u;
+    }
+  }
+  void clear_soa() {
+    std::fill(soa_vpn_val_.begin(), soa_vpn_val_.end(), 0xFFFFFFFFu);
+    std::fill(soa_vpn_mask_.begin(), soa_vpn_mask_.end(), 0u);
+    std::fill(soa_asid_mask_.begin(), soa_asid_mask_.end(), 0u);
+    std::fill(soa_asid_val_.begin(), soa_asid_val_.end(), 0u);
+  }
   void reset_mru() const { mru_[0] = mru_[1] = mru_[2] = mru_[3] = -1; }
 
   Kind kind_;
   // registers
   std::vector<TlbEntry> entries_;
   std::vector<FastKey> fast_keys_;
+  std::vector<uint32_t> soa_vpn_val_, soa_vpn_mask_, soa_asid_val_, soa_asid_mask_;
+  int soa_padded_ = 0;
   mutable int mru_[4] = {-1, -1, -1, -1};
   bool may_overlap_ = false;
   int capacity_;

@@ -5,6 +5,7 @@
 #include <cstring>
 #include "Csr.h"
 #include "ref.h"
+#include "simd_ops.h"
 
 namespace {
 // Sv39: 3 levels of 9-bit VPNs, 16-bit ASID in satp[59:44]
@@ -112,6 +113,11 @@ TlbMmu::TlbMmu(int entries, Kind kind)
       entries_(entries > 0 ? entries : 1),
       fast_keys_(entries > 0 ? entries : 1),
       capacity_(entries > 0 ? entries : 1) {
+  soa_padded_ = (capacity_ + 7) & ~7;
+  soa_vpn_val_.assign(soa_padded_, 0xFFFFFFFFu);
+  soa_vpn_mask_.assign(soa_padded_, 0u);
+  soa_asid_val_.assign(soa_padded_, 0u);
+  soa_asid_mask_.assign(soa_padded_, 0u);
   used_.assign(capacity_, 0);
   plru_.assign(capacity_, 0);
   reset();
@@ -127,6 +133,7 @@ void TlbMmu::warm_install(const TlbEntry *entries, int count, int repl_ptr) {
   for (int i = 0; i < n; ++i) {
     entries_[i] = entries[i];
     fast_keys_[i] = make_fast_key(entries[i]);
+    sync_soa_slot(i, fast_keys_[i]);
   }
   reset_mru();
   recompute_overlap();
@@ -175,16 +182,22 @@ const TlbMmu::TlbEntry *TlbMmu::lookup(vaddr_t v_addr, uint16_t asid) const {
       }
     }
   }
-  for (int i = 0; i < capacity_; ++i) {
-    const FastKey &k = fk[i];
-    if (k.valid && (k.global || k.asid == asid) && ((page27 & k.mask) == k.vpn_masked)) {
+  const uint32_t asid32 = static_cast<uint32_t>(asid);
+  const uint32_t *vv = soa_vpn_val_.data();
+  const uint32_t *vm = soa_vpn_mask_.data();
+  const uint32_t *av = soa_asid_val_.data();
+  const uint32_t *am = soa_asid_mask_.data();
+  for (int i = 0; i < soa_padded_; i += 8) {
+    const uint32_t m = simd::tlb_match_8(vv + i, vm + i, av + i, am + i, page27, asid32);
+    if (m) {
+      const int idx = i + __builtin_ctz(m);
       if (!may_overlap_) {
         mru_[3] = mru_[2];
         mru_[2] = mru_[1];
         mru_[1] = mru_[0];
-        mru_[0] = i;
+        mru_[0] = idx;
       }
-      return &entries_[i];
+      return &entries_[idx];
     }
   }
   return nullptr;
@@ -569,6 +582,7 @@ void TlbMmu::seq() {
   if (flush_) {
     for (auto &e : entries_) e = {};
     for (auto &k : fast_keys_) k = {};
+    clear_soa();
     reset_mru();
     may_overlap_ = false;
     repl_ptr_ = 0;
@@ -591,6 +605,7 @@ void TlbMmu::seq() {
     entries_[refill_.slot] = refill_.entry;
     const FastKey nk = make_fast_key(refill_.entry);
     fast_keys_[refill_.slot] = nk;
+    sync_soa_slot(refill_.slot, nk);
     if (may_overlap_) {
       recompute_overlap();
       if (!may_overlap_) reset_mru();

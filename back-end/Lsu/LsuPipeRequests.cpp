@@ -557,32 +557,42 @@ void RealLsu::fill_replay_registers() {
   const lp::LsuPipeState &pcur = pcur_;
   // replay registers: find-first over registered RDY mask (outside flush/mispred cycles so rdy9 decouples from mispred, W10C)
   if (!in.rob_bcast->flush && !in.dec_bcast->mispred) {
-    for (int r = 0; r < lp_rp_ports; r++) {
-      if (pnxt.rp[r].v) continue;
-      for (int k = 0; k < LSU_RQ_SIZE; k++) {  // find-first over the 24-bit RDY vector rotated by rp_ptr
-        const int i = (pnxt.rp_ptr + k) % LSU_RQ_SIZE;
-        if (pnxt.ldq[i].st != L_RDY) continue;
-        if (pcur.ldq[i].st != L_RDY) continue;  // D: registered RDY bits
-        pnxt.ldq[i].st = L_PIPE;
-        pnxt.rp[r].v = 1;
-        pnxt.rp[r].ldq = i;
-        pnxt.rp_ptr = (i + 1) % LSU_RQ_SIZE;
-        break;
+    uint32_t rem_rdy = pcur.ldq_rdy_mask;
+    if (rem_rdy) {
+      constexpr uint32_t kRqAll = (1u << LSU_RQ_SIZE) - 1u;
+      for (int r = 0; r < lp_rp_ports && rem_rdy; r++) {
+        if (pnxt.rp[r].v) continue;
+        const uint32_t ptr = pnxt.rp_ptr;
+        uint32_t rot = (rem_rdy >> ptr) | ((rem_rdy << (LSU_RQ_SIZE - ptr)) & kRqAll);
+        while (rot) {
+          const uint32_t k = static_cast<uint32_t>(__builtin_ctz(rot));
+          rot &= rot - 1;
+          uint32_t i = ptr + k;
+          if (i >= LSU_RQ_SIZE) i -= LSU_RQ_SIZE;
+          rem_rdy &= ~(1u << i);
+          if (pnxt.ldq[i].st != L_RDY) continue;
+          pnxt.ldq[i].st = L_PIPE;
+          pnxt.rp[r].v = 1;
+          pnxt.rp[r].ldq = i;
+          pnxt.rp_ptr = (i + 1) % LSU_RQ_SIZE;
+          break;
+        }
       }
     }
   }
-  if (!pnxt.srp.v && !in.rob_bcast->flush && !in.dec_bcast->mispred) {  // STA replay register: store with a pending DTLB retry, round-robin over the STQ index (blocked on flush/mispred to decouple trp_vec from alive_post)
+  if (!pnxt.srp.v && stq_soa_.trp_mask && !in.rob_bcast->flush && !in.dec_bcast->mispred) {  // STA replay register: store with a pending DTLB retry, round-robin over the STQ index (blocked on flush/mispred to decouple trp_vec from alive_post)
     // Liveness: the DTLB walk is shared, a store of another page only gets RETRY (OTHER_WALK_ACTIVE) until the owner of the walk
     // asks again. Always taking the oldest store starves a younger walk owner (Linux boot, ROB deadlock), so the pick rotates
     // (like rp_ptr for the loads).
-    for (uint32_t k = 0; k < STQ_SIZE; k++) {
-      const uint32_t j = (pnxt.srp_ptr + k) % STQ_SIZE;
+    const uint32_t ptr = pnxt.srp_ptr;
+    for (uint64_t rot = simd::rotr64(stq_soa_.trp_mask, ptr); rot; rot &= rot - 1) {
+      const uint32_t k = static_cast<uint32_t>(__builtin_ctzll(rot));
+      const uint32_t j = (ptr + k) & (STQ_SIZE - 1);
       if (stq_rank(j, pnxt.stq_head) >= pnxt.stq_count || !pnxt.stq[j].trp) continue;
-      if (!pcur.stq[j].trp) continue;  // Wall #4: registered trp (cuts DTLB -> STQ -> lp_rp)
       pnxt.stq[j].trp = 0;
       pnxt.srp.v = 1;
       pnxt.srp.ldq = j;
-      pnxt.srp_ptr = (j + 1) % STQ_SIZE;
+      pnxt.srp_ptr = (j + 1) & (STQ_SIZE - 1);
       break;
     }
   }

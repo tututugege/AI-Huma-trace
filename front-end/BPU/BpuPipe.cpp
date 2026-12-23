@@ -603,7 +603,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       else ah1_itt_busy[k] |= static_cast<uint8_t>(1u << bk);
     }
     ftb_.ahead_read_tage_itt_ways(s0_ah_base, s0_ah_ex_fh, n.ah_pipe.raw, ah1_t_sup0, ah1_t_sup1, ah1_i_sup);
-    ftb_.aftb_.read_set(s0_ah_base, n.ah_pipe.aftb_set);
+    ftb_.aftb_.read_set(s0_ah_base, n.ah_pipe.aftb_set, n.ah_pipe.aftb_tags);
   }
   for (int k = 0; k < EX_TN; k++) t.ah1_ex_tbl_busy[k] = ah1_ex_tage_busy[k];
 
@@ -911,6 +911,7 @@ void BpuPipe::commit(const Txn &t, bool next_rf_valid, S3StatDelta &sd) {
       if (st_.uftb_c1_q.kill_way) e.valid = false;
       for (int k = 0; k < FTB_SLOTS; k++) if ((st_.uftb_c1_q.smask >> k) & 1u) e.s[k].valid = false;
       if (st_.uftb_c1_q.kill_car) e.carried = false;
+      ftb_.ftb0_.sync_tag(st_.uftb_c1_q.set, cw);
     }
   }
   if (st_.uftb_rd_q.valid) {
@@ -925,7 +926,7 @@ void BpuPipe::commit(const Txn &t, bool next_rf_valid, S3StatDelta &sd) {
       }
     }
     ftb_.ftb0_.rrpv[st_.uftb_w1_q.set * FTB_S0_W + st_.uftb_w1_q.way] = st_.uftb_w1_q.ins_rrpv;
-    ftb_.ftb0_.e[st_.uftb_w1_q.set * FTB_S0_W + st_.uftb_w1_q.way] = st_.uftb_w1_q.ent;
+    ftb_.ftb0_.write_ent(st_.uftb_w1_q.set, st_.uftb_w1_q.way, st_.uftb_w1_q.ent);
   }
 
   if (t.cp.valid) ftb_.apply_commit_ftb_meta(t.cp);

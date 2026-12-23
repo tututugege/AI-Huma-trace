@@ -218,14 +218,14 @@ void BpuFtb::mirror_ent_to_ftb0(pc_t base, const FtbEnt &main_ent, bool has_take
   if (hit >= 0) {
     if (any_v) {
       u.valid = true;
-      ftb0_.e[s * ftb0_.W + hit] = u;
+      ftb0_.write_ent(s, hit, u);
       ftb0_.rrpv[s * ftb0_.W + hit] = 0;
     } else {
       ftb0_.e[s * ftb0_.W + hit].valid = false;
+      ftb0_.sync_tag(s, hit);
     }
   } else if (has_taken && any_v) {
-    int vic = -1;
-    for (int w = 0; w < ftb0_.W; w++) if (!ftb0_.e[s * ftb0_.W + w].valid) { vic = w; break; }
+    int vic = ftb0_.find_tag_way(s, FtbTab::kInvalidTag);
     if (vic < 0) {
       uint8_t max_r = 0;
       for (int w = 0; w < ftb0_.W; w++) max_r = std::max(max_r, ftb0_.rrpv[s * ftb0_.W + w]);
@@ -238,7 +238,7 @@ void BpuFtb::mirror_ent_to_ftb0(pc_t base, const FtbEnt &main_ent, bool has_take
       if (vic < 0) vic = 0;
     }
     u.valid = true;
-    ftb0_.e[s * ftb0_.W + vic] = u;
+    ftb0_.write_ent(s, vic, u);
     ftb0_.rrpv[s * ftb0_.W + vic] = 0;
   }
 }
@@ -395,6 +395,7 @@ void BpuFtb::apply_train_ev(const FtbTrainEv &ev) {
     for (int k = 0; k < FTB_SLOTS; k++) if (en.s[k].valid) any_v = true;
     if (!any_v) { en.valid = false; en.carried = false; }
     else { ftb1_.touch_lru(s, hit); main_ent = &en; }
+    ftb1_.sync_tag(s, hit);
   }
   bool any_taken = false;
   bool pref_v = false;
@@ -592,7 +593,7 @@ void BpuFtb::s1_match_set(pc_t base, const FtbEnt in_set[FTB_S1_W], FtbRaw &r) c
 }
 
 void BpuFtb::apply_ftb1_write(uint32_t s, uint8_t way, const FtbEnt &ent) {
-  ftb1_.e[s * ftb1_.W + way] = ent;
+  ftb1_.write_ent(s, way, ent);
 }
 
 void BpuFtb::apply_commit_ftb_meta(const CommitPlan &p) {
@@ -610,7 +611,7 @@ void BpuFtb::apply_tage_itt_plans(const ExBlockTage::WritePlan &tage_wp, const B
 }
 
 void BpuFtb::apply_ftb1_clr_write(uint32_t s, uint16_t tg, uint8_t way, const FtbEnt &ent) {
-  ftb1_.e[s * ftb1_.W + way] = ent;
+  ftb1_.write_ent(s, way, ent);
   ftb1_.wrb.insert(s, tg, way, ent);
 }
 

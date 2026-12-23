@@ -1,4 +1,5 @@
 #include "AXI_L3.h"
+#include "simd_ops.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -824,10 +825,15 @@ void AXI_L3::resolve_slice_op(Slice &sl, PipeEnt &op, bool &next_tag_wr_busy, bo
   const size_t base = size_t(set) * sl.ways;
 
   int hit_way = -1;
-  for (uint32_t w = 0; w < sl.ways; ++w) {
-    if (sl.valid[base + w] && sl.tag[base + w] == tag) {
-      hit_way = int(w);
-      break;
+  if (sl.ways == 16) {
+    const uint32_t hm = simd::eq_u32_valid_16(&sl.tag[base], &sl.valid[base], tag);
+    if (hm) hit_way = __builtin_ctz(hm);
+  } else {
+    for (uint32_t w = 0; w < sl.ways; ++w) {
+      if (sl.valid[base + w] && sl.tag[base + w] == tag) {
+        hit_way = int(w);
+        break;
+      }
     }
   }
 

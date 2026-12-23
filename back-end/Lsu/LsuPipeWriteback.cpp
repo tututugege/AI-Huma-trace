@@ -196,7 +196,7 @@ void RealLsu::l2_decide() {
     if (owns_rawq) pw.rawq_l2a_reuse |= 1ULL << e.rawq_idx;
     const int rawq_slot = owns_rawq ? int(e.rawq_idx) : (rawq_free_v[i] ? rawq_free_idx[i] : -1);
     const bool can_spec = !e.lrsc && (rawq_slot >= 0);
-    const CamRes c = stq_cam(pcur, pcur, /*ov=*/0, e, /*full=*/true, /*spec_ok=*/can_spec);
+    const CamRes c = stq_cam_simd(pcur, stq_soa_, e, /*spec_ok=*/can_spec);
     e.spec = c.unk;
     e.spec_lo_tag = c.lo_tag;
     e.mdp_blk = c.mdp_blk;
