@@ -294,10 +294,17 @@ private:
     uint8_t ev_vqd_slot_q = 0;
 
     // Start-of-cycle snapshots for decoupled Step 2/3/4/5/6 (Wave 1c)
+    struct SnapTpEnt {
+      uint32_t addr = 0;
+      OpKind kind = OpKind::NONE;
+      uint8_t mshr_slot = 0;
+    };
     std::vector<MshrEnt> snap_mshr;
     std::vector<VqdEnt> snap_vqd;
-    std::vector<PipeEnt> snap_tp;
-    std::vector<PipeEnt> snap_dp;
+    std::vector<SnapTpEnt> snap_tp;
+    uint32_t snap_dp_cnt = 0;
+    uint64_t snap_mshr_busy_mask = 0;
+    uint64_t snap_vqd_busy_mask = 0;
     uint32_t snap_rout_cnt = 0;
     uint32_t snap_wr_cnt = 0;
     uint32_t snap_ptw_cnt = 0;

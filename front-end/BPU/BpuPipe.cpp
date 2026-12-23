@@ -188,9 +188,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
   const bool s3_was_valid = s3_blk.valid;
   const bool s3_ovr_ff = s3_was_valid && s3_blk.s3_ovr;
   const bool s2_ftb_hit = n.ftb_raw.ftb_hit;
-  FtbEnt s2_ftb_ent;
-  if (s2_ftb_hit) s2_ftb_ent = n.ftb_raw.ent;
-  else s2_ftb_ent = FtbEnt{};
+  const FtbEnt *s2_ftb_ent_ptr = s2_ftb_hit ? &n.ftb_raw.ent : nullptr;
 
   Ckpt pd_rec; bool pd_have = false;
   if (in.pd.valid && n.pq_n > 0) {
@@ -206,17 +204,18 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     s0_launched = true;
     s0_ah_base = key_base;
     std::memcpy(s0_ah_ex_fh, key_ex_fh, sizeof s0_ah_ex_fh);
-    n.ah_pipe.valid = true;
-    n.ah_pipe.key_base = key_base;
-    std::memcpy(n.ah_pipe.key_ex_fh, key_ex_fh, sizeof n.ah_pipe.key_ex_fh);
+    FtbAhPipe &ap = n.ah_pipe();
+    ap.valid = true;
+    ap.key_base = key_base;
+    std::memcpy(ap.key_ex_fh, key_ex_fh, sizeof ap.key_ex_fh);
   };
-  const bool old_ah_a0_valid = n.ah_pipe.valid;
-  const pc_t old_ah_a0_key_base = n.ah_pipe.key_base;
+  const bool old_ah_a0_valid = n.ah_pipe().valid;
+  const pc_t old_ah_a0_key_base = n.ah_pipe().key_base;
   uint16_t old_ah_a0_key_ex_fh[EX_FH_K][EX_TN];
-  std::memcpy(old_ah_a0_key_ex_fh, n.ah_pipe.key_ex_fh, sizeof old_ah_a0_key_ex_fh);
+  std::memcpy(old_ah_a0_key_ex_fh, n.ah_pipe().key_ex_fh, sizeof old_ah_a0_key_ex_fh);
   const bool need_self0_copy = s1_valid && !s1_ah_v && old_ah_a0_valid && (old_ah_a0_key_base == s1_base);
   FtbAhPipe self0_ah_copy;
-  if (need_self0_copy) self0_ah_copy = n.ah_pipe;
+  if (need_self0_copy) self0_ah_copy = n.ah_pipe();
 
   auto s0_issue = [&](pc_t pc) {
     Blk &b = n.R[0];
@@ -224,7 +223,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     b.base = pc;
     b.bnd = block_bnd(b.base);
     b.prev_base = n.prev_base;
-    const FtbAhPipe &ah_src = n.ah_a1_raw;
+    const FtbAhPipe &ah_src = n.ah_a1_raw();
     b.ah_v = ah_src.valid;
     b.ah_key_base = ah_src.key_base;
     std::memcpy(b.ah_key_ex_fh, ah_src.key_ex_fh, sizeof b.ah_key_ex_fh);
@@ -267,14 +266,9 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     ScHistHelpers::push_blk(n.spec_blk_lht, bw, b.g.cghr_n, b.g.cghr_bits, b.g.sc_br_bwd,
                             n.spec_cghr, n.spec_bw_hist, n.spec_imli);
 
-    if (n.ah_pipe.valid) {
-      n.ah_a1_raw = n.ah_pipe;
-    } else {
-      n.ah_a1_raw.valid = false;
-      n.ah_a1_raw.key_base = n.ah_pipe.key_base;
-      std::memcpy(n.ah_a1_raw.key_ex_fh, n.ah_pipe.key_ex_fh, sizeof n.ah_a1_raw.key_ex_fh);
-    }
-    n.ah_a1_raw.path_bit = b.base != block_bnd(old_ah_a0_key_base);
+    // Zero-copy A0 -> A1 pipeline shift via ShiftRing (replaces ~1.2KB FtbAhPipe copy).
+    n.ah_ring.shift();
+    n.ah_a1_raw().path_bit = b.base != block_bnd(old_ah_a0_key_base);
     launch_a0(b.base, b.ck.ex_fh);
 
     n.pc = b.g.next;
@@ -370,7 +364,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
         s2_ref.base, s2_ref.bnd, s2_ftb_hit, d.s2_dec_ent,
         s2_ref.ah_v || d.s2_ah_self0, d.s2_ah_meta,
         d.s2_itt_hit, d.s2_itt_tgt, s2_ref.ck.ras_cnt, s2_ref.ck.ras_top,
-        d.out, bt_ix, n.s2_bt_raw, n.s2_sc_raw, s3_lp_bypass,
+        d.out, bt_ix, n.bt_raw[1], n.sc_raw[1], s3_lp_bypass,
         s3_o, bt_m, sc_pm, sc_lm, cskip_m, lupd, lstat);
     const bool ovr_s3 = fl && disagree(s3_o, d.out);
     if (ovr_s3) {
@@ -388,7 +382,8 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     n.R_s3.sc_low_conf_mask = sc_lm;
     n.R_s3.can_skip_mask = cskip_m;
     n.R_s3.blk = s2_ref;
-    n.R_s3.ftb_ent = s2_ftb_ent;
+    if (s2_ftb_ent_ptr) n.R_s3.ftb_ent = *s2_ftb_ent_ptr;
+    else n.R_s3.ftb_ent.valid = false;
     n.R_s3.s3_out = ovr_s3 ? s3_o : d.out;
     n.R_s3.s2_meta = d.s2_meta;
     n.R_s3.s2_ah_meta = d.s2_ah_meta;
@@ -403,8 +398,8 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     clear_R();
     n.R_s3.valid = false;
     n.replay_pending = false;
-    n.ah_pipe.valid = false;
-    n.ah_a1_raw.valid = false;
+    n.ah_pipe().valid = false;
+    n.ah_a1_raw().valid = false;
     n.pc = in.refetch_address;
     n.prev_base = 0;
     t.do_loop_refetch = true;
@@ -427,7 +422,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     const Blk &ob = d.sc_ovr ? s3_blk.blk : n.R[MAIN_LAT - 1];
     if (d.sc_ovr) n.R_s3.valid = false;
     clear_R();
-    n.ah_a1_raw.valid = false;
+    n.ah_a1_raw().valid = false;
     const pc_t s0_pc_before_redirect = n.pc;
     uint16_t s0_fh_before_redirect[EX_FH_K][EX_TN];
     std::memcpy(s0_fh_before_redirect, n.spec.ex_fh, sizeof s0_fh_before_redirect);
@@ -448,10 +443,10 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     n.pc = d.ovr_out.next;
     n.prev_base = ob.base;
     if (in.icache_read_ready) launch_a0(s0_pc_before_redirect, s0_fh_before_redirect);
-    n.ah_pipe.valid = false;
+    n.ah_pipe().valid = false;
     n.replay_pending = true;
-    n.ah_pipe.key_base = ob.base;
-    std::memcpy(n.ah_pipe.key_ex_fh, ob.ck.ex_fh, sizeof n.ah_pipe.key_ex_fh);
+    n.ah_pipe().key_base = ob.base;
+    std::memcpy(n.ah_pipe().key_ex_fh, ob.ck.ex_fh, sizeof n.ah_pipe().key_ex_fh);
     if (d.sc_patch && s3_blk.ftb_hit && !ob.s0_g_hit && d.ovr_out.taken && !s3_blk.s2_out_taken) {
       t.do_fast_ftb0 = true;
       t.fast_ftb0_ah_cold = !ob.ah_v;
@@ -460,8 +455,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       t.fast_ftb0_ent = s3_blk.ftb_ent;
     }
   } else {
-    if (n.R[0].valid) n.R[1] = n.R[0];
-    else n.R[1].valid = false;
+    n.R.shift();
     n.R[0].valid = false;
     if (n.replay_pending) {
       n.replay_pending = false;
@@ -551,38 +545,36 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
   if (ftb1_spec_read) {
     ftb1_rd_mask |= 1u << s2_bank_of_w(static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT));
   }
-  // S1: Main FTB1 tag match + PURE FF latch of S0-launched SC & BackTAGE SRAM Q!
+  // S1: Main FTB1 tag match (CoW ref + 8B SIMD tag) + 0-copy ShiftRing latch of SC & BackTAGE SRAM Q!
   if (s1_valid) {
-    ftb_.s1_match_set(s1_base, n.s1_ftb_set, n.ftb_raw);
+    ftb_.s1_match_set_ref(s1_base, n.s1_ftb_set, n.s1_ftb_tags, n.ftb_raw);
     if (n.R[1].valid && need_self0_copy) {
       n.ftb_raw.self0_v = true;
       n.ftb_raw.self0_pipe = self0_ah_copy;
     }
-    if (n.s1_sc_raw.valid) n.s2_sc_raw = n.s1_sc_raw;
-    else n.s2_sc_raw.valid = false;
-    if (n.s1_bt_raw.valid) n.s2_bt_raw = n.s1_bt_raw;
-    else n.s2_bt_raw.valid = false;
+    n.sc_raw.shift();
+    n.bt_raw.shift();
   } else {
     n.ftb_raw.ftb_hit = false;
     n.ftb_raw.ftb_meta.hit = false;
-    n.s2_sc_raw.valid = false;
-    n.s2_bt_raw.valid = false;
+    n.sc_raw[1].valid = false;
+    n.bt_raw[1].valid = false;
   }
   // S0: launch synchronous 1RW SRAM reads from pure FFs (pc_q, spec_q)
   if (ftb1_spec_read) {
-    ftb_.s0_read_set(s0_pc_start, n.s1_ftb_set);
+    ftb_.s0_read_set_ref(s0_pc_start, n.s1_ftb_set, n.s1_ftb_tags);
   }
   if (s0_late_rd) {
     t.s0_late_rd_busy = true;
     const CompactSc::ReadIdx sc_ix = ftb_.sc_.make_idx(
         static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT),
         s0_sc_fh_start, s0_cghr_start, s0_bw_start, s0_imli_start, s0_blk_lht_start);
-    ftb_.sc_.read_s0(sc_ix, n.s1_sc_raw);
+    ftb_.sc_.read_s0(sc_ix, n.sc_raw[0]);
     const BackTageIdx bt_ix = make_btage_index(s0_pc_start, s0_bt_fh_start);
-    ftb_.back_tage_.read_s0(bt_ix, n.s1_bt_raw);
+    ftb_.back_tage_.read_s0(bt_ix, n.bt_raw[0]);
   } else {
-    n.s1_sc_raw.valid = false;
-    n.s1_bt_raw.valid = false;
+    n.sc_raw[0].valid = false;
+    n.bt_raw[0].valid = false;
   }
 
   if (s0_launched) {
@@ -602,8 +594,8 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       if ((ah1_itt_busy[k] >> bk) & 1u) ah1_i_sup |= static_cast<uint8_t>(1u << k);
       else ah1_itt_busy[k] |= static_cast<uint8_t>(1u << bk);
     }
-    ftb_.ahead_read_tage_itt_ways(s0_ah_base, s0_ah_ex_fh, n.ah_pipe.raw, ah1_t_sup0, ah1_t_sup1, ah1_i_sup);
-    ftb_.aftb_.read_set(s0_ah_base, n.ah_pipe.aftb_set, n.ah_pipe.aftb_tags);
+    ftb_.ahead_read_tage_itt_ways(s0_ah_base, s0_ah_ex_fh, n.ah_pipe().raw, ah1_t_sup0, ah1_t_sup1, ah1_i_sup);
+    ftb_.aftb_.read_set_ref(s0_ah_base, n.ah_pipe().aftb_ref, n.ah_pipe().aftb_tags);
   }
   for (int k = 0; k < EX_TN; k++) t.ah1_ex_tbl_busy[k] = ah1_ex_tage_busy[k];
 
@@ -940,11 +932,21 @@ void BpuPipe::commit(const Txn &t, bool next_rf_valid, S3StatDelta &sd) {
   if (t.do_loop_refetch) ftb_.loop_.on_refetch();
   else if (t.s3_loop_upd_v) ftb_.loop_.apply_s3(t.s3_loop_upd);
 
-  if (t.do_ftb1_wr) ftb_.apply_ftb1_write(t.ftb1_wr.set, t.ftb1_wr.way, t.ftb1_wr.ent);
-  if (t.do_clr_wr) ftb_.apply_ftb1_clr_write(t.clr_wr_set, t.clr_wr_tg, t.clr_wr_way, t.clr_wr_ent);
+  if (t.do_ftb1_wr) {
+    st_.s1_ftb_set.on_write(t.ftb1_wr.set, ftb_.ftb1_.e.data());
+    ftb_.apply_ftb1_write(t.ftb1_wr.set, t.ftb1_wr.way, t.ftb1_wr.ent);
+  }
+  if (t.do_clr_wr) {
+    st_.s1_ftb_set.on_write(t.clr_wr_set, ftb_.ftb1_.e.data());
+    ftb_.apply_ftb1_clr_write(t.clr_wr_set, t.clr_wr_tg, t.clr_wr_way, t.clr_wr_ent);
+  }
   // 1-bank 1RW AFTB write execution (when !s0_launched) + registered S2->S3 aftb_enq_q enqueue into WrBuf=4
   {
     if (t.do_aftb_wr && st_.aftb_wb_n > 0) {
+      const FtbEnt *aftb_base = ftb_.aftb_.e.data();
+      st_.ah_ring[0].aftb_ref.on_write(t.aftb_wr_set, aftb_base);
+      st_.ah_ring[1].aftb_ref.on_write(t.aftb_wr_set, aftb_base);
+      if (st_.ftb_raw.self0_v) st_.ftb_raw.self0_pipe.aftb_ref.on_write(t.aftb_wr_set, aftb_base);
       ftb_.aftb_.write_way(t.aftb_wr_set, t.aftb_wr_way, t.aftb_wr_ent);
       for (int i = 0; i + 1 < int(st_.aftb_wb_n); i++) {
         st_.aftb_wrbuf[i] = st_.aftb_wrbuf[i + 1];

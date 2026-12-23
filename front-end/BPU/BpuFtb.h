@@ -9,6 +9,7 @@
 #include "BpuExTage.h"
 #include "BpuLoopHw.h"
 #include "BpuSc.h"
+#include "ZeroCopy.h"
 #include "simd_ops.h"
 #include <algorithm>
 #include <cstring>
@@ -429,6 +430,25 @@ struct AftbTab {
     if (out_tags) std::memcpy(out_tags, &tags[s * W], sizeof(uint16_t) * AFTB_WAYS);
   }
 
+  // Zero-copy Copy-on-Write bind of an 8-way AFTB set (only copies 16B tag vector; full set copied only on rare write conflict).
+  void read_set_ref(pc_t key_base, cowref<FtbEnt, AFTB_WAYS> &out_ref, uint16_t out_tags[AFTB_WAYS]) const {
+    const uint32_t s = index(key_base);
+    out_ref.bind(s);
+    std::memcpy(out_tags, &tags[s * W], sizeof(uint16_t) * AFTB_WAYS);
+  }
+
+  const FtbEnt *match_set_ptr(pc_t cur_base, const cowref<FtbEnt, AFTB_WAYS> &in_ref,
+                              const uint16_t in_tags[AFTB_WAYS],
+                              uint8_t &hit_way, bool &inv_v, uint8_t &inv_way) const {
+    const uint16_t tg = tag(cur_base);
+    const int hw = simd::find_u16_8(in_tags, tg);
+    const int iw = simd::find_u16_8(in_tags, kInvalidTag);
+    inv_v = (iw >= 0);
+    inv_way = (iw >= 0) ? static_cast<uint8_t>(iw) : 0;
+    hit_way = (hw >= 0) ? static_cast<uint8_t>(hw) : 0;
+    return (hw >= 0) ? &in_ref.data(e.data())[hw] : nullptr;
+  }
+
   const FtbEnt *match_set_ptr(pc_t cur_base, const FtbEnt in_set[AFTB_WAYS],
                               const uint16_t in_tags[AFTB_WAYS],
                               uint8_t &hit_way, bool &inv_v, uint8_t &inv_way) const {
@@ -637,7 +657,7 @@ struct FtbAhPipe {
   pc_t key_base = 0;
   uint16_t key_ex_fh[EX_FH_K][EX_TN] = {};
   FtbAhRaw raw{};
-  FtbEnt aftb_set[AFTB_WAYS]{};
+  cowref<FtbEnt, AFTB_WAYS> aftb_ref{};
   uint16_t aftb_tags[AFTB_WAYS] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
 };
 
@@ -903,7 +923,7 @@ struct BpuFtb {
     info.uftb_hit = (u_ptr != nullptr);
     const FtbEnt *a_ptr = nullptr;
     if (ah_src && ah_src->valid) {
-      a_ptr = aftb_.match_set_ptr(base, ah_src->aftb_set, ah_src->aftb_tags, info.aftb_way, info.aftb_inv_v, info.aftb_inv_way);
+      a_ptr = aftb_.match_set_ptr(base, ah_src->aftb_ref, ah_src->aftb_tags, info.aftb_way, info.aftb_inv_v, info.aftb_inv_way);
       info.aftb_hit = (a_ptr != nullptr);
     }
     // AFTB_PRIO=1: full 4-slot AFTB wins over Compact 2-Slot uFTB whenever AFTB hits
@@ -1228,6 +1248,27 @@ struct BpuFtb {
   void compute_itt_plan(const IttUpdPipe &u, BlockItt::WritePlan &wp) const;
 
   void s0_read_set(pc_t base, FtbEnt out_set[FTB_S1_W]) const;
+  void s0_read_set_ref(pc_t base, cowref<FtbEnt, FTB_S1_W> &out_ref, uint16_t out_tags[FTB_S1_W]) const {
+    const uint32_t s = ftb1_.index(base);
+    out_ref.bind(s);
+    std::memcpy(out_tags, &ftb1_.tags[s * FTB_S1_W], sizeof(uint16_t) * FTB_S1_W);
+  }
+  void s1_match_set_ref(pc_t base, const cowref<FtbEnt, FTB_S1_W> &in_ref,
+                        const uint16_t in_tags[FTB_S1_W], FtbRaw &r) const {
+    r.ftb_hit = false;
+    r.ftb_meta.hit = false;
+    r.self0_v = false;
+    const uint16_t tg = ftb1_.tag(base);
+    const int w = simd::find_u16_4(in_tags, tg);
+    if (w >= 0) {
+      const FtbEnt &hit_ent = in_ref.data(ftb1_.e.data())[w];
+      r.ftb_hit = true;
+      r.ent = hit_ent;
+      r.ftb_meta.hit = true;
+      r.ftb_meta.way = static_cast<uint8_t>(w);
+      r.ftb_meta.ent = hit_ent;
+    }
+  }
   void s1_match_set(pc_t base, const FtbEnt in_set[FTB_S1_W], FtbRaw &r) const;
 
   void apply_ftb1_write(uint32_t s, uint8_t way, const FtbEnt &ent);

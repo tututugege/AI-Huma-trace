@@ -232,18 +232,20 @@ class BpuPipe {
     uint8_t pq_h = 0, pq_n = 0;
     uint16_t blk_seq = 0;
     uint8_t epoch = 0;
-    Blk R[MAIN_LAT];
+    sring<Blk, MAIN_LAT> R{};
     S3Blk R_s3{};
-    // S0-launched 1RW SRAM outputs latched in S1 (pure FF) -> consumed in S2-pureFF!
-    CompactSc::Raw s1_sc_raw{};
-    CompactSc::Raw s2_sc_raw{};
-    BackTage::Raw s1_bt_raw{};
-    BackTage::Raw s2_bt_raw{};
-    FtbEnt s1_ftb_set[FTB_S1_W]{}; // S0-launched Main FTB1 SRAM read output, matched in S1
+    // S0-launched 1RW SRAM outputs latched in S1 (pure FF) -> consumed in S2-pureFF via 0-copy ShiftRing!
+    sring<CompactSc::Raw, 2> sc_raw{};  // [0]=s1_sc_raw, [1]=s2_sc_raw
+    sring<BackTage::Raw, 2> bt_raw{};   // [0]=s1_bt_raw, [1]=s2_bt_raw
+    cowref<FtbEnt, FTB_S1_W> s1_ftb_set{};  // CoW ref to S0-launched Main FTB1 SRAM read set, matched in S1
+    uint16_t s1_ftb_tags[FTB_S1_W] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
     FtbRaw ftb_raw;                // S1-matched Main FTB1 entry registered for S2
     bool replay_pending = false;
-    FtbAhPipe ah_pipe;             // A0: 2-Ahead read launched this cycle
-    FtbAhPipe ah_a1_raw;           // A1: registered A0 result, used by the next S0 issue
+    sring<FtbAhPipe, 2> ah_ring{}; // [0]=A0 (ah_pipe), [1]=A1 (ah_a1_raw), 0-copy shift on S0 issue
+    FtbAhPipe &ah_pipe() { return ah_ring[0]; }
+    const FtbAhPipe &ah_pipe() const { return ah_ring[0]; }
+    FtbAhPipe &ah_a1_raw() { return ah_ring[1]; }
+    const FtbAhPipe &ah_a1_raw() const { return ah_ring[1]; }
     FtbTrkState ftb_trk;
     HistRing spec, arch;
     uint16_t spec_cghr = 0, arch_cghr = 0;

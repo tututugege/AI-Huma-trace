@@ -64,7 +64,9 @@ void AXI_L2::Bank::reset(uint32_t bank_id, const AXI_L2Config &cfg) {
   snap_mshr.assign(cfg.mshr_per_bank, MshrEnt{});
   snap_vqd.assign(cfg.vqd_per_bank, VqdEnt{});
   snap_tp.clear();
-  snap_dp.clear();
+  snap_dp_cnt = 0;
+  snap_mshr_busy_mask = 0;
+  snap_vqd_busy_mask = 0;
   snap_rout_cnt = 0;
   snap_wr_cnt = 0;
   snap_ptw_cnt = 0;
@@ -87,41 +89,46 @@ void AXI_L2::Bank::capture_snapshot(uint32_t /*set_shift*/, uint32_t /*set_mask*
   bool any_wait_ar = false;
   bool any_wait_refill = false;
   bool any_stale = false;
-  bool any_mshr = false;
+  uint64_t mshr_bm = 0;
   for (size_t i = 0; i < mshr.size(); ++i) {
     const MshrState st = mshr[i].state;
     if (st != MshrState::FREE || snap_mshr[i].state != MshrState::FREE) {
       snap_mshr[i] = mshr[i];
     }
     if (st != MshrState::FREE) {
-      any_mshr = true;
+      mshr_bm |= (1ull << i);
       if (mshr[i].stale_drop) any_stale = true;
       else if (st == MshrState::WAIT_AR) any_wait_ar = true;
       else if (st == MshrState::WAIT_REFILL) any_wait_refill = true;
     }
   }
+  snap_mshr_busy_mask = mshr_bm;
   snap_any_wait_ar = any_wait_ar;
   snap_any_wait_refill = any_wait_refill;
   snap_any_stale_drop = any_stale;
-  snap_any_mshr_active = any_mshr;
+  snap_any_mshr_active = (mshr_bm != 0);
 
   bool any_wait_aw = false;
-  bool any_vqd = false;
+  uint64_t vqd_bm = 0;
   for (size_t i = 0; i < vqd.size(); ++i) {
     const VqdState st = vqd[i].state;
     if (st != VqdState::FREE || snap_vqd[i].state != VqdState::FREE) {
       snap_vqd[i] = vqd[i];
     }
     if (st != VqdState::FREE) {
-      any_vqd = true;
+      vqd_bm |= (1ull << i);
       if (st == VqdState::WAIT_AW) any_wait_aw = true;
     }
   }
+  snap_vqd_busy_mask = vqd_bm;
   snap_any_wait_aw = any_wait_aw;
-  snap_any_vqd_active = any_vqd;
+  snap_any_vqd_active = (vqd_bm != 0);
 
-  if (!tag_pipe.empty() || !snap_tp.empty()) snap_tp = tag_pipe;
-  if (!data_pipe.empty() || !snap_dp.empty()) snap_dp = data_pipe;
+  if (!tag_pipe.empty() || !snap_tp.empty()) {
+    snap_tp.clear();
+    for (const auto &t : tag_pipe) snap_tp.push_back(SnapTpEnt{t.addr, t.kind, t.mshr_slot});
+  }
+  snap_dp_cnt = uint32_t(data_pipe.size());
   snap_rout_cnt = uint32_t(r_out_q.size());
   snap_wr_cnt = uint32_t(wr_q.size());
   snap_ptw_cnt = uint32_t(ptw_q.size());
@@ -141,51 +148,46 @@ void AXI_L2::Bank::capture_snapshot(uint32_t /*set_shift*/, uint32_t /*set_mask*
     if (t.delay_left == 0u && t.kind != OpKind::NONE) { s2_v = true; break; }
   }
   snap_s2_stalled = s2_v && (data_rd_hold_q || (ev_st_q != EvState::IDLE));
-  snap_idle_clean = !any_mshr && !any_vqd && tag_pipe.empty() && data_pipe.empty() &&
+  snap_idle_clean = (mshr_bm == 0) && (vqd_bm == 0) && tag_pipe.empty() && data_pipe.empty() &&
                     ptw_q.empty() && rd_q.empty() && wr_q.empty() && pf_q.empty() && r_out_q.empty() &&
                     !tag_wr_busy_q && !data_rd_hold_q && ev_st_q == EvState::IDLE;
 }
 
 uint32_t AXI_L2::Bank::snap_free_mshr_count() const {
-  uint32_t c = 0;
-  for (const auto &m : snap_mshr) if (m.state == MshrState::FREE) ++c;
-  return c;
+  return uint32_t(snap_mshr.size()) - uint32_t(__builtin_popcountll(snap_mshr_busy_mask));
 }
 
 uint32_t AXI_L2::Bank::snap_inflight_pf_count() const {
   uint32_t c = 0;
-  for (const auto &m : snap_mshr) {
-    if (m.state != MshrState::FREE && m.is_pf && m.waiter_cnt == 0 && !m.stale_drop) ++c;
+  for (uint64_t bm = snap_mshr_busy_mask; bm; bm &= bm - 1) {
+    const auto &m = snap_mshr[__builtin_ctzll(bm)];
+    if (m.is_pf && m.waiter_cnt == 0 && !m.stale_drop) ++c;
   }
   return c;
 }
 
 uint32_t AXI_L2::Bank::snap_free_vqd_count() const {
-  uint32_t c = 0;
-  for (const auto &v : snap_vqd) if (v.state == VqdState::FREE) ++c;
-  return c;
+  return uint32_t(snap_vqd.size()) - uint32_t(__builtin_popcountll(snap_vqd_busy_mask));
 }
 
 int AXI_L2::Bank::snap_find_free_mshr() const {
-  for (size_t i = 0; i < snap_mshr.size(); ++i) {
-    if (snap_mshr[i].state == MshrState::FREE) return int(i);
-  }
-  return -1;
+  const uint64_t all_m = (snap_mshr.size() >= 64) ? ~0ull : ((1ull << snap_mshr.size()) - 1ull);
+  const uint64_t free_m = all_m & ~snap_mshr_busy_mask;
+  return free_m ? __builtin_ctzll(free_m) : -1;
 }
 
 int AXI_L2::Bank::snap_find_free_vqd() const {
-  for (size_t i = 0; i < snap_vqd.size(); ++i) {
-    if (snap_vqd[i].state == VqdState::FREE) return int(i);
-  }
-  return -1;
+  const uint64_t all_m = (snap_vqd.size() >= 64) ? ~0ull : ((1ull << snap_vqd.size()) - 1ull);
+  const uint64_t free_m = all_m & ~snap_vqd_busy_mask;
+  return free_m ? __builtin_ctzll(free_m) : -1;
 }
 
 int AXI_L2::Bank::snap_find_mshr_by_line(uint32_t line, bool include_stale) const {
-  for (size_t i = 0; i < snap_mshr.size(); ++i) {
+  for (uint64_t bm = snap_mshr_busy_mask; bm; bm &= bm - 1) {
+    const int i = __builtin_ctzll(bm);
     const auto &m = snap_mshr[i];
-    if (m.state == MshrState::FREE) continue;
     if (!include_stale && m.stale_drop) continue;
-    if ((m.addr & ~63u) == line) return int(i);
+    if ((m.addr & ~63u) == line) return i;
   }
   return -1;
 }
@@ -208,8 +210,9 @@ bool AXI_L2::Bank::snap_evict_set_haz(uint32_t set, uint32_t set_shift, uint32_t
 }
 
 bool AXI_L2::Bank::snap_line_in_vqd(uint32_t line) const {
-  for (const auto &v : snap_vqd) {
-    if (v.state != VqdState::FREE && (v.addr & ~63u) == line) return true;
+  for (uint64_t bm = snap_vqd_busy_mask; bm; bm &= bm - 1) {
+    const auto &v = snap_vqd[__builtin_ctzll(bm)];
+    if ((v.addr & ~63u) == line) return true;
   }
   return false;
 }
@@ -949,7 +952,7 @@ void AXI_L2::step_bank_s0(Bank &bk) {
       tp_rout += m.waiter_cnt;
     }
   }
-  const uint32_t dp_rout = uint32_t(bk.snap_dp.size());
+  const uint32_t dp_rout = bk.snap_dp_cnt;
   const uint32_t free_mshr = bk.snap_free_mshr_count();
   const uint32_t free_vqd = bk.snap_free_vqd_count();
   const uint32_t avail_mshr = (free_mshr > tp_mshr) ? (free_mshr - tp_mshr) : 0u;
