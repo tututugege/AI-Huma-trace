@@ -71,7 +71,8 @@ void RealDcache::init() {
     d.s1s2 = {};
     q_.bank_retry = {};
     d.bank_retry = {};
-    for (int k = 0; k < kMaxSwbEntries; ++k) { q_.swb[k] = {}; d.swb[k] = {}; }
+    swb_.reset();
+    swb_valid_mask_ = 0;
     g_vipt_dc.init_once();
     q_.probe = {};
     d.probe = {};
@@ -187,47 +188,55 @@ void RealDcache::stage1() {
         fillout_granted = fillout_needs_snapshot;
     }
 
-    for (int k = 0; k < kMaxSwbEntries; ++k) d.swb[k] = q.swb[k];
     bool swb_pick_any[8] = {};
     int  swb_pick_idx[8] = {};
     bool st_swb_full = false;
     if (hw_swb) {
-        int used_q = 0;
-        for (int k = 0; k < swb_cap; ++k) if (q.swb[k].valid) ++used_q;
-        int s2_st_cnt = 0;
-        for (int i = 0; i < DCACHE_STORE_PORTS; ++i) {
-            if (q.s1s2.stores[i].valid && !q.s1s2.stores[i].replayed) ++s2_st_cnt;
-        }
-        for (int b = 0; b < 8; ++b) {
-            for (int k = 0; k < swb_cap; ++k) {
-                if (q.swb[k].valid && ((q.swb[k].bank_mask >> b) & 1u)) {
-                    swb_pick_any[b] = true;
-                    swb_pick_idx[b] = k;
-                    break;
-                }
+        const uint32_t swb_vm = swb_valid_mask_;
+        if (swb_vm != 0u) {
+            const int used_q = __builtin_popcount(swb_vm);
+            int s2_st_cnt = 0;
+            for (int i = 0; i < DCACHE_STORE_PORTS; ++i) {
+                if (q.s1s2.stores[i].valid && !q.s1s2.stores[i].replayed) ++s2_st_cnt;
             }
-        }
-        const bool preempt_active = !fill_blocks_banks && (used_q + s2_st_cnt > swb_cap - DCACHE_STORE_PORTS);
-        if (preempt_active) {
             for (int b = 0; b < 8; ++b) {
-                if (swb_pick_any[b]) {
-                    bank_valid[b] = true;
-                    bank_line_id[b] = 0xffffffffu;
+                for (uint32_t m = swb_vm; m; m &= m - 1) {
+                    const int k = __builtin_ctz(m);
+                    if ((swb_.q(k).bank_mask >> b) & 1u) {
+                        swb_pick_any[b] = true;
+                        swb_pick_idx[b] = k;
+                        break;
+                    }
                 }
             }
-        }
-        int used_after_preempt = 0;
-        for (int k = 0; k < swb_cap; ++k) {
-            if (!q.swb[k].valid) continue;
-            uint8_t rem = q.swb[k].bank_mask;
+            const bool preempt_active = !fill_blocks_banks && (used_q + s2_st_cnt > swb_cap - DCACHE_STORE_PORTS);
             if (preempt_active) {
                 for (int b = 0; b < 8; ++b) {
-                    if (swb_pick_any[b] && swb_pick_idx[b] == k) rem &= static_cast<uint8_t>(~(1u << b));
+                    if (swb_pick_any[b]) {
+                        bank_valid[b] = true;
+                        bank_line_id[b] = 0xffffffffu;
+                    }
                 }
             }
-            if (rem != 0) ++used_after_preempt;
+            int used_after_preempt = 0;
+            for (uint32_t m = swb_vm; m; m &= m - 1) {
+                const int k = __builtin_ctz(m);
+                uint8_t rem = swb_.q(k).bank_mask;
+                if (preempt_active) {
+                    for (int b = 0; b < 8; ++b) {
+                        if (swb_pick_any[b] && swb_pick_idx[b] == k) rem &= static_cast<uint8_t>(~(1u << b));
+                    }
+                }
+                if (rem != 0) ++used_after_preempt;
+            }
+            st_swb_full = (used_after_preempt + s2_st_cnt > swb_cap - DCACHE_STORE_PORTS);
+        } else {
+            int s2_st_cnt = 0;
+            for (int i = 0; i < DCACHE_STORE_PORTS; ++i) {
+                if (q.s1s2.stores[i].valid && !q.s1s2.stores[i].replayed) ++s2_st_cnt;
+            }
+            st_swb_full = (s2_st_cnt > swb_cap - DCACHE_STORE_PORTS);
         }
-        st_swb_full = (used_after_preempt + s2_st_cnt > swb_cap - DCACHE_STORE_PORTS);
     } else if (dcache_runtime_1rw()) {
         for (int i = 0; i < DCACHE_STORE_PORTS; i++) {
             if (pending_writes_[i].valid) {
@@ -535,29 +544,36 @@ void RealDcache::stage1() {
 
     // Hardware SWB next-state update (drain on idle/preempted banks, fill eviction invalidation, S2 store hit enqueue):
     if (hw_swb) {
-        for (int b = 0; b < 8; ++b) {
-            if (!s1_rd_bank_busy[b] && swb_pick_any[b]) {
-                const int k = swb_pick_idx[b];
-                d.swb[k].bank_mask &= static_cast<uint8_t>(~(1u << b));
-                if (d.swb[k].bank_mask == 0) d.swb[k].valid = false;
-                g_vipt_dc.on_swb_drain_bank(k, b);
-            }
-        }
-        if (fill_write_.valid) {
-            for (int k = 0; k < swb_cap; ++k) {
-                if (d.swb[k].valid && d.swb[k].set_idx == fill_write_.set_idx &&
-                    (d.swb[k].way_idx == fill_victim_ || d.swb[k].way_idx == fill_way_tgt_)) {
-                    d.swb[k] = {};
+        if (swb_valid_mask_ != 0u) {
+            for (int b = 0; b < 8; ++b) {
+                if (!s1_rd_bank_busy[b] && swb_pick_any[b]) {
+                    const int k = swb_pick_idx[b];
+                    SwbEntry &sw = swb_.w(k);
+                    sw.bank_mask &= static_cast<uint8_t>(~(1u << b));
+                    if (sw.bank_mask == 0) sw.valid = false;
+                    g_vipt_dc.on_swb_drain_bank(k, b);
                 }
             }
-        }
-        // Dirty synonym eviction merges & clears matching (old_set, old_way) in SWB via fs_evict_out
-        if (probe_evict_swb_valid_) {
-            for (int k = 0; k < swb_cap; ++k) {
-                if (d.swb[k].valid && d.swb[k].set_idx == probe_evict_swb_set_ &&
-                    d.swb[k].way_idx == probe_evict_swb_way_) {
-                    d.swb[k] = {};
-                    g_vipt_stats.syn_swb_merged++;
+            if (fill_write_.valid) {
+                for (uint32_t m = swb_valid_mask_; m; m &= m - 1) {
+                    const int k = __builtin_ctz(m);
+                    const SwbEntry &sr = swb_.d(k);
+                    if (sr.valid && sr.set_idx == fill_write_.set_idx &&
+                        (sr.way_idx == fill_victim_ || sr.way_idx == fill_way_tgt_)) {
+                        swb_.w(k) = {};
+                    }
+                }
+            }
+            // Dirty synonym eviction merges & clears matching (old_set, old_way) in SWB via fs_evict_out
+            if (probe_evict_swb_valid_) {
+                for (uint32_t m = swb_valid_mask_; m; m &= m - 1) {
+                    const int k = __builtin_ctz(m);
+                    const SwbEntry &sr = swb_.d(k);
+                    if (sr.valid && sr.set_idx == probe_evict_swb_set_ &&
+                        sr.way_idx == probe_evict_swb_way_) {
+                        swb_.w(k) = {};
+                        g_vipt_stats.syn_swb_merged++;
+                    }
                 }
             }
         }
@@ -570,17 +586,18 @@ void RealDcache::stage1() {
             int free_slot = -1;
             int target_k = -1;
             for (int k = 0; k < swb_cap; ++k) {
-                if (d.swb[k].valid && d.swb[k].set_idx == sidx && d.swb[k].way_idx == way) {
-                    d.swb[k].bank_mask |= wmask;
+                const SwbEntry &sr = swb_.d(k);
+                if (sr.valid && sr.set_idx == sidx && sr.way_idx == way) {
+                    swb_.w(k).bank_mask |= wmask;
                     merged = true;
                     target_k = k;
                     break;
                 }
-                if (!d.swb[k].valid && free_slot < 0) free_slot = k;
+                if (!sr.valid && free_slot < 0) free_slot = k;
             }
             if (!merged) {
                 Assert(free_slot >= 0 && "DCache SWB overflow (invariant violated)");
-                d.swb[free_slot] = SwbEntry{true, sidx, way, wmask};
+                swb_.w(free_slot) = SwbEntry{true, sidx, way, wmask};
                 target_k = free_slot;
             }
             if (g_vipt_dc.enabled) {
@@ -1276,6 +1293,10 @@ void RealDcache::stage2() {
 // ─────────────────────────────────────────────────────────────────────────────
 void RealDcache::seq() {
     // 1. Advance pipeline register.
+    swb_.seq_with([&](size_t k, const SwbEntry &, const SwbEntry &nd) {
+        if (nd.valid) swb_valid_mask_ |= (1u << k);
+        else swb_valid_mask_ &= ~(1u << k);
+    });
     q_ = d;
     if (g_vipt_dc.enabled) {
         std::memcpy(s1s2_store_dbg_cur_, s1s2_store_dbg_nxt_, sizeof(s1s2_store_dbg_cur_));

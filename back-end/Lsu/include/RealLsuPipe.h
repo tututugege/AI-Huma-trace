@@ -20,6 +20,7 @@
 //        sc_pass the SC succeeds
 #pragma once
 
+#include "DirtyArray.h"
 #include "IO.h"
 #include "MemUtils.h"
 #include "config.h"
@@ -235,9 +236,6 @@ struct PWcbE {
 };
 
 struct LsuPipeState {
-  PLdq ldq[LSU_RQ_SIZE];                    // physical ReplayQueue[24] (allocated at L1 AGU, freed at WB)
-  PStq stq[STQ_SIZE];
-  PWcbE wcb[LSU_WCB_ENTRIES];               // 4x64B post-commit Micro-WCB (Opt-4B)
   bool wcb_age_lt[LSU_WCB_ENTRIES][LSU_WCB_ENTRIES] = {};  // 6-FF strict total age order (m older than k)
   wire<STQ_IDX_WIDTH> stq_head = 0;
   wire<1> stq_head_flag = 0;
@@ -267,8 +265,22 @@ struct LsuPipeState {
   uint32_t ldq_miss_mask = 0;               // bit i set iff ldq[i].st != L_EMPTY && ldq[i].miss
   uint64_t ldmeta_mask = 0;                 // bit i set iff ldmeta[i].v != 0 (LDQ_SIZE <= 64)
   uint64_t rawq_mask = 0;                   // bit r set iff rawq[r].v != 0 (LSU_RAWQ_SIZE <= 64)
-  PLdMeta ldmeta[LDQ_SIZE];                 // Dispatch-to-AGU load metadata[64]
-  PRawEnt rawq[LSU_RAWQ_SIZE];              // Decoupled RAW violation check queue[64]
+};
+
+// Dirty-tracked register arrays for LSU queues (seq copies only slots written this cycle).
+struct LsuQueues {
+  darr<PLdq, LSU_RQ_SIZE> ldq;
+  darr<PStq, STQ_SIZE> stq;
+  darr<PWcbE, LSU_WCB_ENTRIES> wcb;
+  darr<PLdMeta, LDQ_SIZE> ldmeta;
+  darr<PRawEnt, LSU_RAWQ_SIZE> rawq;
+  void reset() {
+    ldq.reset();
+    stq.reset();
+    wcb.reset();
+    ldmeta.reset();
+    rawq.reset();
+  }
 };
 
 // per-cycle combinational values that travel between the LSU comb phases (not registers)
@@ -312,7 +324,7 @@ struct PCycle {
   uint8_t wcb_drain_hit_mask = 0; // per-slot bitmask of Micro-WCB slots freed (HIT) this cycle
 };
 
-// Compact SoA shadow of registered pcur_.stq[STQ_SIZE] for branchless AVX2/NEON STQ CAM & trp lookup.
+// Compact SoA shadow of registered pq_.stq[STQ_SIZE] for branchless AVX2/NEON STQ CAM & trp/bloom lookup.
 struct StqCamSoa {
   uint64_t live_mask = 0;
   uint64_t va_only_mask = 0;
@@ -321,11 +333,20 @@ struct StqCamSoa {
   uint64_t unk_mask = 0;
   uint64_t ss_v_mask = 0;
   uint64_t trp_mask = 0;
+  // Unclipped per-slot masks updated in O(dirty) during stq.seq_with(), then clipped by & live_mask.
+  uint64_t raw_va_only = 0;
+  uint64_t raw_pa = 0;
+  uint64_t raw_pa_wrap = 0;
+  uint64_t raw_unk = 0;
+  uint64_t raw_ss_v = 0;
+  uint64_t raw_trp = 0;
+  uint64_t raw_all_va = 0;
   alignas(32) uint32_t pa_lo_b[STQ_SIZE] = {};
   alignas(32) uint32_t pa_hi_b[STQ_SIZE] = {};
   alignas(32) uint16_t va_lo[STQ_SIZE] = {};
   alignas(32) uint16_t va_hi[STQ_SIZE] = {};
   alignas(32) uint8_t ssid[STQ_SIZE] = {};
+  alignas(32) uint8_t va_bidx[STQ_SIZE] = {};
 };
 
 }  // namespace lp

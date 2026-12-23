@@ -42,6 +42,7 @@ static bool valid_wb_entry_index(uint32_t idx) {
 void WriteBuffer::init() {
     q_ = {};
     d = {};
+    entries_.reset();
     out.clear();
 }
 void WriteBuffer::comb_outputs_dcache() {
@@ -51,14 +52,14 @@ void WriteBuffer::comb_outputs_dcache() {
     out.wb2dcache->wb_valid_mask = 0;
     for (uint32_t cnt = 0, idx = d.head; cnt < d.count; ++cnt, idx = (idx + 1) % DCACHE_WB_ENTRIES) {
         out.wb2dcache->wb_valid_mask |= static_cast<uint8_t>(1u << idx);
-        out.wb2dcache->wb_line_addr[idx] = d.write_buffer[idx].addr;
+        out.wb2dcache->wb_line_addr[idx] = entries_.d(idx).addr;
     }
 
     // reg<1> bypassvalid[LSU_LDU_COUNT];
     for(int i=0;i<LSU_LDU_COUNT;i++){
         bool bypassvalid = false;
         if(in.s1_q->bypass_req[i].valid){
-            int wb_idx = find_wb_entry(d.write_buffer, d.head, d.count,
+            int wb_idx = find_wb_entry(entries_.d_data(), d.head, d.count,
                                        in.s1_q->bypass_req[i].addr);
             if(valid_wb_entry_index(wb_idx)){
                 bypassvalid = true;
@@ -73,7 +74,7 @@ void WriteBuffer::comb_outputs_dcache() {
         bool mergevalid = false;
         bool mergebusy = false;
         if(in.s1_q->merge_req[i].valid){
-            int wb_idx = find_wb_entry(d.write_buffer, d.head, d.count,
+            int wb_idx = find_wb_entry(entries_.d_data(), d.head, d.count,
                                        in.s1_q->merge_req[i].addr);
             if(valid_wb_entry_index(wb_idx)){
                 if(wb_idx == d.head && d.count > 0 && d.send != 0){
@@ -97,7 +98,7 @@ void WriteBuffer::comb_outputs_axi() {
     if (d.count == 0) {
         return;
     }
-    const WriteBufferEntry &head_e = d.write_buffer[d.head];
+    const WriteBufferEntry &head_e = entries_.d(d.head);
     out.axi->req.valid = true;
     out.axi->req.addr = head_e.addr;
     out.axi->req.total_size = DCACHE_LINE_SIZE - 1;
@@ -131,7 +132,7 @@ void WriteBuffer::comb_inputs_dcache() {
     if(in.dcache2wb->dirty_info.valid){
         if(d.count < DCACHE_WB_ENTRIES){
             const uint32_t tail_idx = (d.head + d.count) % DCACHE_WB_ENTRIES;
-            WriteBufferEntry &e = d.write_buffer[tail_idx];
+            WriteBufferEntry &e = entries_.w(tail_idx);
             e.addr     = in.dcache2wb->dirty_info.addr;
             e.lsu_origin = in.dcache2wb->dirty_info.lsu_origin;
             g_vipt_dc.on_wb_push(static_cast<int>(tail_idx), in.dcache2wb->dirty_info.addr);
@@ -147,6 +148,7 @@ void WriteBuffer::comb_inputs_dcache() {
 }
 
 void WriteBuffer::seq() {
+    entries_.seq();
     q_ = d;
 }
 

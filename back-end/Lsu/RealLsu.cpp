@@ -18,6 +18,7 @@ void RealLsu::init() {
   nxt = {};
   pcur_ = {};
   pnxt = {};
+  pq_.reset();
   std::fill_n(pcur_.l1_hit_pred, 256, uint8_t(2));
   std::fill_n(pnxt.l1_hit_pred, 256, uint8_t(2));
   for (int i = 0; i < LSU_WCB_ENTRIES; i++) {
@@ -63,7 +64,7 @@ StqEntry RealLsu::get_stq_entry(int idx, bool flag) {
   if (rank >= pcur.stq_count) return {};
   const bool eflag = pcur.stq_head_flag ^ ((pcur.stq_head + rank) >= STQ_SIZE);
   if (eflag != flag) return {};
-  const lp::PStq &p = pcur.stq[idx];
+  const lp::PStq &p = pq_.stq.q(idx);
   StqEntry e;
   e.data_valid = p.data_v;
   e.data = p.data;

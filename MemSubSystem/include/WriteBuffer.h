@@ -1,5 +1,6 @@
 #pragma once
 #include "AxiMasterPort.h"
+#include "DirtyArray.h"
 
 #include "DcacheConfig.h"
 #include "IO.h"
@@ -16,14 +17,6 @@ struct WBState {
     reg<DCACHE_WB_COUNT_BITS> count; // number of valid entries in the buffer
     reg<DCACHE_WB_BITS> head;  // index of the oldest entry (next to evict)
     reg<1> send;  // flag to indicate if a request is currently being sent
-
-    // reg<1> bypassvalid[LSU_LDU_COUNT];
-    // reg<32> bypassdata[LSU_LDU_COUNT];
-
-    // reg<1> mergevalid[LSU_STA_COUNT];
-    // reg<1> mergebusy[LSU_STA_COUNT];
-
-    WriteBufferEntry write_buffer[DCACHE_WB_ENTRIES];
 };
 
 struct WBIn {
@@ -62,6 +55,7 @@ public:
     WBOut out;
     using Regs = WBState;   // registers: q (read in comb through a const reference, written only by seq / init) and d (comb writes it; d == q at the start of every cycle)
     Regs d;
+    darr<WriteBufferEntry, DCACHE_WB_ENTRIES> entries_;
     const Regs &q() const { return q_; }
 
 

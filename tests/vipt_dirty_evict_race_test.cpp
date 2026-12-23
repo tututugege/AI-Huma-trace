@@ -376,7 +376,7 @@ static void run_case(const char *name, int p_r_lat, int wb_lat, bool pre_hold_r,
                     (int)h.mshr2dc.fill_req.valid, (unsigned)h.mshr2dc.fill_req.addr,
                     (unsigned)h.mshr2dc.mshr_probe_need_mask);
         for (int j = 0; j < DCACHE_MSHR_ENTRIES; ++j) {
-            const auto &e = h.mshr.q().mshr_entries[j];
+            const auto &e = h.mshr.entries_.q(j);
             if (e.valid) std::printf("  mshr[%d]: addr=0x%x vc=%u iss=%d pd=%d swb=%d dsc=%d des=%d\n",
                 j, (unsigned)e.addr, (unsigned)e.vcolor, (int)e.issued, (int)e.probe_done,
                 (int)e.syn_wait_wb, (int)e.discard_spec, (int)e.dirty_evict_seen);

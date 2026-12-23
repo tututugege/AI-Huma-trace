@@ -234,5 +234,6 @@ private:
   MemDepPred mdp_;
   LsuState cur_;
   lp::LsuPipeState pcur_;
+  lp::LsuQueues pq_;
   lp::StqCamSoa stq_soa_;
 };

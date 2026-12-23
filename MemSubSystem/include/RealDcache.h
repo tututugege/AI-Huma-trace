@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MSHR.h"
+#include "DirtyArray.h"
 #include "WriteBuffer.h"
 #include "config.h"
 #include "types.h"
@@ -158,10 +159,11 @@ private:
     struct Regs {
         S1S2Reg s1s2;               // the stage-1 -> stage-2 pipeline register
         BankRetryState bank_retry;  // per-port hidden retry latches for LSU bank conflicts
-        SwbEntry swb[kMaxSwbEntries]; // optional Load-priority store write-coalescing buffer (DCACHE_SWB)
         ProbeRegs probe;            // Scheme B 3-Color Tag Probe & Synonym Evict FSM
     };
     Regs q_, d;
+    darr<SwbEntry, kMaxSwbEntries> swb_;
+    uint32_t swb_valid_mask_ = 0;
     static constexpr int kProbePorts = 1 + (DCACHE_STORE_PORTS < 2 ? DCACHE_STORE_PORTS : 2); // {u_tag_fs_sram, u_tag_st_sram[0]} (zero mux on load Tag SRAMs)
     SynEvictReg syn_after_s2_{};
     uint32_t p2_clear_inflight_w_ = 0;

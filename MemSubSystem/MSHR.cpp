@@ -10,9 +10,9 @@
 #include <cstring>
 
 namespace {
-int find_entry_idx(const MSHRState &state, uint32_t line_addr) {
+int find_entry_idx(const darr<MSHREntry, DCACHE_MSHR_ENTRIES> &entries, uint32_t line_addr) {
     for (int i = 0; i < DCACHE_MSHR_ENTRIES; i++) {
-        const MSHREntry &e = state.mshr_entries[i];
+        const MSHREntry &e = entries.d(i);
         if (e.valid && e.addr == line_addr) {
             return i;
         }
@@ -41,6 +41,7 @@ void MSHR::init()
 {
     q_ = {};
     d = {};
+    entries_.reset();
     axi_resp_accepted_this_cycle = false;
 }
 void MSHR::comb_outputs_dcache()
@@ -57,7 +58,7 @@ void MSHR::comb_outputs_dcache()
     uint32_t live_vm = 0;
     if (d.mshr_count > 0) {
         for (uint32_t j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
-            const MSHREntry &e = d.mshr_entries[j];
+            const MSHREntry &e = entries_.d(j);
             if (e.valid) {
                 live_vm |= (1u << j);
                 live_addrs[j] = e.addr;
@@ -76,9 +77,10 @@ void MSHR::comb_outputs_dcache()
                 const uint32_t hm = live_vm & simd::eq_u32_16(live_addrs, find_addr);
                 if (hm) {
                     const int j = __builtin_ctz(hm);
-                    MSHREntry &e = d.mshr_entries[j];
+                    const MSHREntry &er = entries_.d(j);
                     hit = true;
-                    if (e.is_prefetch && !in.s1_q->find_req[i].is_prefetch) {
+                    if (er.is_prefetch && !in.s1_q->find_req[i].is_prefetch) {
+                        MSHREntry &e = entries_.w(j);
                         // a demand request (load/store) merges into an in-flight prefetch: it must now fill the L1D,
                         // otherwise an LLC-only prefetch would be dropped and the demand request would wait forever
                         if (e.no_fill) {
@@ -116,7 +118,7 @@ void MSHR::comb_outputs_dcache()
 
     bool pipe_match_hold = false;
     if (q().axi_resp_hold_valid && pipe_resv > 0) {
-        const MSHREntry &eh = d.mshr_entries[q().axi_resp_hold_id];
+        const MSHREntry &eh = entries_.d(q().axi_resp_hold_id);
         for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
             if (!d.pipe_req[p].valid) continue;
             const AddrFields pf = decode(d.pipe_req[p].addr);
@@ -130,7 +132,7 @@ void MSHR::comb_outputs_dcache()
     bool found_probe = false;
     for (uint32_t m = live_vm; m; m &= m - 1) {
         const uint32_t j = static_cast<uint32_t>(__builtin_ctz(m));
-        const MSHREntry &e = d.mshr_entries[j];
+        const MSHREntry &e = entries_.d(j);
         out.mshr2dcache->mshr_line_addr[j] = e.addr;
         out.mshr2dcache->mshr_vcolor[j] = e.vcolor;
         if (!e.probe_done && !e.syn_wait_wb && !e.no_fill) {
@@ -146,12 +148,12 @@ void MSHR::comb_outputs_dcache()
     }
     const bool hold_probe_ok =
         q().axi_resp_hold_valid &&
-        d.mshr_entries[q().axi_resp_hold_id].probe_done &&
-        !d.mshr_entries[q().axi_resp_hold_id].syn_wait_wb &&
-        !d.mshr_entries[q().axi_resp_hold_id].discard_spec;
+        entries_.d(q().axi_resp_hold_id).probe_done &&
+        !entries_.d(q().axi_resp_hold_id).syn_wait_wb &&
+        !entries_.d(q().axi_resp_hold_id).discard_spec;
     if (q().axi_resp_hold_valid && !pipe_match_hold && hold_probe_ok) {
         out.mshr2dcache->fill_req.valid = true;
-        const MSHREntry &e = d.mshr_entries[q().axi_resp_hold_id];
+        const MSHREntry &e = entries_.d(q().axi_resp_hold_id);
         out.mshr2dcache->fill_req.id = q().axi_resp_hold_id;
         out.mshr2dcache->fill_req.addr = e.addr;
         out.mshr2dcache->fill_req.dirty = e.merged_store_dirty;
@@ -177,7 +179,7 @@ void MSHR::comb_outputs_axi()
     if (d.mshr_count > 0) {
         for (int pass = 0; pass < 2 && !out.axi->req.valid; pass++) {
             for(uint32_t i=0; i<DCACHE_MSHR_ENTRIES; i++){
-                const MSHREntry &ce = d.mshr_entries[i];
+                const MSHREntry &ce = entries_.d(i);
                 // Pure-FF AXI AR gating (ZERO combinational path from RealDcache::stage2 dirty_evict / probe_syn_dirty!).
                 // If an AR issues on the exact same cycle a dirty eviction hits this line, comb_inputs_dcache() latches
                 // syn_wait_wb + dirty_evict_seen and comb_inputs_axi() marks the accepted AR discard_spec=true next cycle.
@@ -213,29 +215,28 @@ void MSHR::comb_inputs_dcache()
             const AddrFields f = decode(req_src[i].addr);
             const uint32_t line_addr = get_addr(f.set_idx, f.tag, 0);
 
-            int entry_idx = find_entry_idx(d, line_addr);
+            int entry_idx = find_entry_idx(entries_, line_addr);
             bool is_new_alloc = false;
 
             if (entry_idx < 0 && (int)d.mshr_count < g_dse.mshr) {
                 for(int j=0;j<DCACHE_MSHR_ENTRIES;j++){
-                    if(!d.mshr_entries[j].valid){
+                    if(!entries_.d(j).valid){
                         entry_idx = j;
                         is_new_alloc = true;
-                        d.mshr_entries[j].valid = true;
-                        d.mshr_entries[j].issued = false;
-                        d.mshr_entries[j].addr = line_addr;
-                        clear_store_merge(d.mshr_entries[j]);
-                        d.mshr_entries[j].lsu_origin =
-                            req_src[i].lsu_origin;
-                        d.mshr_entries[j].is_prefetch =
-                            req_src[i].is_prefetch;
-                        d.mshr_entries[j].no_fill = req_src[i].no_fill;
-                        d.mshr_entries[j].pc_hash = req_src[i].pc_hash;
-                        d.mshr_entries[j].vcolor = req_src[i].vcolor;
-                        d.mshr_entries[j].dirty_evict_seen = req_src[i].dirty_evict_seen;
-                        d.mshr_entries[j].syn_wait_wb = req_src[i].dirty_evict_seen;
-                        d.mshr_entries[j].probe_done = req_src[i].no_fill && !req_src[i].dirty_evict_seen;
-                        d.mshr_entries[j].discard_spec = false;
+                        MSHREntry &ne = entries_.w(j);
+                        ne.valid = true;
+                        ne.issued = false;
+                        ne.addr = line_addr;
+                        clear_store_merge(ne);
+                        ne.lsu_origin = req_src[i].lsu_origin;
+                        ne.is_prefetch = req_src[i].is_prefetch;
+                        ne.no_fill = req_src[i].no_fill;
+                        ne.pc_hash = req_src[i].pc_hash;
+                        ne.vcolor = req_src[i].vcolor;
+                        ne.dirty_evict_seen = req_src[i].dirty_evict_seen;
+                        ne.syn_wait_wb = req_src[i].dirty_evict_seen;
+                        ne.probe_done = req_src[i].no_fill && !req_src[i].dirty_evict_seen;
+                        ne.discard_spec = false;
                         if (req_src[i].is_prefetch) g_pf_stats.issued++;
                         d.mshr_count = d.mshr_count + 1;
                         break;
@@ -244,17 +245,19 @@ void MSHR::comb_inputs_dcache()
             }
 
             if (entry_idx >= 0) {
-                if (d.mshr_entries[entry_idx].is_prefetch && !req_src[i].is_prefetch) {
-                    if (d.mshr_entries[entry_idx].no_fill) {
-                        d.mshr_entries[entry_idx].vcolor = req_src[i].vcolor;
-                        d.mshr_entries[entry_idx].probe_done = false;
+                if (entries_.d(entry_idx).is_prefetch && !req_src[i].is_prefetch) {
+                    MSHREntry &me = entries_.w(entry_idx);
+                    if (me.no_fill) {
+                        me.vcolor = req_src[i].vcolor;
+                        me.probe_done = false;
                     }
-                    d.mshr_entries[entry_idx].is_prefetch = false;  // a demand request caught up with the prefetch
-                    d.mshr_entries[entry_idx].no_fill = false;      // ... and now it fills the L1D like a demand miss
+                    me.is_prefetch = false;  // a demand request caught up with the prefetch
+                    me.no_fill = false;      // ... and now it fills the L1D like a demand miss
                     g_pf_stats.late++;
                 }
-                merge_store_into_entry(d.mshr_entries[entry_idx],
-                                       req_src[i]);
+                if (req_src[i].is_store) {
+                    merge_store_into_entry(entries_.w(entry_idx), req_src[i]);
+                }
                 g_vipt_dc.on_mshr_pipe_consume(i, entry_idx, is_new_alloc);
             }
         }
@@ -269,21 +272,22 @@ void MSHR::comb_inputs_dcache()
             valid_id && q().axi_resp_hold_valid &&
             q().axi_resp_hold_id == hold_id;
         const bool matches_entry =
-            valid_id && d.mshr_entries[hold_id].valid &&
-            d.mshr_entries[hold_id].issued;
+            valid_id && entries_.d(hold_id).valid &&
+            entries_.d(hold_id).issued;
         if (matches_hold && matches_entry) {
-            const bool entry_was_valid = d.mshr_entries[hold_id].valid;
-            d.mshr_entries[hold_id].valid = false;
-            d.mshr_entries[hold_id].issued = false;
-            clear_store_merge(d.mshr_entries[hold_id]);
-            d.mshr_entries[hold_id].lsu_origin = false;
-            d.mshr_entries[hold_id].is_prefetch = false;
-            d.mshr_entries[hold_id].no_fill = false;
-            d.mshr_entries[hold_id].vcolor = 0;
-            d.mshr_entries[hold_id].probe_done = false;
-            d.mshr_entries[hold_id].syn_wait_wb = false;
-            d.mshr_entries[hold_id].discard_spec = false;
-            d.mshr_entries[hold_id].dirty_evict_seen = false;
+            MSHREntry &he = entries_.w(hold_id);
+            const bool entry_was_valid = he.valid;
+            he.valid = false;
+            he.issued = false;
+            clear_store_merge(he);
+            he.lsu_origin = false;
+            he.is_prefetch = false;
+            he.no_fill = false;
+            he.vcolor = 0;
+            he.probe_done = false;
+            he.syn_wait_wb = false;
+            he.discard_spec = false;
+            he.dirty_evict_seen = false;
             if (entry_was_valid && d.mshr_count > 0) {
                 d.mshr_count = d.mshr_count - 1;
             }
@@ -297,34 +301,39 @@ void MSHR::comb_inputs_dcache()
     // 1. Release previously waiting syn_wait_wb entries once WB has finished draining the dirty line
     //    AND any speculative R beat has been discarded (and no fresh dirty eviction hits it this cycle).
     const auto &pr = in.dcache2mshr->fill_resp;
-    for (uint32_t j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
-        MSHREntry &e = d.mshr_entries[j];
-        const bool evict_hit_now = pr.dirty_evict_valid && cache_line_match(pr.dirty_evict_addr, e.addr);
-        const bool syn_hit_now = pr.probe_valid && pr.probe_syn_dirty && pr.probe_id == j;
-        if (e.valid && e.syn_wait_wb && !e.discard_spec && !e.issued &&
-            !evict_hit_now && !syn_hit_now &&
-            (((pr.wb_has_mask >> j) & 1u) == 0u)) {
-            e.syn_wait_wb = false;
-            e.dirty_evict_seen = false;
-            e.probe_done = true;
+    if (d.mshr_count > 0) {
+        for (uint32_t j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
+            const MSHREntry &er = entries_.d(j);
+            if (!er.valid || !er.syn_wait_wb || er.discard_spec || er.issued) continue;
+            const bool evict_hit_now = pr.dirty_evict_valid && cache_line_match(pr.dirty_evict_addr, er.addr);
+            const bool syn_hit_now = pr.probe_valid && pr.probe_syn_dirty && pr.probe_id == j;
+            if (!evict_hit_now && !syn_hit_now && (((pr.wb_has_mask >> j) & 1u) == 0u)) {
+                MSHREntry &e = entries_.w(j);
+                e.syn_wait_wb = false;
+                e.dirty_evict_seen = false;
+                e.probe_done = true;
+            }
         }
     }
     // 2. Snoop ANY dirty eviction (normal fill victim OR dirty synonym) against all in-flight MSHRs & pipe_req.
     //    Closes the speculative-AR vs normal-dirty-eviction race even if WB completes before 3-Color Probe runs!
     if (pr.dirty_evict_valid) {
-        for (uint32_t j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
-            MSHREntry &e = d.mshr_entries[j];
-            if (!e.valid || !cache_line_match(e.addr, pr.dirty_evict_addr)) continue;
-            e.dirty_evict_seen = true;
-            e.syn_wait_wb = true;
-            e.probe_done = false;
-            if (d.axi_resp_hold_valid && d.axi_resp_hold_id == j) {
-                d.axi_resp_hold_valid = false;
-                d.axi_resp_hold_id = 0;
-                e.issued = false;
-                e.discard_spec = false;
-            } else if (e.issued) {
-                e.discard_spec = true;
+        if (d.mshr_count > 0) {
+            for (uint32_t j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
+                const MSHREntry &er = entries_.d(j);
+                if (!er.valid || !cache_line_match(er.addr, pr.dirty_evict_addr)) continue;
+                MSHREntry &e = entries_.w(j);
+                e.dirty_evict_seen = true;
+                e.syn_wait_wb = true;
+                e.probe_done = false;
+                if (d.axi_resp_hold_valid && d.axi_resp_hold_id == j) {
+                    d.axi_resp_hold_valid = false;
+                    d.axi_resp_hold_id = 0;
+                    e.issued = false;
+                    e.discard_spec = false;
+                } else if (e.issued) {
+                    e.discard_spec = true;
+                }
             }
         }
         for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
@@ -334,9 +343,9 @@ void MSHR::comb_inputs_dcache()
         }
     }
     // 3. Apply 3-Color Tag Probe feedback from RealDcache::stage2
-    if (pr.probe_valid && pr.probe_id < DCACHE_MSHR_ENTRIES && d.mshr_entries[pr.probe_id].valid) {
-        MSHREntry &pe = d.mshr_entries[pr.probe_id];
+    if (pr.probe_valid && pr.probe_id < DCACHE_MSHR_ENTRIES && entries_.d(pr.probe_id).valid) {
         if (pr.probe_syn_dirty) {
+            MSHREntry &pe = entries_.w(pr.probe_id);
             pe.syn_wait_wb = true;
             pe.probe_done = false;
             // If stale speculative L2 response already landed in hold slot, drop it and allow clean re-issue after WB drains
@@ -350,9 +359,10 @@ void MSHR::comb_inputs_dcache()
                 pe.discard_spec = true;
             }
         } else if (pr.probe_done) {
+            const MSHREntry &per = entries_.d(pr.probe_id);
             // Do not allow probe_done to bypass an active dirty_evict_seen / syn_wait_wb / discard_spec!
-            if (!pe.syn_wait_wb && !pe.dirty_evict_seen && !pe.discard_spec) {
-                pe.probe_done = true;
+            if (!per.syn_wait_wb && !per.dirty_evict_seen && !per.discard_spec) {
+                entries_.w(pr.probe_id).probe_done = true;
             }
         }
     }
@@ -370,13 +380,14 @@ void MSHR::comb_inputs_axi()
     // state visible to response handling in this same comb pass.
     if (req_accepted) {
         if (accepted_id < DCACHE_MSHR_ENTRIES) {
-            MSHREntry &ne = d.mshr_entries[accepted_id];
-            if (ne.valid && !ne.issued) {
-                d.mshr_entries[accepted_id].issued = true;
+            const MSHREntry &ner = entries_.d(accepted_id);
+            if (ner.valid && !ner.issued) {
+                MSHREntry &ne = entries_.w(accepted_id);
+                ne.issued = true;
                 // If pure-FF comb_outputs_axi() launched this AR on the same cycle a dirty eviction / dirty synonym
                 // latched syn_wait_wb or dirty_evict_seen, arm discard_spec immediately so its stale R is discarded.
                 if (ne.syn_wait_wb || ne.dirty_evict_seen) {
-                    d.mshr_entries[accepted_id].discard_spec = true;
+                    ne.discard_spec = true;
                 }
             }
         }
@@ -393,23 +404,23 @@ void MSHR::comb_inputs_axi()
         const uint8_t resp_id = in.axi->resp.id;
         Assert(!(req_accepted && resp_id == accepted_id &&
                  resp_id < DCACHE_MSHR_ENTRIES &&
-                 q().mshr_entries[resp_id].valid &&
-                 !q().mshr_entries[resp_id].issued) &&
+                 entries_.q(resp_id).valid &&
+                 !entries_.q(resp_id).issued) &&
                "MSHR: same-cycle AR accept and R response for identical ID is architecturally impossible");
         const bool resp_matches_entry =
             (resp_id < DCACHE_MSHR_ENTRIES) &&
-            q().mshr_entries[resp_id].valid &&
-            q().mshr_entries[resp_id].issued;
-        if (resp_matches_entry && q().mshr_entries[resp_id].discard_spec) {
+            entries_.q(resp_id).valid &&
+            entries_.q(resp_id).issued;
+        if (resp_matches_entry && entries_.q(resp_id).discard_spec) {
             // Discard stale speculative L2 read response immediately even if axi_resp_hold is occupied (no R-channel HoL block)
-            MSHREntry &fe = d.mshr_entries[resp_id];
+            MSHREntry &fe = entries_.w(resp_id);
             fe.issued = false;
             fe.discard_spec = false;
             axi_resp_accepted_this_cycle = true;
         } else if (!d.axi_resp_hold_valid) {
-            if (resp_matches_entry && d.mshr_entries[resp_id].no_fill) {
+            if (resp_matches_entry && entries_.d(resp_id).no_fill) {
                 // LLC-only prefetch: the response is consumed and dropped, the entry is released without an L1D fill
-                MSHREntry &fe = d.mshr_entries[resp_id];
+                MSHREntry &fe = entries_.w(resp_id);
                 fe.valid = false; fe.issued = false; clear_store_merge(fe);
                 fe.lsu_origin = false; fe.is_prefetch = false; fe.no_fill = false;
                 fe.vcolor = 0; fe.probe_done = false; fe.syn_wait_wb = false; fe.discard_spec = false; fe.dirty_evict_seen = false;
@@ -420,7 +431,7 @@ void MSHR::comb_inputs_axi()
                 d.axi_resp_hold_valid = true;
                 d.axi_resp_hold_id = resp_id;
                 axi_resp_accepted_this_cycle = true;
-                g_vipt_dc.on_mshr_axi_r_accept(static_cast<int>(resp_id), d.mshr_entries[resp_id].addr);
+                g_vipt_dc.on_mshr_axi_r_accept(static_cast<int>(resp_id), entries_.d(resp_id).addr);
             }
         }
     }
@@ -428,6 +439,7 @@ void MSHR::comb_inputs_axi()
 }
 void MSHR::seq(bool sample_perf)
 {
+    entries_.seq();
     q_ = d;
 }
 

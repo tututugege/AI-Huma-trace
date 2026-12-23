@@ -75,7 +75,7 @@ struct CamRes {
 };
 // `ov`: STQ entries whose STA arrives in this very cycle (AGU output): their vaddr/size bypass into the CAM (a 4x4
 // comparator set against the STA ports in hardware), so a load issued together with an older STA is not stalled.
-inline CamRes stq_cam(const LsuPipeState &s, const LsuPipeState &n, stq_mask_t ov, const PLdq &l, bool full, bool spec_ok = false) {
+inline CamRes stq_cam(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &stq, stq_mask_t ov, const PLdq &l, bool full, bool spec_ok = false) {
   CamRes r;
   int unk_rank = -1;
   const uint32_t head = s.stq_head;
@@ -92,9 +92,9 @@ inline CamRes stq_cam(const LsuPipeState &s, const LsuPipeState &n, stq_mask_t o
   for (uint32_t j = 0; j < STQ_SIZE; j++) {  // 64 parallel comparators in hardware
     const uint32_t rank = stq_rank(j, head);
     if (rank >= older) continue;
-    const PStq &st = s.stq[j];
+    const PStq &st = stq.q(j);
     if (st.suppress) continue;
-    const PStq &sv = (ov >> j & 1) ? n.stq[j] : st;  // address view with the STA bypass
+    const PStq &sv = (ov >> j & 1) ? stq.d(j) : st;  // address view with the STA bypass
     bool c;
     bool is_unk = false;
     if (!sv.va_v) {
@@ -124,8 +124,8 @@ inline CamRes stq_cam(const LsuPipeState &s, const LsuPipeState &n, stq_mask_t o
   return r;
 }
 
-// Branchless AVX2/NEON SoA STQ CAM (exact equivalent of stq_cam(pcur, pcur, 0, l, true, spec_ok)).
-inline CamRes stq_cam_simd(const LsuPipeState &s, const StqCamSoa &soa, const PLdq &l, bool spec_ok) {
+// Branchless AVX2/NEON SoA STQ CAM (exact equivalent of stq_cam(pcur, pq.stq, 0, l, true, spec_ok)).
+inline CamRes stq_cam_simd(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &stq, const StqCamSoa &soa, const PLdq &l, bool spec_ok) {
   CamRes r;
   const uint32_t head = s.stq_head;
   const uint32_t h = (s.stq_head_flag ? STQ_SIZE : 0) + head;
@@ -151,7 +151,7 @@ inline CamRes stq_cam_simd(const LsuPipeState &s, const StqCamSoa &soa, const PL
     } else {
       for (uint64_t m = pa_m; m; m &= m - 1) {
         const int j = __builtin_ctzll(m);
-        if (range_rel(l.paddr, lw, s.stq[j].paddr, ld_width(s.stq[j].func3), 32) != DISJOINT)
+        if (range_rel(l.paddr, lw, stq.q(j).paddr, ld_width(stq.q(j).func3), 32) != DISJOINT)
           conflict_pa |= 1ULL << j;
       }
     }
@@ -159,7 +159,7 @@ inline CamRes stq_cam_simd(const LsuPipeState &s, const StqCamSoa &soa, const PL
   if (uint64_t wm = older_m & soa.pa_wrap_mask) {
     for (; wm; wm &= wm - 1) {
       const int j = __builtin_ctzll(wm);
-      if (range_rel(l.paddr, lw, s.stq[j].paddr, ld_width(s.stq[j].func3), 32) != DISJOINT)
+      if (range_rel(l.paddr, lw, stq.q(j).paddr, ld_width(stq.q(j).func3), 32) != DISJOINT)
         conflict_pa |= 1ULL << j;
     }
   }
@@ -242,7 +242,7 @@ inline void ms_capture_forward(MsLdq &ml, const PLdq &l, const PStq &s, const Ms
 // LSU_MS_DATA: the value a load returns when the stores in `l.skip` are not visible (apply_skip) or when everything older is visible.
 // Memory image = the word before the oldest STQ store that writes it (the cache content), or the core RAM when no STQ store writes it, with the
 // visible older STQ stores applied in age order (the youngest wins, as STLF does).  Returns false when it cannot say (MMIO, no trace info).
-inline bool ms_load_value(const LsuPipeState &S, const MsStq *ms, const PLdq &l, const MsLdq &ml, bool apply_skip, xlen_t &val) {
+inline bool ms_load_value(const LsuPipeState &S, const PStq *stq_arr, const MsStq *ms, const PLdq &l, const MsLdq &ml, bool apply_skip, xlen_t &val) {
   constexpr uint32_t XB = XLEN / 8;   // the unit of the model: one word (rv32) / one aligned dword (rv64)
   if (!l.pa_v || !is_ram_addr(l.paddr & ~(XB - 1), XB)) return false;
   const uint32_t W = l.paddr & ~(XB - 1), off = l.paddr & (XB - 1);
@@ -259,7 +259,7 @@ inline bool ms_load_value(const LsuPipeState &S, const MsStq *ms, const PLdq &l,
   uint32_t base_rank = 0;
   for (uint32_t rank = 0; rank < S.stq_count && !have; rank++) {
     const uint32_t j = (head + rank) % STQ_SIZE;
-    const PStq &t = S.stq[j];
+    const PStq &t = stq_arr[j];
     const MsStq &m = ms[j];
     if (!m.v || m.w != W || t.done || t.suppress) continue;
     word = (xlen_t)m.old_;
@@ -272,7 +272,7 @@ inline bool ms_load_value(const LsuPipeState &S, const MsStq *ms, const PLdq &l,
   }
   for (uint32_t rank = 0; rank < older; rank++) {
     const uint32_t j = (head + rank) % STQ_SIZE;
-    const PStq &t = S.stq[j];
+    const PStq &t = stq_arr[j];
     const MsStq &m = ms[j];
     if (t.suppress) continue;
     const bool stale_st = m.atnt && t.pa_v && !t.pf && !t.mmio && ((t.paddr & ~(XB - 1)) == W);
@@ -318,9 +318,9 @@ constexpr int lp_rp_ports = CFG_LSU_PIPE_RP;  // replay registers
 // ---- Post-commit 4x64B VIPT-safe Micro-WCB helpers (Opt-4B: hardware-isomorphic to lp_wcb.sv) ----
 enum WcbHit : uint8_t { WCB_MISS = 0, WCB_PARTIAL = 1, WCB_COVER = 2 };
 
-inline bool wcb_any_valid(const LsuPipeState &s) {
+inline bool wcb_any_valid(const darr<PWcbE, LSU_WCB_ENTRIES> &wcb) {
   for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
-    if (s.wcb[k].st != WCB_INVALID) return true;
+    if (wcb.q(k).st != WCB_INVALID) return true;
   }
   return false;
 }
@@ -343,7 +343,7 @@ inline uint8_t wcb_word_mask(uint64_t bmask) {
 }
 
 // Strict NO_DUP_LINE lookup: at most one entry holds a given 64B PA line.
-inline WcbHit wcb_lookup(const LsuPipeState &s, uint32_t paddr, uint32_t width, int &hit_slot) {
+inline WcbHit wcb_lookup(const darr<PWcbE, LSU_WCB_ENTRIES> &wcb, uint32_t paddr, uint32_t width, int &hit_slot) {
   hit_slot = -1;
   const uint32_t line = paddr >> 6;
   const uint32_t off = paddr & 63u;
@@ -351,7 +351,7 @@ inline WcbHit wcb_lookup(const LsuPipeState &s, uint32_t paddr, uint32_t width, 
   if (off + width > 64u) {
     const uint64_t ld_mask_hi = (1ULL << (off + width - 64u)) - 1ULL;
     for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
-      const PWcbE &e = s.wcb[k];
+      const PWcbE &e = wcb.q(k);
       if (e.st == WCB_INVALID) continue;
       if (e.line == line && (e.byte_mask & ld_mask) != 0) return WCB_PARTIAL;
       if (e.line == line + 1 && (e.byte_mask & ld_mask_hi) != 0) return WCB_PARTIAL;
@@ -359,7 +359,7 @@ inline WcbHit wcb_lookup(const LsuPipeState &s, uint32_t paddr, uint32_t width, 
     return WCB_MISS;
   }
   for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
-    const PWcbE &e = s.wcb[k];
+    const PWcbE &e = wcb.q(k);
     if (e.st != WCB_INVALID && e.line == line) {
       const uint64_t ov = e.byte_mask & ld_mask;
       if (ov == 0) return WCB_MISS;

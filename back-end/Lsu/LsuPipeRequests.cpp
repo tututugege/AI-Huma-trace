@@ -28,7 +28,7 @@ void RealLsu::dis2lsu() {
   for (int i = 0; i < MAX_LDQ_DISPATCH_WIDTH; i++) {
     if (!d.ldq_alloc_req[i]) continue;
     const UopS &u = uop_pool[d.ldq_id[i]];
-    PLdMeta &m = pnxt.ldmeta[u.ldq_idx];
+    PLdMeta &m = pq_.ldmeta.w(u.ldq_idx);
     m = {};
     m.v = 1;
     pnxt.ldmeta_mask |= 1ULL << u.ldq_idx;
@@ -47,9 +47,10 @@ void RealLsu::dis2lsu() {
     const UopS &u = uop_pool[d.id[i]];
     if (pnxt.stq_count >= (uint32_t)g_dse.stq) continue;
     if (u.stq_flag != stq_tail_flag(pnxt.stq_head, pnxt.stq_count, pnxt.stq_head_flag)) continue;
-    PStq &e = pnxt.stq[(pnxt.stq_head + pnxt.stq_count) % STQ_SIZE];
+    const uint32_t stq_slot = (pnxt.stq_head + pnxt.stq_count) % STQ_SIZE;
+    PStq &e = pq_.stq.w(stq_slot);
     e = {};
-    ms_stq_[(pnxt.stq_head + pnxt.stq_count) % STQ_SIZE] = {};
+    ms_stq_[stq_slot] = {};
     e.rob_idx = u.rob_idx;
     e.rob_flag = u.rob_flag;
     e.pc = u.dbg.pc;
@@ -70,16 +71,25 @@ void RealLsu::dis2lsu() {
 void RealLsu::flush() {
   if (in.rob_bcast->flush) {
     msd::clear_all();  // every stale value dies with the flush
-    for (PLdMeta &m : pnxt.ldmeta) m.v = 0;
-    for (PLdq &l : pnxt.ldq) l.st = L_EMPTY;
-    for (PRawEnt &r : pnxt.rawq) r.v = 0;
+    for (uint64_t m = pcur_.ldmeta_mask | pnxt.ldmeta_mask; m; m &= m - 1) {
+      const int i = __builtin_ctzll(m);
+      if (pq_.ldmeta.d(i).v) pq_.ldmeta.w(i).v = 0;
+    }
+    for (uint64_t m = uint64_t(pcur_.ldq_mask) | pq_.ldq.dirty_mask(); m; m &= m - 1) {
+      const int i = __builtin_ctzll(m);
+      if (pq_.ldq.d(i).st != L_EMPTY) pq_.ldq.w(i).st = L_EMPTY;
+    }
+    for (uint64_t m = pcur_.rawq_mask | pnxt.rawq_mask; m; m &= m - 1) {
+      const int r = __builtin_ctzll(m);
+      if (pq_.rawq.d(r).v) pq_.rawq.w(r).v = 0;
+    }
     mdp_.rawq_trn = 0;
     const uint32_t keep = std::min<uint32_t>(pnxt.stq_ccount, pnxt.stq_count);
     pnxt.stq_count = pnxt.stq_ccount = keep;
     pnxt.stq_commit = stq_idx_after(pnxt.stq_head, keep);
     const bool keep_store = nxt.uncached_unit.valid && !nxt.uncached_unit.is_load &&
                             stq_idx_alive_after_flush(nxt.uncached_unit.idx, pnxt.stq_head, keep) &&
-                            pnxt.stq[nxt.uncached_unit.idx].mmw;
+                            pq_.stq.d(nxt.uncached_unit.idx).mmw;
     if (!keep_store) nxt.uncached_unit.valid = false;
   }
 
@@ -100,20 +110,29 @@ void RealLsu::flush() {
 
   const DecBroadcastIO &dec = (*in.dec_bcast);
   if (dec.mispred) {
-    for (PLdMeta &m : pnxt.ldmeta)
-      if (m.v && is_younger_rob(m.rob_idx, m.rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag))
-        m.v = 0;
-    for (PLdq &l : pnxt.ldq)
+    for (uint64_t m = pcur_.ldmeta_mask | pnxt.ldmeta_mask; m; m &= m - 1) {
+      const int i = __builtin_ctzll(m);
+      const PLdMeta &lm = pq_.ldmeta.d(i);
+      if (lm.v && is_younger_rob(lm.rob_idx, lm.rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag))
+        pq_.ldmeta.w(i).v = 0;
+    }
+    for (uint64_t m = uint64_t(pcur_.ldq_mask) | pq_.ldq.dirty_mask(); m; m &= m - 1) {
+      const int i = __builtin_ctzll(m);
+      const PLdq &l = pq_.ldq.d(i);
       if (l.st != L_EMPTY && is_younger_rob(l.uop().rob_idx, l.uop().rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag))
-        l.st = L_EMPTY;
-    for (int r = 0; r < LSU_RAWQ_SIZE; r++)
-      if (pnxt.rawq[r].v && is_younger_rob(pnxt.rawq[r].rob_idx, pnxt.rawq[r].rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag)) {
-        pnxt.rawq[r].v = 0;
+        pq_.ldq.w(i).st = L_EMPTY;
+    }
+    for (uint64_t m = pcur_.rawq_mask | pnxt.rawq_mask; m; m &= m - 1) {
+      const int r = __builtin_ctzll(m);
+      const PRawEnt &rr = pq_.rawq.d(r);
+      if (rr.v && is_younger_rob(rr.rob_idx, rr.rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag)) {
+        pq_.rawq.w(r).v = 0;
         mdp_.rawq_trn &= ~(1ULL << r);
       }
+    }
     uint32_t keep = pnxt.stq_count;
     for (uint32_t i = pnxt.stq_ccount; i < pnxt.stq_count; i++) {
-      const PStq &st = pnxt.stq[(pnxt.stq_head + i) % STQ_SIZE];
+      const PStq &st = pq_.stq.d((pnxt.stq_head + i) % STQ_SIZE);
       if (is_younger_rob(st.rob_idx, st.rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag)) {
         keep = i;
         break;
@@ -121,7 +140,7 @@ void RealLsu::flush() {
     }
     pnxt.stq_count = keep;
     UncachedUnit &u = nxt.uncached_unit;
-    if (u.valid && (u.is_load ? pnxt.ldq[u.idx].st == L_EMPTY : !stq_idx_alive_after_flush(u.idx, pnxt.stq_head, pnxt.stq_count)))
+    if (u.valid && (u.is_load ? pq_.ldq.d(u.idx).st == L_EMPTY : !stq_idx_alive_after_flush(u.idx, pnxt.stq_head, pnxt.stq_count)))
       u.valid = false;
     if (nxt.lrsc_unit.reserve_valid && nxt.lrsc_unit.reserve_spec &&
         is_younger_rob(nxt.lrsc_unit.reserve_rob_idx, nxt.lrsc_unit.reserve_rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag))
@@ -131,7 +150,7 @@ void RealLsu::flush() {
   }
   if (in.rob_bcast->flush || dec.mispred) {  // replay registers & post-DTLB violation check of dead entries
     for (int r = 0; r < RP_MAX; r++)
-      if (pnxt.rp[r].v && pnxt.ldq[pnxt.rp[r].ldq].st == L_EMPTY) pnxt.rp[r].v = 0;
+      if (pnxt.rp[r].v && pq_.ldq.d(pnxt.rp[r].ldq).st == L_EMPTY) pnxt.rp[r].v = 0;
     if (pnxt.srp.v && stq_rank(pnxt.srp.ldq, pnxt.stq_head) >= pnxt.stq_count) pnxt.srp.v = 0;
     for (int k = 0; k < STA; k++)
       if (pnxt.sta_chk[k].v &&
@@ -154,9 +173,9 @@ void RealLsu::lsu2dcache_ldq() {
   for (int k = 0; k < LD; k++) {
     const PL1 &l = pw.l1[k];
     if (!l.v) continue;
-    PLdq &e = pnxt.ldq[l.ldq];
-    Assert(!(l.spec_w && e.st != L_PIPE));
-    if (e.st != L_PIPE) continue;  // killed in this cycle
+    const PLdq &er = pq_.ldq.d(l.ldq);
+    Assert(!(l.spec_w && er.st != L_PIPE));
+    if (er.st != L_PIPE) continue;  // killed in this cycle
     PL12 &sl = pnxt.l12[k];
     sl.v = 1;
     sl.ldq = l.ldq;
@@ -167,29 +186,27 @@ void RealLsu::lsu2dcache_ldq() {
     sl.replay = l.replay ? 1 : 0;
     sl.spec_w = l.spec_w ? 1 : 0;
     sl.spec_preg = l.spec_preg;
-    const uint32_t bidx = (uint32_t(e.vaddr) >> 3) & 0xFFu;
+    const uint32_t bidx = (uint32_t(er.vaddr) >> 3) & 0xFFu;
     const bool bloom_hit = !l.replay && ((pcur_.stq_bloom[bidx >> 6] >> (bidx & 63u)) & 1u);
-    // VIPT S1 launch: decoupled from DTLB hit/mmio (only checks retry-busy, VA bloom filter,
-    // and pure-FF DTLB-miss polling replay `l.replay && l.need_tlb` to avoid starving real loads during PTW walks).
-    // On first-issue AGU loads (!l.replay), S1 always launches in parallel with DTLB (0-cycle penalty);
-    // if DTLB misses/faults/hits MMIO, registered s2_tlb_ok=0 silently cancels the speculative S1 read in S2.
+    uint8_t ep = er.epoch;
     if (in.top_in->dcache2lsu.load_retry_busy[k] || (l.replay && l.need_tlb)) {
       sl.dcblk = 1;
     } else if (bloom_hit) {
       sl.bloom = 1;
     } else {
       if (l.hit && !l.mmio) {
-        e.epoch = (e.epoch + 1) & ((1u << EPOCH_W) - 1);
+        ep = (ep + 1) & ((1u << EPOCH_W) - 1);
+        pq_.ldq.w(l.ldq).epoch = ep;
       }
       ports[k].valid = true;
       ports[k].addr = (l.hit && !l.mmio) ? l.paddr : 0u;
-      ports[k].req_id = (uint32_t(e.epoch) << LDQ_IDX_WIDTH) | l.ldq;
-      ports[k].pc = e.pc();
-      ports[k].vaddr = e.vaddr;
-      ports[k].replay = e.rtype != (uint8_t)ReplayType::HIT;
+      ports[k].req_id = (uint32_t(ep) << LDQ_IDX_WIDTH) | l.ldq;
+      ports[k].pc = er.pc();
+      ports[k].vaddr = er.vaddr;
+      ports[k].replay = er.rtype != (uint8_t)ReplayType::HIT;
       ports[k].tlb_ok = (l.hit && !l.mmio);
     }
-    sl.epoch = e.epoch;
+    sl.epoch = ep;
   }
 }
 
@@ -217,10 +234,10 @@ void RealLsu::lsu2dcache_stq() {
 
 // 1. the head store, when MMIO, takes the uncached unit
 void RealLsu::mmio_store_issue(uint32_t n) {
-  const lp::LsuPipeState &pcur = pcur_;
   const uint32_t h = pnxt.stq_head;
-  if (n > 0 && pcur.stq[h].cmt && !pcur.stq[h].done && !pcur.stq[h].mmw && pcur.stq[h].mmio && !cur_.uncached_unit.valid) {
-    PStq &s = pnxt.stq[h];
+  const PStq &sq = pq_.stq.q(h);
+  if (n > 0 && sq.cmt && !sq.done && !sq.mmw && sq.mmio && !cur_.uncached_unit.valid) {
+    PStq &s = pq_.stq.w(h);
     UncachedUnit &u = nxt.uncached_unit;
     u.valid = true;
     u.is_load = false;
@@ -238,9 +255,9 @@ void RealLsu::wcb_drain(bool drain_issued[LSU_WCB_ENTRIES]) {
   auto &ports = out.lsu2dcache->req_ports.store_ports;
   bool rdy[LSU_WCB_ENTRIES] = {};
   for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
-    if (pcur.wcb[k].st != WCB_VALID) continue;
-    if (pnxt.wcb[k].rwait > 0) pnxt.wcb[k].rwait--;
-    rdy[k] = pcur.wcb[k].rwait <= 1;
+    if (pq_.wcb.q(k).st != WCB_VALID) continue;
+    if (pq_.wcb.d(k).rwait > 0) pq_.wcb.w(k).rwait--;
+    rdy[k] = pq_.wcb.q(k).rwait <= 1;
   }
   if (in.top_in->dcache2lsu.store_retry_busy[0]) return;
   int pick = -1;
@@ -259,7 +276,7 @@ void RealLsu::wcb_drain(bool drain_issued[LSU_WCB_ENTRIES]) {
     }
   }
   if (pick < 0) return;
-  const PWcbE &e = pcur.wcb[pick];
+  const PWcbE &e = pq_.wcb.q(pick);
   const uint8_t wm = wcb_word_mask(e.byte_mask);
   Assert(wm != 0 && "Micro-WCB entry has empty word mask");
   auto &p = ports[0];
@@ -273,7 +290,7 @@ void RealLsu::wcb_drain(bool drain_issued[LSU_WCB_ENTRIES]) {
     p.dbg_bmask = e.byte_mask;
     p.dbg_data = wcb_dbg_cur_[pick];
   }
-  pnxt.wcb[pick].st = WCB_INFLIGHT;
+  pq_.wcb.w(pick).st = WCB_INFLIGHT;
   drain_issued[pick] = true;
 }
 
@@ -282,7 +299,7 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
   const lp::LsuPipeState &pcur = pcur_;
   int free_slot = -1;
   for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
-    if (pcur.wcb[k].st == WCB_INVALID) {
+    if (pq_.wcb.q(k).st == WCB_INVALID) {
       free_slot = k;
       break;
     }
@@ -306,7 +323,7 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
   const uint32_t lim = std::min<uint32_t>(n, LSU_WCB_ENQ_W);
   for (uint32_t rank = 0; rank < lim; rank++) {
     const uint32_t j = (pcur.stq_head + rank) % STQ_SIZE;
-    const PStq &sc = pcur.stq[j];
+    const PStq &sc = pq_.stq.q(j);
     if (sc.done) continue;   // suppressed / failed SC / completed MMIO: retires directly
     if (sc.mmio) break;      // pending MMIO store must complete at STQ head first
     const uint32_t line = sc.paddr >> 6;
@@ -315,21 +332,22 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
     Assert(smask != 0 && "committed store has empty byte mask");
     int hit_pcur = -1;
     for (int k = 0; k < LSU_WCB_ENTRIES; k++) {
-      if (pcur.wcb[k].st != WCB_INVALID && pcur.wcb[k].line == line) {
+      if (pq_.wcb.q(k).st != WCB_INVALID && pq_.wcb.q(k).line == line) {
         hit_pcur = k;
         break;
       }
     }
     if (hit_pcur >= 0) {
-      const bool can_merge = (pcur.wcb[hit_pcur].st == WCB_VALID) && !drain_issued[hit_pcur] &&
-                             (pcur.wcb[hit_pcur].vcolor == vcolor) && !sc.lrsc;
+      const PWcbE &wq = pq_.wcb.q(hit_pcur);
+      const bool can_merge = (wq.st == WCB_VALID) && !drain_issued[hit_pcur] &&
+                             (wq.vcolor == vcolor) && !sc.lrsc;
       if (!can_merge) break;
-      pnxt.wcb[hit_pcur].byte_mask |= smask;
+      pq_.wcb.w(hit_pcur).byte_mask |= smask;
       overlay_dbg_store(hit_pcur, sc, j);
       pw.wcb_enq_pop |= static_cast<uint8_t>(1u << rank);
     } else if (alloc_slot >= 0 && alloc_line == line) {
       if (alloc_vcolor != vcolor || sc.lrsc) break;
-      pnxt.wcb[alloc_slot].byte_mask |= smask;
+      pq_.wcb.w(alloc_slot).byte_mask |= smask;
       overlay_dbg_store(alloc_slot, sc, j);
       pw.wcb_enq_pop |= static_cast<uint8_t>(1u << rank);
     } else {
@@ -337,7 +355,7 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
       alloc_slot = free_slot;
       alloc_line = line;
       alloc_vcolor = vcolor;
-      PWcbE &w = pnxt.wcb[alloc_slot];
+      PWcbE &w = pq_.wcb.w(alloc_slot);
       w = PWcbE{};
       w.st = WCB_VALID;
       w.line = line;
@@ -376,7 +394,7 @@ void RealLsu::stq_retire() {
   int ret = 0;
   while (ret < RETIRE_PORTS && pnxt.stq_ccount > 0 && pnxt.stq_count > 0 &&
          (uint32_t)ret < pcur.stq_ccount && (uint32_t)ret < pcur.stq_count &&
-         (pcur.stq[pnxt.stq_head].done || ((pw.wcb_enq_pop >> ret) & 1u))) {
+         (pq_.stq.q(pnxt.stq_head).done || ((pw.wcb_enq_pop >> ret) & 1u))) {
     pw.ev_ret |= (stq_mask_t)1 << pnxt.stq_head;
     pnxt.stq_count--;
     pnxt.stq_ccount--;
@@ -390,7 +408,6 @@ void RealLsu::stq_retire() {
 
 // LSU_PIPE_EVT=1: the per-cycle LSU boundary events (the RTL test bench prints the same)
 void RealLsu::print_events() {
-  const lp::LsuPipeState &pcur = pcur_;
   if (sim_env().lsu_pipe_evt) {  // debug aid: per-cycle LSU boundary events (matches the RTL tb print)
     std::fprintf(stderr, "E t=%lld wb:", (long long)sim_time);
     for (int p = 0; p < LD; p++)
@@ -457,7 +474,7 @@ void RealLsu::print_events() {
       if (in.exe2lsu->agu_req[p].valid && in.exe2lsu->agu_req[p].uop.op == UOP_LOAD)
         std::fprintf(stderr, " G%d=%d", p, (int)in.exe2lsu->agu_req[p].uop->ldq_idx);
     if (const char *si = sim_env().lsu_pipe_stq) {
-      const PStq &q = pcur.stq[std::atoi(si)];  // registers at the start of the cycle (RTL prints the registers)
+      const PStq &q = pq_.stq.q(std::atoi(si));  // registers at the start of the cycle (RTL prints the registers)
       std::fprintf(stderr, " Q[%s]: va=%d pa=%d dv=%d pf=%d wbp=%d wbd=%d cmt=%d mmw=%d done=%d", si, (int)q.va_v, (int)q.pa_v, (int)q.data_v, (int)q.pf,
                    (int)q.wbp, (int)q.wbd, (int)q.cmt, (int)q.mmw, (int)q.done);
     }
@@ -476,38 +493,47 @@ void RealLsu::wake_loads() {
   ev_d_.data = pw.ev_data;
   for (uint32_t rpw_m = pcur.ldq_rpw_mask; rpw_m; rpw_m &= rpw_m - 1) {
     const int i = __builtin_ctz(rpw_m);
-    PLdq &e = pnxt.ldq[i];
+    const PLdq &er = pq_.ldq.d(i);
     // Wake-up runs only on entries already registered as L_RPW (decouples P3 L2b from P13 wake_loads; level fallback below)
-    if (e.st != L_RPW) continue;
-    const stq_mask_t b = (stq_mask_t)1 << e.blk_idx;
-    const uint32_t ld_tag = ((uint32_t)e.snap_flag << STQ_IDX_WIDTH) | e.snap_idx;
+    if (er.st != L_RPW) continue;
+    const stq_mask_t b = (stq_mask_t)1 << er.blk_idx;
+    const uint32_t ld_tag = ((uint32_t)er.snap_flag << STQ_IDX_WIDTH) | er.snap_idx;
     const uint32_t head_tag = ((uint32_t)pcur.stq_head_flag << STQ_IDX_WIDTH) | pcur.stq_head;
     const uint32_t older_cnt = (ld_tag - head_tag) & (2u * STQ_SIZE - 1u);
-    const bool alive_b = stq_rank(e.blk_idx, pcur.stq_head) < older_cnt;
-    switch (e.rcause) {
-    case RC_TLB:
+    const bool alive_b = stq_rank(er.blk_idx, pcur.stq_head) < older_cnt;
+    switch (er.rcause) {
+    case RC_TLB: {
+      PLdq &e = pq_.ldq.w(i);
       if (e.rwait > 0) e.rwait--;
       if (e.rwait == 0) e.st = L_RDY;
       break;
-    case RC_DC:
-      if (pw.fill && e.rtype == (uint8_t)ReplayType::MSHR_HIT && cache_line_match(e.paddr, pw.fill_addr)) {
-        e.rwait = 0;
-        e.no_l1_spec = 0;
-      } else if (pw.fill && e.rtype == (uint8_t)ReplayType::MSHR_FULL && full_wakes < (uint32_t)LD &&
-                 pcur.ldq[i].st == L_RPW) {
-        e.rwait = 0;
-        full_wakes++;
-      } else if (e.rwait > 0) {
-        e.rwait--;
+    }
+    case RC_DC: {
+      const bool mshr_hit_wake = pw.fill && er.rtype == (uint8_t)ReplayType::MSHR_HIT && cache_line_match(er.paddr, pw.fill_addr);
+      const bool mshr_full_wake = !mshr_hit_wake && pw.fill && er.rtype == (uint8_t)ReplayType::MSHR_FULL &&
+                                  full_wakes < (uint32_t)LD && pq_.ldq.q(i).st == L_RPW;
+      if (mshr_hit_wake || mshr_full_wake || er.rwait > 0 || er.rwait == 0) {
+        PLdq &e = pq_.ldq.w(i);
+        if (mshr_hit_wake) {
+          e.rwait = 0;
+          e.no_l1_spec = 0;
+        } else if (mshr_full_wake) {
+          e.rwait = 0;
+          full_wakes++;
+        } else if (e.rwait > 0) {
+          e.rwait--;
+        }
+        if (e.rwait == 0) e.st = L_RDY;
+        { static const bool tr = std::getenv("PARK_TRACE") != nullptr;
+          if (tr && e.rwait == 0) std::fprintf(stderr, "[WAKE] cyc=%lld rob=%d paddr=%x fill=%d rtype=%d\n", (long long)sim_time, (int)e.uop().rob_idx, (unsigned)e.paddr, (int)pw.fill, (int)e.rtype); }
       }
-      if (e.rwait == 0) e.st = L_RDY;
-      { static const bool tr = std::getenv("PARK_TRACE") != nullptr;
-        if (tr && e.rwait == 0) std::fprintf(stderr, "[WAKE] cyc=%lld rob=%d paddr=%x fill=%d rtype=%d\n", (long long)sim_time, (int)e.uop().rob_idx, (unsigned)e.paddr, (int)pw.fill, (int)e.rtype); }
       break;
+    }
     case RC_ADDR:
       if ((ev_sta | pw.ev_ret) & b) {  // STA broadcast: confirm against the store now (same decision as L2)
-        const PStq &s = pcur.stq[e.blk_idx];   // registered store (no same-cycle bypass)
-        const Conf c = stlf_confirm(e, s, alive_b && !(pw.ev_ret & b));  // B
+        const PStq &s = pq_.stq.q(er.blk_idx);   // registered store (no same-cycle bypass)
+        const Conf c = stlf_confirm(er, s, alive_b && !(pw.ev_ret & b));  // B
+        PLdq &e = pq_.ldq.w(i);
         if (e.mdp_blk && c != CF_NOADDR) {
           if (ev_sta & b) mdp_.set_fb(i, c != CF_REPLAY);
           e.mdp_blk = 0;
@@ -519,32 +545,33 @@ void RealLsu::wake_loads() {
           ms_capture_forward(ms_ldq_[i], e, s, ms_stq_[e.blk_idx]);
           e.st = L_WBP;
         }
-      } else if (!alive_b || pcur.stq[e.blk_idx].pa_v) {
+      } else if (!alive_b || pq_.stq.q(er.blk_idx).pa_v) {
+        PLdq &e = pq_.ldq.w(i);
         e.mdp_blk = 0;
         e.st = L_RDY;
       }
       break;
     case RC_HOLD: {
-      const PStq &s = pcur.stq[e.blk_idx];
+      const PStq &s = pq_.stq.q(er.blk_idx);
       const bool sc_ok = s.lrsc && (s.sc_pass || s.suppress);
-      if (((pw.ev_ret | pw.ev_sc) & b) || !alive_b || sc_ok) e.st = L_RDY;
+      if (((pw.ev_ret | pw.ev_sc) & b) || !alive_b || sc_ok) pq_.ldq.w(i).st = L_RDY;
       break;
     }
     case RC_DATA:
       if (ev_data & b) {
-        const PStq &s = pcur.stq[e.blk_idx];
-        ms_capture_forward(ms_ldq_[i], e, s, ms_stq_[e.blk_idx]);
-        e.st = L_WBP;  // the STD write is forwarded straight to the write-back (decision was already made at L2)
-      } else if ((pw.ev_ret & b) || !alive_b || pcur.stq[e.blk_idx].data_v)
-        e.st = L_RDY;
+        const PStq &s = pq_.stq.q(er.blk_idx);
+        ms_capture_forward(ms_ldq_[i], er, s, ms_stq_[er.blk_idx]);
+        pq_.ldq.w(i).st = L_WBP;  // the STD write is forwarded straight to the write-back (decision was already made at L2)
+      } else if ((pw.ev_ret & b) || !alive_b || pq_.stq.q(er.blk_idx).data_v)
+        pq_.ldq.w(i).st = L_RDY;
       break;
     case RC_SBUF:
-      if (e.blk_idx < LSU_WCB_ENTRIES) {
-        if (((pw.wcb_drain_hit_mask >> e.blk_idx) & 1u) || pcur.wcb[e.blk_idx].st == WCB_INVALID) {
-          e.st = L_RDY;
+      if (er.blk_idx < LSU_WCB_ENTRIES) {
+        if (((pw.wcb_drain_hit_mask >> er.blk_idx) & 1u) || pq_.wcb.q(er.blk_idx).st == WCB_INVALID) {
+          pq_.ldq.w(i).st = L_RDY;
         }
       } else {
-        if (pw.wcb_drain_hit || !wcb_any_valid(pcur)) e.st = L_RDY;
+        if (pw.wcb_drain_hit || !wcb_any_valid(pq_.wcb)) pq_.ldq.w(i).st = L_RDY;
       }
       break;
     default: break;
@@ -570,8 +597,8 @@ void RealLsu::fill_replay_registers() {
           uint32_t i = ptr + k;
           if (i >= LSU_RQ_SIZE) i -= LSU_RQ_SIZE;
           rem_rdy &= ~(1u << i);
-          if (pnxt.ldq[i].st != L_RDY) continue;
-          pnxt.ldq[i].st = L_PIPE;
+          if (pq_.ldq.d(i).st != L_RDY) continue;
+          pq_.ldq.w(i).st = L_PIPE;
           pnxt.rp[r].v = 1;
           pnxt.rp[r].ldq = i;
           pnxt.rp_ptr = (i + 1) % LSU_RQ_SIZE;
@@ -588,8 +615,8 @@ void RealLsu::fill_replay_registers() {
     for (uint64_t rot = simd::rotr64(stq_soa_.trp_mask, ptr); rot; rot &= rot - 1) {
       const uint32_t k = static_cast<uint32_t>(__builtin_ctzll(rot));
       const uint32_t j = (ptr + k) & (STQ_SIZE - 1);
-      if (stq_rank(j, pnxt.stq_head) >= pnxt.stq_count || !pnxt.stq[j].trp) continue;
-      pnxt.stq[j].trp = 0;
+      if (stq_rank(j, pnxt.stq_head) >= pnxt.stq_count || !pq_.stq.d(j).trp) continue;
+      pq_.stq.w(j).trp = 0;
       pnxt.srp.v = 1;
       pnxt.srp.ldq = j;
       pnxt.srp_ptr = (j + 1) & (STQ_SIZE - 1);

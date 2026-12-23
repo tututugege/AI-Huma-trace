@@ -15,9 +15,10 @@ void RealLsu::exe2lsu() {
     if (!x.sdu_req[i].valid) continue;
     const MicroOp &inst = x.sdu_req[i].uop;
     if (inst->stq_idx >= STQ_SIZE) continue;
-    PStq &e = pnxt.stq[inst->stq_idx];
-    if (lsutr_on()) std::fprintf(stderr, "LSUTR %llu STD stq=%d rob=%d/%d entry_rob=%d/%d %s\n", (unsigned long long)g_dbg_cycle, (int)inst->stq_idx, (int)inst->rob_idx, (int)inst->rob_flag, (int)e.rob_idx, (int)e.rob_flag, (e.rob_flag != inst->rob_flag || e.rob_idx != inst->rob_idx) ? "REJECT" : "ok");
-    if (e.rob_flag != inst->rob_flag || e.rob_idx != inst->rob_idx) continue;
+    const PStq &er = pq_.stq.d(inst->stq_idx);
+    if (lsutr_on()) std::fprintf(stderr, "LSUTR %llu STD stq=%d rob=%d/%d entry_rob=%d/%d %s\n", (unsigned long long)g_dbg_cycle, (int)inst->stq_idx, (int)inst->rob_idx, (int)inst->rob_flag, (int)er.rob_idx, (int)er.rob_flag, (er.rob_flag != inst->rob_flag || er.rob_idx != inst->rob_idx) ? "REJECT" : "ok");
+    if (er.rob_flag != inst->rob_flag || er.rob_idx != inst->rob_idx) continue;
+    PStq &e = pq_.stq.w(inst->stq_idx);
     e.data = inst.result;
     e.data_v = 1;
     pw.ev_data |= (stq_mask_t)1 << inst->stq_idx;
@@ -40,9 +41,10 @@ void RealLsu::exe2lsu() {
     if (!(x.agu_req[p].valid && x.agu_req[p].uop.op == UOP_STA)) continue;
     const MicroOp &inst = x.agu_req[p].uop;
     if (inst->stq_idx >= STQ_SIZE) continue;
-    PStq &e = pnxt.stq[inst->stq_idx];
-    if (lsutr_on()) std::fprintf(stderr, "LSUTR %llu STA stq=%d rob=%d/%d entry_rob=%d/%d %s\n", (unsigned long long)g_dbg_cycle, (int)inst->stq_idx, (int)inst->rob_idx, (int)inst->rob_flag, (int)e.rob_idx, (int)e.rob_flag, (e.rob_flag != inst->rob_flag || e.rob_idx != inst->rob_idx) ? "REJECT" : "ok");
-    if (e.rob_flag != inst->rob_flag || e.rob_idx != inst->rob_idx) continue;
+    const PStq &er = pq_.stq.d(inst->stq_idx);
+    if (lsutr_on()) std::fprintf(stderr, "LSUTR %llu STA stq=%d rob=%d/%d entry_rob=%d/%d %s\n", (unsigned long long)g_dbg_cycle, (int)inst->stq_idx, (int)inst->rob_idx, (int)inst->rob_flag, (int)er.rob_idx, (int)er.rob_flag, (er.rob_flag != inst->rob_flag || er.rob_idx != inst->rob_idx) ? "REJECT" : "ok");
+    if (er.rob_flag != inst->rob_flag || er.rob_idx != inst->rob_idx) continue;
+    PStq &e = pq_.stq.w(inst->stq_idx);
     e.va_v = 1;
     e.vaddr = inst.result;
     {  // a store whose base register was stale: its data goes to the stale address (never to the true one)
@@ -68,18 +70,19 @@ void RealLsu::exe2lsu() {
   // Allocate ReplayQueue[LSU_RQ_SIZE] slots from registered pcur.ldq empty mask (guaranteed by IQ_MEM credit flow)
   int rq_free_idx[LD] = {};
   int rq_free_n = 0;
-  for (int r = 0; r < LSU_RQ_SIZE && rq_free_n < LD; r++)
-    if (pcur_.ldq[r].st == L_EMPTY) rq_free_idx[rq_free_n++] = r;
+  for (uint32_t fm = (~pcur_.ldq_mask) & ((1u << LSU_RQ_SIZE) - 1u); fm && rq_free_n < LD; fm &= fm - 1)
+    rq_free_idx[rq_free_n++] = __builtin_ctz(fm);
   int nl = 0;
   for (int p = 0; p < LSU_AGU_COUNT; p++) {
     if (!(x.agu_req[p].valid && x.agu_req[p].uop.op == UOP_LOAD)) continue;
     const MicroOp &inst = x.agu_req[p].uop;
     if (inst->ldq_idx >= LDQ_SIZE) continue;
-    PLdMeta &lm = pnxt.ldmeta[inst->ldq_idx];
-    if (!lm.v || lm.rob_flag != inst->rob_flag || lm.rob_idx != inst->rob_idx) continue;
+    const PLdMeta &lmr = pq_.ldmeta.d(inst->ldq_idx);
+    if (!lmr.v || lmr.rob_flag != inst->rob_flag || lmr.rob_idx != inst->rob_idx) continue;
+    PLdMeta &lm = pq_.ldmeta.w(inst->ldq_idx);
     Assert(nl < rq_free_n && "ReplayQueue overflow: IQ_MEM credit invariant violated");
     const int ridx = rq_free_idx[nl];
-    PLdq &e = pnxt.ldq[ridx];
+    PLdq &e = pq_.ldq.w(ridx);
     const uint8_t ep = e.epoch;
     e = {};
     e.epoch = ep;
@@ -167,7 +170,7 @@ void RealLsu::tlb_out() {
     int src = -1, ph = -1;
     if (pcur.rp[r].v) {
       src = pcur.rp[r].ldq;
-      if (pnxt.ldq[src].st == L_PIPE && !pnxt.ldq[src].pa_v) {
+      if (pq_.ldq.d(src).st == L_PIPE && !pq_.ldq.d(src).pa_v) {
         ph = free_port(true);
         if (ph < 0) continue;   // no free DTLB port this cycle
         used |= 1u << ph;
@@ -175,7 +178,7 @@ void RealLsu::tlb_out() {
       pnxt.rp[r].v = 0;
     }
     if (src < 0) continue;
-    PLdq &e = pnxt.ldq[src];
+    const PLdq &e = pq_.ldq.d(src);
     if (e.st != L_PIPE) continue;
     pw.l1[n].v = true;
     pw.l1[n].phys = ph;
@@ -188,7 +191,7 @@ void RealLsu::tlb_out() {
   // L1 speculative load wakeup: driven purely from FF-registered/AGU pw.l1 + 256x2b L1D hit confidence predictor
   for (int k = 0; k < LD; k++) {
     if (!pw.l1[k].v) continue;
-    const PLdq &e = pnxt.ldq[pw.l1[k].ldq];
+    const PLdq &e = pq_.ldq.d(pw.l1[k].ldq);
     if (e.no_l1_spec || in.top_in->dcache2lsu.load_retry_busy[k]) continue;
     if (!pw.l1[k].replay && pcur.l1_hit_pred[(e.pc() >> 1) & 0xFFu] < 2) continue;
     if (!e.second && e.uop().dest_preg != 0 && !in.rob_bcast->flush &&
@@ -202,7 +205,7 @@ void RealLsu::tlb_out() {
   }
   for (int k = 0; k < LD; k++) {
     if (!pw.l1[k].v || !pw.l1[k].need_tlb) continue;
-    tlb_req_[pw.l1[k].phys] = {true, pnxt.ldq[pw.l1[k].ldq].vaddr, 1};
+    tlb_req_[pw.l1[k].phys] = {true, pq_.ldq.d(pw.l1[k].ldq).vaddr, 1};
   }
 
   int ns = 0;
@@ -216,7 +219,7 @@ void RealLsu::tlb_out() {
   if (take_srp) {  // STA replay register takes a free STA port
     const uint32_t j = pcur.srp.ldq;
     pnxt.srp.v = 0;
-    if (stq_rank(j, pnxt.stq_head) < pnxt.stq_count && pnxt.stq[j].va_v && !pnxt.stq[j].pa_v && !pnxt.stq[j].pf) {
+    if (stq_rank(j, pnxt.stq_head) < pnxt.stq_count && pq_.stq.d(j).va_v && !pq_.stq.d(j).pa_v && !pq_.stq.d(j).pf) {
       pw.s1[ns].v = true;
       pw.s1[ns].phys = sph;
       pw.s1[ns].replay = true;
@@ -226,7 +229,7 @@ void RealLsu::tlb_out() {
   }
   for (int k = 0; k < STA; k++) {
     if (!pw.s1[k].v) continue;
-    tlb_req_[pw.s1[k].phys] = {true, pnxt.stq[pw.s1[k].stq].vaddr, 2};
+    tlb_req_[pw.s1[k].phys] = {true, pq_.stq.d(pw.s1[k].stq).vaddr, 2};
   }
   // EXP-048: a prefetch translation (PF_BERTI_WALK) on a load port nobody uses this cycle, while no walk is in flight; its
   // response is read by no load / STA (they read their own ports): a hit is dropped, a miss starts the walk (the refill
@@ -256,17 +259,18 @@ void RealLsu::tlb_in_ldq() {
   for (int k = 0; k < LD; k++) {
     PL1 &l = pw.l1[k];
     if (!l.v) continue;
-    PLdq &e = pnxt.ldq[l.ldq];
     if (!l.need_tlb) {  // replay with a known physical address
+      const PLdq &er = pq_.ldq.d(l.ldq);
       l.hit = true;
-      l.mmio = e.mmio;
-      l.paddr = e.paddr;
+      l.mmio = er.mmio;
+      l.paddr = er.paddr;
       continue;
     }
     const TlbMmu::Resp &resp = tlb_resp_[l.phys];
     if (!resp.valid) {
       l.tlb = 1;
     } else if (resp.result == TlbMmu::Result::OK) {
+      PLdq &e = pq_.ldq.w(l.ldq);
       e.pa_v = 1;
       e.paddr = resp.paddr;
       e.mmio = lsu_is_mmio_addr(resp.paddr);
@@ -274,6 +278,7 @@ void RealLsu::tlb_in_ldq() {
       l.mmio = e.mmio;
       l.paddr = resp.paddr;
     } else if (resp.result == TlbMmu::Result::FAULT) {
+      PLdq &e = pq_.ldq.w(l.ldq);
       e.pf = 1;
       e.result = e.vaddr;
       nxt.lrsc_unit.reserve_valid = false;
@@ -288,7 +293,7 @@ void RealLsu::tlb_in_stq() {
   for (int k = 0; k < STA; k++) {
     PSta &s1 = pw.s1[k];
     if (!s1.v) continue;
-    PStq &s = pnxt.stq[s1.stq];
+    PStq &s = pq_.stq.w(s1.stq);
     const TlbMmu::Resp &resp = tlb_resp_[s1.phys];
     if (!resp.valid || resp.result == TlbMmu::Result::RETRY) {
       s.trp = 1;  // retry through the STA replay register
@@ -322,14 +327,17 @@ void RealLsu::tlb_in_stq() {
 void RealLsu::stlf() {
   const lp::LsuPipeState &pcur = pcur_;
   // MMIO loads: only the oldest instruction, with no older store left in the STQ, one on the bus at a time
-  for (int i = 0; i < LSU_RQ_SIZE; i++) {
-    PLdq &e = pnxt.ldq[i];
-    if (e.st != L_MMW || nxt.uncached_unit.valid) continue;
-    if (pcur.ldq[i].st != L_MMW) continue;  // M: only entries that were already MMW at the start of the cycle
-    if (!lsu_mmio_is_oldest_unfinished(in.rob_bcast, e.uop().rob_idx)) continue;
+  if (nxt.uncached_unit.valid || !pcur.ldq_mask) return;
+  for (uint32_t m = pcur.ldq_mask; m; m &= m - 1) {
+    const int i = __builtin_ctz(m);
+    if (pq_.ldq.q(i).st != L_MMW) continue;  // M: only entries that were already MMW at the start of the cycle
+    if (pq_.ldq.d(i).st != L_MMW || nxt.uncached_unit.valid) continue;
+    const PLdq &er = pq_.ldq.d(i);
+    if (!lsu_mmio_is_oldest_unfinished(in.rob_bcast, er.uop().rob_idx)) continue;
     const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
-    const uint32_t b = (e.snap_flag ? STQ_SIZE : 0) + e.snap_idx;
+    const uint32_t b = (er.snap_flag ? STQ_SIZE : 0) + er.snap_idx;
     if ((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE) != 0) continue;
+    PLdq &e = pq_.ldq.w(i);
     e.st = L_MMR;
     UncachedUnit &u = nxt.uncached_unit;
     u.valid = true;
