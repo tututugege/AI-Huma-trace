@@ -72,11 +72,11 @@ extern void stub_mode_fs0_cfsdsp(uint64_t); extern uint16_t stub_mode_fs0_cfsdsp
 extern void stub_rvc_0000_a4(uint64_t);
 extern void stub_rvc_0000_a2(uint64_t);
 extern void stub_rvc_6101_a4(uint64_t);
-extern void stub_rvc_6181_a2(uint64_t);
+extern void stub_rvc_6201_a2(uint64_t);
 extern void stub_rvc_8002_a4(uint64_t);
-extern void stub_rvc_8000_a2(uint64_t);
+extern void stub_rvc_8c40_a2(uint64_t);
 extern void stub_mode_rvc_8002(uint64_t);
-extern void stub_mode_rvc_8000(uint64_t);
+extern void stub_mode_rvc_8c40(uint64_t);
 
 /* T04 stubs */
 extern void stub_ma_lh(uint64_t);
@@ -312,9 +312,9 @@ static void test_t03_rvc_illegal_mtval(void) {
         {"rvc_0000_a4", stub_rvc_0000_a4, 0x0000u},
         {"rvc_0000_a2", stub_rvc_0000_a2, 0x0000u},
         {"rvc_6101_a4", stub_rvc_6101_a4, 0x6101u},
-        {"rvc_6181_a2", stub_rvc_6181_a2, 0x6181u},
+        {"rvc_6201_a2", stub_rvc_6201_a2, 0x6201u},
         {"rvc_8002_a4", stub_rvc_8002_a4, 0x8002u},
-        {"rvc_8000_a2", stub_rvc_8000_a2, 0x8000u},
+        {"rvc_8c40_a2", stub_rvc_8c40_a2, 0x8c40u},
     };
     for (unsigned i = 0; i < sizeof(m_cases) / sizeof(m_cases[0]); i++) {
         clear_trap_logs();
@@ -330,7 +330,7 @@ static void test_t03_rvc_illegal_mtval(void) {
     CSRW(medeleg, 1ULL << 2);
     struct { const char *name; void (*fn)(uint64_t); uint16_t exp; } s_cases[] = {
         {"s_rvc_8002", stub_mode_rvc_8002, 0x8002u},
-        {"s_rvc_8000", stub_mode_rvc_8000, 0x8000u},
+        {"s_rvc_8c40", stub_mode_rvc_8c40, 0x8c40u},
     };
     for (unsigned i = 0; i < sizeof(s_cases) / sizeof(s_cases[0]); i++) {
         clear_trap_logs();

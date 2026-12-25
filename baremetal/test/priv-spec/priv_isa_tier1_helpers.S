@@ -320,11 +320,11 @@ stub_mode_fs0_cfsdsp_insn:
 RAW16_STUB stub_rvc_0000_a4,     0x0000, 0   /* all-zero illegal, 4B aligned */
 RAW16_STUB stub_rvc_0000_a2,     0x0000, 1   /* all-zero illegal, +2B aligned */
 RAW16_STUB stub_rvc_6101_a4,     0x6101, 0   /* c.addi16sp nzimm==0 illegal */
-RAW16_STUB stub_rvc_6181_a2,     0x6181, 1   /* c.lui x3, 0 illegal, +2B aligned */
+RAW16_STUB stub_rvc_6201_a2,     0x6201, 1   /* c.lui x4, 0 reserved (even rd != Zcmop), +2B aligned */
 RAW16_STUB stub_rvc_8002_a4,     0x8002, 0   /* c.jr x0 illegal */
-RAW16_STUB stub_rvc_8000_a2,     0x8000, 1   /* Q0 f3=4 reserved illegal, +2B aligned */
+RAW16_STUB stub_rvc_8c40_a2,     0x8c40, 1   /* Q0 f3=4 c.sh h[6]=1 reserved illegal (Zcb-safe), +2B aligned */
 RAW16_STUB_MODE stub_mode_rvc_8002, 0x8002, 1 /* S-mode delegated stval check */
-RAW16_STUB_MODE stub_mode_rvc_8000, 0x8000, 0 /* S-mode delegated stval check */
+RAW16_STUB_MODE stub_mode_rvc_8c40, 0x8c40, 0 /* S-mode delegated stval check */
 
 /* ---- T04: Misaligned load/store/AMO stubs (a0 = VA) ---- */
     .option push
