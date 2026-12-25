@@ -2,7 +2,7 @@
 # Usage: bridge_selftest.sh <simulator-repo> [wrong_path_percent]
 # Builds and runs the trace-bridge wrong-path/rewind self-test on every built test binary.
 set -euo pipefail
-SIM=${1:?usage: bridge_selftest.sh <simulator-repo> [wrong_path_percent]}
+SIM=$(cd "${1:?usage: bridge_selftest.sh <simulator-repo> [wrong_path_percent]}" && pwd)
 P=${2:-50}
 T=$(cd "$(dirname "$0")/.." && pwd)
 CXX=${CXX:-g++}
