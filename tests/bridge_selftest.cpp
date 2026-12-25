@@ -1,6 +1,6 @@
 // Self-test of the trace bridge: a run with random wrong paths + rewinds must give
 // exactly the same per-instruction facts, final registers and memory as a run without.
-#include "../src/TraceBridge.h"
+#include "TraceBridge.h"
 #include "refcpu_api.h"
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +10,7 @@
 #include <random>
 
 static const uint32_t RAM_BASE = 0x80000000u, RAM_BYTES = 0x80000000u;
+long long sim_time = 0;
 
 static RefCpuContext *make(const std::vector<uint8_t> &img) {
   RefCpuContext *c = refcpu_init(RAM_BASE, RAM_BYTES);
@@ -68,17 +69,21 @@ int main(int argc, char **argv) {
       }
       b1.rewind_after(window.empty() ? (int64_t)next_uid - (int64_t)k - 1 : (int64_t)window.back());
       { RefCpuState now; refcpu_get_state(c1, &now);
-        for (int q = 0; q < 32; q++) if (now.gpr[q] != snap.gpr[q]) { printf("UNDO BUG before right inst %zu: x%d %x -> %x (k=%u)\n", i, q, snap.gpr[q], now.gpr[q], k); break; }
-        if (now.pc != snap.pc) printf("UNDO BUG pc %x -> %x\n", snap.pc, now.pc); }
+        for (int q = 0; q < 32; q++) if (now.gpr[q] != snap.gpr[q]) { printf("UNDO BUG before right inst %zu: x%d %llx -> %llx (k=%u)\n", i, q, (unsigned long long)snap.gpr[q], (unsigned long long)now.gpr[q], k); break; }
+        if (now.pc != snap.pc) printf("UNDO BUG pc %llx -> %llx\n", (unsigned long long)snap.pc, (unsigned long long)now.pc); }
     }
     RefCpuState s; refcpu_get_state(c1, &s);
-    if (s.pc != ref[i].pc) { printf("pc mismatch at %zu: bridge pc=0x%x ref pc=0x%x\n", i, s.pc, ref[i].pc); mism++; break; }
+    if (s.pc != ref[i].pc) { printf("pc mismatch at %zu: bridge pc=0x%llx ref pc=0x%llx\n", i, (unsigned long long)s.pc, (unsigned long long)ref[i].pc); mism++; break; }
     uint64_t uid = next_uid++;
     const tb::Fact &g = b1.dispatch(uid, ref[i].pc, ref[i].inst);
     const tb::Fact &r = ref[i];
     if (g.next_pc != r.next_pc || g.rd_valid != r.rd_valid || (g.rd_valid && g.rd_value != r.rd_value) ||
         g.br_taken != r.br_taken || g.vaddr != r.vaddr || g.store_data != r.store_data || g.blocked != r.blocked) {
-      printf("fact mismatch at inst %zu pc=0x%x inst=0x%08x: next %x/%x rd %d/%d val %x/%x br %d/%d vaddr %x/%x blk %d/%d\n", i, r.pc, r.inst, g.next_pc, r.next_pc, g.rd_valid, r.rd_valid, g.rd_value, r.rd_value, g.br_taken, r.br_taken, g.vaddr, r.vaddr, (int)g.blocked, (int)r.blocked); mism++; if (mism > 5) break;
+      printf("fact mismatch at inst %zu pc=0x%llx inst=0x%08x: next %llx/%llx rd %d/%d val %llx/%llx br %d/%d vaddr %llx/%llx blk %d/%d\n",
+             i, (unsigned long long)r.pc, r.inst, (unsigned long long)g.next_pc, (unsigned long long)r.next_pc,
+             g.rd_valid, r.rd_valid, (unsigned long long)g.rd_value, (unsigned long long)r.rd_value,
+             g.br_taken, r.br_taken, (unsigned long long)g.vaddr, (unsigned long long)r.vaddr, (int)g.blocked, (int)r.blocked);
+      mism++; if (mism > 5) break;
     }
     window.push_back(uid);
     while (window.size() > 16) { b1.commit(window.front()); window.erase(window.begin()); committed++; }
@@ -88,9 +93,5 @@ int main(int argc, char **argv) {
   bool regs = std::memcmp(s0.gpr, s1.gpr, sizeof s0.gpr) == 0 && s0.pc == s1.pc && std::memcmp(s0.csr, s1.csr, sizeof s0.csr) == 0;
   bool mem = mem_hash(c0) == mem_hash(c1);
   printf("insts=%zu mismatches=%llu regs_equal=%d csr/pc_equal=%d mem_equal=%d\n", ref.size(), (unsigned long long)mism, (int)regs, (int)regs, (int)mem);
-  printf("noisy bridge: dispatched=%llu forced_jumps=%llu rewinds=%llu dropped=%llu trapped=%llu blocked[pc/ebreak/misalign/oor]=%llu/%llu/%llu/%llu\n",
-         (unsigned long long)b1.stats.dispatched, (unsigned long long)b1.stats.forced_jumps, (unsigned long long)b1.stats.rewinds,
-         (unsigned long long)b1.stats.entries_dropped, (unsigned long long)b1.stats.trapped,
-         (unsigned long long)b1.stats.blocked[1], (unsigned long long)b1.stats.blocked[2], (unsigned long long)b1.stats.blocked[3], (unsigned long long)b1.stats.blocked[4]);
   return (mism == 0 && regs && mem) ? 0 : 1;
 }

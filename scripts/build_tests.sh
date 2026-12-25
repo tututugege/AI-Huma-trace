@@ -3,7 +3,14 @@
 # Usage: build_tests.sh <simulator-repo> <outdir> [test...]   (default: all cpu-tests)
 set -uo pipefail
 SIMREPO=$1; OUT=$2; shift 2
-L=${LLVM:-/opt/homebrew/opt/llvm/bin}
+if [ -n "${LLVM:-}" ]; then
+  L=$LLVM
+elif [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
+  L=/opt/homebrew/opt/llvm/bin
+else
+  L=$(dirname "$(command -v clang)")
+fi
+LD=${LLD:-$([ -x /opt/homebrew/bin/ld.lld ] && echo /opt/homebrew/bin/ld.lld || command -v ld.lld)}
 BM=$SIMREPO/baremetal; TD=$BM/test/cpu-tests; EX=${EXTRA_DIR:-$(cd "$(dirname "$0")/.." && pwd)/tests/extra}
 ARCH=${ARCH:-rv64ima_zicsr_zifencei}
 mkdir -p "$OUT"
@@ -30,7 +37,7 @@ for t in "${tests[@]}"; do
     cf=$CF; case $t in fd-*) cf=$CFD;; unalign) cf="$CF -fmax-type-align=1";; esac
     $L/clang $cf -c "$s" -o "$o" 2>"$d/cc.log" || { ok=0; break; }; objs+=("$o")
   done
-  [ $ok = 1 ] && ${LLD:-/opt/homebrew/bin/ld.lld} -T "$OUT/link.lds" --gc-sections "${objs[@]}" -o "$d/$t.elf" 2>"$d/ld.log" \
+  [ $ok = 1 ] && "$LD" -T "$OUT/link.lds" --gc-sections "${objs[@]}" -o "$d/$t.elf" 2>"$d/ld.log" \
     && $L/llvm-objcopy -O binary "$d/$t.elf" "$d/$t.bin" || ok=0
   echo "$t $([ $ok = 1 ] && echo OK || echo FAIL)"
 done

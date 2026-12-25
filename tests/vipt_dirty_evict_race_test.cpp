@@ -221,16 +221,22 @@ struct Harness {
     // Issue a committed store until accepted (replay == HIT)
     void run_store_to_accept(uint32_t pa, uint8_t vcolor, uint64_t data64, uint32_t req_id) {
         bool acc = false;
+        uint8_t line_buf[64] = {};
+        const uint32_t off = pa & 56u;
+        std::memcpy(line_buf + off, &data64, sizeof(data64));
+        const uint8_t wmask = static_cast<uint8_t>(1u << (off >> 3));
+        const uint64_t bmask = 0xFFull << off;
         for (int step = 0; step < 300; ++step) {
             LsuDcacheIO req = empty_req();
             if (step == 0 || (dcache_resp.resp_ports.store_resps[0].valid &&
                               dcache_resp.resp_ports.store_resps[0].replay != ReplayType::HIT)) {
                 req.req_ports.store_ports[0].valid = true;
-                req.req_ports.store_ports[0].addr = pa;
-                req.req_ports.store_ports[0].strb = 0xFF;
+                req.req_ports.store_ports[0].addr = pa & ~63u;
                 req.req_ports.store_ports[0].req_id = req_id;
                 req.req_ports.store_ports[0].vcolor = vcolor;
-                req.req_ports.store_ports[0].dbg_data = data64;
+                req.req_ports.store_ports[0].wmask = wmask;
+                req.req_ports.store_ports[0].dbg_bmask = bmask;
+                req.req_ports.store_ports[0].dbg_data = line_buf;
             }
             tick(req);
             if (dcache_resp.resp_ports.store_resps[0].valid &&

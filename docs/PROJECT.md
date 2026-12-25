@@ -22,7 +22,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 指令/PTE/LLC 读数据来自 pmem。
 
 当前微架构(`include/config.h`、`front-end/BPU/*.h` 与 `AxiSubsystem.cpp` 的默认值;RTL 包取相同的值;2026-12-21 对着 `trace-model @ 8d9fbae` 代码核对):
-- 前端(`front-end/`):16 槽(32 B,`RVC=1`)按块取指,同页跨行时第二行由 I-cache B 口同拍读出(同页 2-Fetch,EXP-070;EXP-051 的 2-taken 双块融合残留已于 2026-11-29 删除);**单套 3-block ahead + 统一 S3 迟覆盖 BPU**(`front-end/BPU/BpuFtb.h` / `BPU_pipe.h` / `BpuExTage.h` / `BpuBackTage.h` / `BpuSc.h` / `BpuLoopHw.h`,RTL 描述 `rtl/docs/modules/bpu.md`):
+- 前端(`front-end/`):16 槽(32 B,`RVC=1`)按块取指,同页跨行时第二行由 I-cache B 口同拍读出(同页 2-Fetch,EXP-070;EXP-051 的 2-taken 双块融合残留已于 2026-11-29 删除);**单套 3-block ahead + 统一 S3 迟覆盖 BPU**(`front-end/BPU/BpuFtb.{h,cpp}` / `BPU_pipe.h` / `BpuPipe.cpp` / `BpuExTage.h` / `BpuBackTage.h` / `BpuSc.h` / `BpuLoopHw.h`,RTL 描述 `rtl/docs/modules/bpu.md`):
   S0 Smart-uFTB 256 项(`BPU_FTB0_SETS=32 × BPU_FTB0_WAYS=8`,Compact 2-Slot FF)→ S1 主 FTB 8192 项(`BPU_FTB1_SETS=2048 × BPU_FTB1_WAYS=4`,4-bank 1RW,配 `BPU_FAR_HI_N=16` 高位表)→ S2 选择与快速覆盖(`MAIN_LAT=2`)→ S3 纯 FF 迟覆盖(`BackTAGE` 4 表 `512×2w`, `L={80,180,360,700}`;紧凑 `SC` 5-bit 计数器、`64×10b` BLKLHT、`RMW_Q=4`;`LoopPredHw` `16×4` + 16 项 CAM overlay);
   Ahead 侧含 `AFTB-4K`(`BPU_AFTB_SETS=512 × BPU_AFTB_WAYS=8`,1-bank 1RW,`WRBUF=4`,`WRB_N=8`)、2 路 6 表 Ahead ExBlockTage(`EX_TN=6`、`EX_TAGE_N=4096`)与 4 表 × 512 Ahead ITT(`FTB_ITT_N=512`);统一全局历史环 `BPU_HR_BITS=1024` 位,`FTB_BRQ_N=4`、`FTB_REC_N=512`、PTAB 检查点 `PQ=64`。
   FTQ 64 项(`FTQ_SIZE`)、指令 FIFO 16 项(`INSTRUCTION_FIFO_SIZE`)、pre-IDU buffer 64(`CFG_IBUF_SIZE`)、`DISBUF_SIZE=16`。
@@ -36,7 +36,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
   4 个 replay 寄存器(`CFG_LSU_PIPE_RP=4`),已提交 store 经 4×64B `Micro-WCB` 排空(`LSU_WCB_ENTRIES=4`,`LSU_WCB_ENQ_W=4`,EXP-105)。
 - TLB/MMU:`ITLB_ENTRIES=64`、`DTLB_ENTRIES=64`(`DTLB_WALK_SLOTS=4`)、统一 `L2TLB_ENTRIES=2048`(`4w`,8 项 superpage `L2TLB_SP_ENTRIES=8`,32 项 `L2TLB_PWC_ENTRIES=32`)。
 - 存储系统(`MemSubSystem/`、`axi-interconnect-kit/`):64 KiB 4 路 L1D(64 B 行,`DCACHE_BANK_NUM=16` 字交错真 1RW,`DCACHE_STORE_PORTS=1`,`DCACHE_SWB_ENTRIES=4`,`CFG_DCACHE_MSHR=16`,`DCACHE_WB_ENTRIES=8`,EXP-076/105)配 L1D 预取器 Timely-Berti 硬件版(`PF_KIND=4`,`PF_ENABLE=1`);PTW 仅查 L1D 一致性探测(不污染 L1D),缺失经专用 `MASTER_PTW_R=2` 直连私有 L2;
-  **三级全真 1RW Cache 层次(EXP-076,`Makefile` 编译 `AXI_L2.cpp`/`AXI_L3.cpp`,旧 `AXI_LLC.cpp`/`AXI_Interconnect.cpp` 已不再链接)**:私有 L2 `AXI_L2`(1 MiB 8 路 4-bank 1RW,`tag=2`/`data=3`,NINE,SRRIP,每 bank 6 MSHR + 4 VQD,预留 PTW 1 / PF 1,`pf_max_inflight=4`,内置 BOP+Bingo)→ 共享 L3 `AXI_L3`(16 MiB 16 路 4-slice 1RW,XOR slice 哈希,`tag=3`/`data=5`,`resp_extra_lat=0`,NINE,SRRIP,每 slice 8 MSHR + 8 VQD,内置 32 项双向 Stream 预取器 `pf_degree=4, pf_max_dist=16`);
+  **三级全真 1RW Cache 层次(EXP-076,`AXI_L2.cpp`/`AXI_L3.cpp`,旧 2 层 `AXI_LLC`/`AXI_Interconnect` 源码已删除)**:私有 L2 `AXI_L2`(1 MiB 8 路 4-bank 1RW,`tag=2`/`data=3`,NINE,SRRIP,每 bank 6 MSHR + 4 VQD,预留 PTW 1 / PF 1,`pf_max_inflight=4`,内置 BOP+Bingo)→ 共享 L3 `AXI_L3`(16 MiB 16 路 4-slice 1RW,XOR slice 哈希,`tag=3`/`data=5`,`resp_extra_lat=0`,NINE,SRRIP,每 slice 8 MSHR + 8 VQD,内置 32 项双向 Stream 预取器 `pf_degree=4, pf_max_dist=16`);
   之后是 DRAMsim3 DDR4-3200(EXP-006)外加 32 ns 固定非核延迟(`CONFIG_DDR_{SOC,CDC,CTL,PHY}_LATENCY_NS` 6 + 6 + 8 + 12),核频 `CONFIG_CPU_FREQ_MHZ=2000`,
   无 AXI 子系统分频。可缓存区:0x40000000-0x4fffffff 与 0x80000000-0xffffffff,其余都是 MMIO。
 - PMU / TMA(`back-end/Pmu*.cpp`,`PMU=1`,EXP-013;AI-Huma 仓库的 `docs/PMU.md`)。
@@ -52,7 +52,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 - 队列:`CFG_LDQ_SIZE` 64(`ldmeta`)、`CFG_LSU_RQ_SIZE` 24(`ReplayQueue`)、`CFG_LSU_RAWQ_SIZE` 64(`RawQueue`)、`CONFIG_STQ_SIZE` 64;D-cache `CFG_DCACHE_MSHR` 16、`DCACHE_WB_ENTRIES` 8、`DCACHE_STORE_PORTS` 1、`DCACHE_SWB_ENTRIES` 4;
 - move elimination:总是开,没有引用计数上界(见下);
 - LSU:`LSU_MDP_BITS` 9、`LSU_MDP_SSID_BITS` 5、`LSU_MDP_CONF_BITS` 4、`LSU_WCB_ENTRIES` 4、`LSU_WCB_ENQ_W` 4、`CFG_LSU_PIPE_RP` 4;
-- 存储:`CONFIG_CPU_FREQ_MHZ` 2000(`make CPU_FREQ_MHZ=...`)、`CONFIG_AXI_LLC_*`(compat 头保留,`AXI_L2`/`AXI_L3` 实际配置在 `AxiSubsystem.cpp`)、`CONFIG_DDR_*_LATENCY_NS`(合计 32 ns 固定非核延迟)。
+- 存储:`CONFIG_CPU_FREQ_MHZ` 2000(`make CPU_FREQ_MHZ=...`)、`AXI_L2`/`AXI_L3` 实际配置在 `AxiSubsystem.cpp`、`CONFIG_DDR_*_LATENCY_NS`(合计 32 ns 固定非核延迟)。
 
 ## 来源与历史
 - 从 tututugege/simulator 的 2f31e8d 分叉(`baseline.lock`)。这里的 `main` 就是原来的 `trace-distill` 分支。
@@ -66,8 +66,8 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 ## rv64(EXP-029,2026-11-12 合入)
 `XLEN` 是 function-model、trace-model 和 RTL 包共同的编译期参数(`XLEN_BITS`;现在默认 64)。
 `XLEN=64` 覆盖 rv64imab:寄存器宽度的 PC 与地址、Sv39 页表遍历 / TLB、64 位 CSR、8 字节访存、OP-IMM-32 / OP-32,乘法器 3 周期(当时除法器 32 周期,现为 Radix-4 提前结束、`div_latency(word)=17` / `DIV_MAX_LATENCY=33`);
-`addiw rd, rs, 0` 不是 move(不做消除)。构建:见 [../README.md](../README.md)。通过 RTL gate 验证(cpu-tests、Linux 到 `rv64 login:`;`docs/MAIN_RECORDS.md`,2026-11-12)。
-未做:SPEC rv64 流程。FastWarm 重放的 TLB 只支持 Sv39(不再有 Sv32);重放期间参考核打开设备和中断投递并推进 mtime(否则内核收不到时钟中断,重放出的是另一条指令流,预热结果完全不对)。验证(2026-11-19,同一二进制):本地 rv64 Linux 检查点 +0.7% 到 +6.1%;eda 上 SPEC06 rv64gc 的 bzip2 / gcc / mcf / hmmer 各 2 个点,fast-warmup 与精确预热(10M 详细预热)的周期差在 -1.1% 到 +0.5%。
+`addiw rd, rs, 0` 不是 move(不做消除)。构建:见 [../README.md](../README.md)。通过 RTL gate 与全量 SPEC06 INT / SPEC17 评测验证(`docs/MAIN_RECORDS.md`)。
+FastWarm 重放的 TLB 只支持 Sv39(不再有 Sv32);重放期间参考核打开设备和中断投递并推进 mtime(否则内核收不到时钟中断,重放出的是另一条指令流,预热结果完全不对)。验证(2026-11-19,同一二进制):本地 rv64 Linux 检查点 +0.7% 到 +6.1%;eda 上 SPEC06 rv64gc 的 bzip2 / gcc / mcf / hmmer 各 2 个点,fast-warmup 与精确预热(10M 详细预热)的周期差在 -1.1% 到 +0.5%。
 
 ## Gate(每次改动后运行)
 所有脚本都以仓库根作为 `<simulator-repo>`,例如 `scripts/run_gate.sh build/simulator results/gate`。
@@ -80,14 +80,8 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
    全部以 difftest Success 结束。关预取版:`PF_ENABLE=0 BASELINE=results/baseline/baseline_nopf.csv bash scripts/run_gate.sh ...`。2026-11-28(exp/fe-2ahead)删 20 个 `FE_*` 开关时三张基线以新默认配置重写。默认配置即等于 RTL 配置,与 RTL 比周期无需任何环境变量。
    Linux 上复现 2026-11-28 的周期基线时，测试镜像使用 Clang 和 LLD 23.1.6。运行上述构建脚本前将 `LLVM` 指向含 `clang`、`llvm-objcopy` 的目录，并将 `LLD` 设为对应 `ld.lld` 的绝对路径。普通组 `add.bin` 的 SHA-256 为 `7f968aaab97a791b67c27a50d55e38ebd8cf86fcb5d184c8e6d36040cb579e21`（1850 拍），RVC 组为 `def7f46cb1015779a8100e18077684edb6e940cd41bdf6583fb5318c1915f4ea`（1770 拍）。Ubuntu Clang 18.1.3 生成的指令流不同，直接比较同名测试的周期会误报。
    **旧设计回归**(旧 LSU + 旧 BPU):两者都已删除(BPU_PIPE 0..2 在 exp/rvc-carry,旧 LSU / `LSU_PIPE=0` 与 `legacy_lsu_baseline*.csv` 于 2026-11-15 删除);要用请查历史。
-4. 大程序(源码和二进制在 `AI-Huma/rtl/programs/big`;clang + 桩 libc 头文件;缩短版构建自 2026-11-04 起固定为标准)。**当前默认值(2026-12-21,`trace-model` 合入 Wave 5 `W5-D` `9fd108f`,见 `EXP-117` 与 `docs/MAIN_RECORDS.md`):**
-   dhrystone 64 次 76,822 (IPC 3.363);coremark 2 次迭代 212,346 (IPC 2.976);memory-stress-small 242,370 (IPC 4.327)。
-   上一版 Wave 3/3E + EXP-109 + Zicond(2026-12-19,trace-model `40c768d`):dhrystone 78,100 (3.308);coremark 209,788 (3.012);memory-stress-small 242,470 (4.325);EXP-104/105 Smart-uFTB + Micro-WCB(2026-12-18,trace-model `eeee561`):dhrystone 77,814 (3.320);coremark 212,495 (2.974);memory-stress-small 242,070 (4.332);EXP-103 Timely-Berti(2026-12-18,trace-model `d21963c`):dhrystone 76,627 (3.372);coremark 214,139 (2.951);memory-stress-small 228,723 (4.585);EXP-102 BPU Ahead-FTB(2026-12-18,trace-model `8f12097`):dhrystone 76,627 (3.372);coremark 214,139 (2.951);memory-stress-small 229,854 (4.562);EXP-101 均衡 4 级 BPU(2026-12-17,trace-model `5f493be`):dhrystone 78,748 (3.281);coremark 217,710 (2.903);memory-stress-small 229,854 (4.562);Wave 2(2026-12-17,trace-model `5ee8e17`):dhrystone 80,938 (3.192);coremark 243,530 (2.595);memory-stress-small 229,673 (4.566);Wave 1B+ISU(2026-12-16,trace-model `a7ee730`):dhrystone 81,842 (3.157);coremark 237,741 (2.658);memory-stress-small 229,673 (4.566);priv-spec / VIPT L1D(2026-12-15,trace-model `bb035c7`/`b3e7e15`):dhrystone 79,752 (3.240);coremark 243,351 (2.596);memory-stress-small 229,625 (4.567);EXP-094(2026-12-13,trace-model `8ad4fef`):dhrystone 83,025 (3.112);coremark 247,069 (2.557);memory-stress-small 229,524 (4.569); EXP-093(2026-12-11,trace-model `0fda86f`):dhrystone 83,025 (3.112);coremark 246,946 (2.559);memory-stress-small 229,269 (4.574);EXP-092(2026-12-11,trace-model `d1657de`):dhrystone 84,462 (3.059);coremark 250,107 (2.526);memory-stress-small 229,952 (4.560);EXP-091(2026-12-10,trace-model `bc9cb23`):dhrystone 84,471 (3.059);coremark 256,065 (2.468);memory-stress-small 228,455 (4.590);EXP-090(2026-12-10,trace-model `222e494`):dhrystone 84,064 (3.073);coremark 253,283 (2.495);memory-stress-small 229,739 (4.565);EXP-089(2026-12-06,trace-model `8385e13`):dhrystone 84,064 (3.073);coremark 253,349 (2.494);memory-stress-small 229,594 (4.568);EXP-082(2026-12-03,trace-model `fa58ff0`):dhrystone 84,114 (3.072);coremark 249,422 (2.533);memory-stress-small 220,259 (4.761);EXP-081(2026-12-02,trace-model `85a01ca`):dhrystone 83,683 (3.087);coremark 251,593 (2.511);memory-stress-small 219,731 (4.773);EXP-080(2026-12-02,trace-model `fd43a93`):dhrystone 83,964 (3.077);coremark 244,726 (2.582);memory-stress-small 220,014 (4.766);EXP-079(2026-12-02,trace-model `2197f4f`):dhrystone 83,042 (3.111);coremark 258,004 (2.449);memory-stress-small 219,629 (4.775);EXP-077(2026-12-01,trace-model `6abd789`):dhrystone 83,920 (3.079);coremark 255,042 (2.477);memory-stress-small 218,164 (4.807);EXP-076(2026-12-01,trace-model `2b7a52a`):dhrystone 93,757 (2.756);coremark 255,064 (2.477);memory-stress-small 218,716 (4.795);EXP-075(2026-11-30,trace-model `954c652`):dhrystone 103,290 (2.501);coremark 291,324 (2.169);memory-stress-small 317,271 (3.305);EXP-074 后续前端优化(2026-11-29,trace-model `af2dc61`):dhrystone 101,277 (2.551);coremark 283,942 (2.225);memory-stress-small 311,812 (3.363);EXP-073(2026-11-28):dhrystone 102,117 (2.530);coremark 280,555 (2.252);memory-stress-small 311,806 (3.363);更早 EXP-072(2026-11-28):dhrystone 93,749 (2.756);coremark 267,717 (2.360);memory-stress-small 310,480 (3.378);更早 EXP-070(2026-11-27):dhrystone 93,928 (2.751);coremark 267,370 (2.363);memory-stress-small 310,550 (3.377);更早 EXP-069(2026-11-26):dhrystone 88,338 (2.925);coremark 206,578 (3.059);memory-stress-small 312,146 (3.360)。
-   更早的配置列在 `docs/MAIN_RECORDS.md`(每次合并一行)。
-   这些周期数以 EXP-066 的存储系统为前提:DRAMsim3 `DDR4_8Gb_x8_3200` 加 32 ns 固定非核延迟,核频 2 GHz。
-5. 小 LLC 检查(`scripts/llc_small_check.sh $PWD <baseline-sim/src 的绝对路径>`(必须用绝对路径)):默认 4 MiB LLC 在小测试里从不发生替换,所以脚本用 64 KiB LLC 构建两个模拟器,在会发生替换的程序上比较周期。
-   (它与原模型比较,因此只有在 trace-model 运行的配置与原模型一致时才吻合;把它当作 DDR 写 / victim 写回路径的检查工具,而不是 gate。)
-   `load-store` 显示 "base= FAIL",因为原模型因 "Misaligned Load" 中止(历史遗留);gate 里用 `load-store-aligned`(tests/extra,用对齐的字节 load 取代未对齐的 `lw`)代替它。
+4. 大程序(源码和二进制在 `AI-Huma/rtl/programs/big`;缩短版构建自 2026-11-04 起固定为标准,2 GHz + DRAMsim3 `DDR4_8Gb_x8_3200` + 32 ns 非核延迟)。最新权威周期数与历史演进统一记于顶层 `docs/MAIN_RECORDS.md`（当前 Wave 6 + FU Rewrite `a15306c` 基线：`dhrystone` 64 次 76,822 / `coremark` 2 次 212,346 / `memory-stress-small` 242,370）。
+5. 契约、环境变量与 C++ 单元测试：`make check`（依次执行 `scripts/comb/comb_graph.py --check`、`scripts/check_env_vars.py`、以及 `tests/vipt_dirty_evict_race_test.cpp` 与 `tests/vipt_ptw_dirty_evict_race_test.cpp`）。
 
 ## 验证手段
 - 周期 gate(`scripts/run_gate.sh` 配 `baseline.csv`,`scripts/run_gate_c.sh` 配 `baseline_c.csv`)是回归检查:凡是要保持时序的改动,
@@ -120,8 +114,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
   (基线的 free-list 自检已把它视为不可达;gate、大程序、Linux 和 SPEC quick 里从未触发)。
 
 ## F/D 浮点(EXP-030;默认开启;Zfinx 已删除)
-F/D 总是编进去(Makefile 没有 `FP` 选项;function-model 的 `librefcpu` 由 Makefile 按 `FP=1` 构建:`RefCpuState` 带 `fpr[32]` 和 `fcsr`)。原来的 `FP=0` 无浮点构建已删除(Zfinx 也已删除:旧的 `UOP_FP` / `FuKind::FPU` 路径以及测试 `zfinx*`、`matmul_fpu` 都已删除;`tests/extra/fd-*` 是它们的 F/D 版本)。整数代码在有无 F/D 时周期完全相同。
-rv32:FLEN 也是 64;`fld` / `fsd` 是 8 字节访存(LSU 的宽度辅助函数在 F/D 下对 funct3 3 返回 8),`fcvt.l/lu` 和 `fmv.x.d/fmv.d.x` 不存在(function model 会 trap 它们,所以模型也如此),`mstatus.SD` 是第 31 位。
+F/D 总是编进去(Makefile 没有 `FP` 选项;function-model 的 `librefcpu` 由 Makefile 按 `FP=1` 构建:`RefCpuState` 带 `fpr[32]` 和 `fcsr`)。原来的 `FP=0` 无浮点构建与 Zfinx 路径均已删除(`tests/extra/fd-*` 是 F/D 测试)。整数代码在有无 F/D 时周期完全相同。
 - **寄存器与 tag。** 独立的 FP 物理寄存器堆(`CFG_FPRF_NUM` 96,体系结构寄存器 32),`Ren` 里有 FP RAT / free list / 每个分支的 RAT checkpoint。模型里物理寄存器 tag 是同一个数字空间(整数 `0..PRF_NUM-1`,FP `FP_TAG_BASE..`;`TAG_NUM`、`PRF_IDX_WIDTH` 随之),所以发射队列项、
   dispatch busy 表、唤醒总线和访存推测的 taint 表都不变;RTL 有两个寄存器堆、一个域位和分域的唤醒总线。
   `UopS` 有 `dest_fp` / `src{1,2,3}_fp`、`src3_en/areg/preg`(融合乘加)、`fp_cls`。`InstType::FP` 改名为 `FPOP`(现在这个名字是构建宏)。
@@ -141,13 +134,7 @@ rv32:FLEN 也是 64;`fld` / `fsd` 是 8 字节访存(LSU 的宽度辅助函数�
   `rv64uf`/`rv64ud` 都跑到结尾(difftest Success,每条指令都提交);`tests/fp/fpmicro.c` 微基准显示配置的延迟(4 条相关 fadd.d:16 周期,
   8 条独立:4 周期 = 两个 FMA 流水都用上,相关 fdiv.d 20,fcvt.l.d + addi + fcvt.d.l 7)。小配置 `CFG_FPRF_NUM=36`、`CFG_FP_IQ_SIZE=8`、`CFG_FP_FMA_LAT=8` 下无死锁运行
   (FP free-list 不变式每周期断言)。
-- **未做。** 串行化的 fcsr/frm 访问、FP 域的 move elimination、除定向测试外的 FS-off trap 覆盖、RTL、校准的延迟、用于调这些开关的 FP workload(PolyBench / SPECfp)、FP 消费者的 `MsData` taint(未建模)。
-
-### FP 寄存器堆端口研究(EXP-032,只在分支 `exp/fp-wb`;main 上没有这些代码和变量)
-`FP_WB_PORTS=<n>`(环境变量,默认 2,0 = 不限):每周期 FP 单元(FMA、带 FP 目的的 MISC、FDIV、I2F)最多写 n 次 FP 寄存器。写周期在发射时已知
-(`issue + latency`),所以 `Isu::comb_issue` 在一张 busy 表里预留它(`back-end/include/FpStats.h`,类似 XiangShan 的 WbFuBusyTable;一个 `IssueQueue::grant_gate` 钩子),
-发现该周期已满的 uop 留在发射队列里(被 squash 的 uop 的预留不释放,略偏悲观)。FP load 通过 LSU 写,不受限制,只计数。退出时的统计 `[FP_PORTS]`:每周期 FU 写次数、每周期 FP load 写回次数、
-FP 队列已发射 uop 每周期的 FP 读次数、每周期 FP store-data 读次数。`scripts/fp_bench.sh <sim> <work> [ports...]` 构建 `tests/fp/fpbench.c` 的六个 kernel 并扫描该限制。
+- **未做。** 串行化的 fcsr/frm 访问、FP 域的 move elimination、除定向测试外的 FS-off trap 覆盖、FP 消费者的 `MsData` taint(未建模)。
 
 ## rv32 已移除(2026-11-16)
 

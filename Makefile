@@ -8,12 +8,13 @@ SIM_EXE   := $(BUILD_DIR)/simulator
 AXI_KIT_DIR := ./axi-interconnect-kit
 
 # Compiler & Flags
-CXX      ?= g++
-CXXFLAGS := -O3 -march=native -funroll-loops -mtune=native
-CXXFLAGS += -MMD -MP 
-CXXFLAGS += -Wall -Wextra -Wno-unused-parameter
-CXXFLAGS += --std=c++2a
-CXXFLAGS += $(EXTRA_CXXFLAGS)
+CXX        ?= g++
+ARCH_FLAGS ?= -march=native -mtune=native
+CXXFLAGS   := -O3 $(ARCH_FLAGS) -funroll-loops
+CXXFLAGS   += -MMD -MP
+CXXFLAGS   += -Wall -Wextra -Wno-unused-parameter
+CXXFLAGS   += --std=c++2a
+CXXFLAGS   += $(EXTRA_CXXFLAGS)
 # register width of the core and of the function model (default 64; rv32 only exists on branch rv32-legacy). Needs a librefcpu built with the same XLEN, RVC (and FP=1).
 XLEN ?= 64
 CXXFLAGS += -DXLEN=$(XLEN)
@@ -32,7 +33,7 @@ CXXFLAGS += $(ZLIB_CFLAGS)
 # deliberately when the model needs a newer function model. REFCPU_LIB / REFCPU_INC can still be given explicitly (e.g. the static
 # server builds), then they must match XLEN / RVC.
 FM_GIT ?= ./function-model
-FM_REV ?= d5b6e47
+FM_REV ?= 375e7c3
 FM_DIR := $(BUILD_DIR)/fm-$(FM_REV)-x$(XLEN)c$(RVC)
 REFCPU_LIB ?= $(FM_DIR)/librefcpu.a
 REFCPU_INC ?= $(FM_DIR)/include/api/
@@ -74,6 +75,16 @@ else
         endif
         CXXFLAGS += $(LTO_FLAGS)
     endif
+    # Profile-Guided Optimization: make PGO=gen ... -> run representative workload -> make PGO=use ...
+    PGO_DIR ?= $(BUILD_DIR)/pgo
+    ifeq ($(PGO),gen)
+        CXXFLAGS += -fprofile-generate=$(abspath $(PGO_DIR))
+    else ifeq ($(PGO),use)
+        CXXFLAGS += -fprofile-use=$(abspath $(PGO_DIR)) -Wno-missing-profile
+        ifeq ($(findstring clang,$(CXX)),)
+            CXXFLAGS += -fprofile-correction
+        endif
+    endif
 endif
 
 # Front-end source root
@@ -104,14 +115,7 @@ endif
 # Source Files
 # (Using find to locate all cpp files)
 CXXSRC := $(shell find ./back-end -name "*.cpp") \
-          ./MemSubSystem/MemSubsystem.cpp \
-          ./MemSubSystem/PeripheralAxi.cpp \
-          ./MemSubSystem/RealDcache.cpp \
-          ./MemSubSystem/MSHR.cpp \
-          ./MemSubSystem/WriteBuffer.cpp \
-          ./MemSubSystem/DcacheConfig.cpp \
-          ./MemSubSystem/MemRouteBlock.cpp \
-          ./MemSubSystem/IoBacking.cpp \
+          $(shell find ./MemSubSystem -name "*.cpp") \
           $(shell find $(FRONT_DIR) -name "*.cpp") \
           $(shell find ./bridge -name "*.cpp") \
           $(shell find ./driver -name "*.cpp") \
@@ -123,9 +127,16 @@ CXXSRC := $(shell find ./back-end -name "*.cpp") \
           ./Back2Front.cpp
 
 # DRAMsim3 DRAM timing backend for SimDDR (EXP-006). DRAMsim3 is the pinned git submodule third_party/DRAMsim3
-# (`git submodule update --init third_party/DRAMsim3`); its library is compiled here into build_dramsim3/libdramsim3.a (also used by
-# rtl/tb/soc/build.sh, `gmake dramsim3`).  Core frequency: `gmake CPU_FREQ_MHZ=...`.
-DS3_DIR ?= third_party/DRAMsim3
+# (`git submodule update --init third_party/DRAMsim3`); in git worktrees, fall back to ../trace-model/third_party/DRAMsim3.
+ifeq ($(origin DS3_DIR), undefined)
+  ifneq ($(wildcard third_party/DRAMsim3/src/dramsim3.h),)
+    DS3_DIR := third_party/DRAMsim3
+  else ifneq ($(wildcard ../trace-model/third_party/DRAMsim3/src/dramsim3.h),)
+    DS3_DIR := ../trace-model/third_party/DRAMsim3
+  else
+    DS3_DIR := third_party/DRAMsim3
+  endif
+endif
 ifeq ($(LTO_ENABLED),1)
 DS3_LIB ?= build_dramsim3_lto/libdramsim3.a
 else
@@ -160,7 +171,7 @@ DEPS := $(OBJS:.o=.d)
 # Rules
 # ==========================================
 
-.PHONY: all clean help
+.PHONY: all clean help check check-comb check-env unit-test
 
 all: $(SIM_EXE)
 
@@ -183,6 +194,35 @@ $(BUILD_DIR)/%.o: %.cpp | $(REFCPU_LIB)
 	@echo "Compiling $<"
 	@$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
+# Static & C++ unit checks
+VIPT_OBJS := $(BUILD_DIR)/./MemSubSystem/RealDcache.o \
+             $(BUILD_DIR)/./MemSubSystem/MSHR.o \
+             $(BUILD_DIR)/./MemSubSystem/WriteBuffer.o \
+             $(BUILD_DIR)/./MemSubSystem/DcacheConfig.o \
+             $(BUILD_DIR)/./MemSubSystem/DataPrefetcher.o
+
+$(BUILD_DIR)/unit/vipt_dirty_evict_race_test: tests/vipt_dirty_evict_race_test.cpp $(VIPT_OBJS) | $(REFCPU_LIB)
+	@mkdir -p $(dir $@)
+	@$(CXX) $(CXXFLAGS) -UNDEBUG $(INCLUDES) $< $(VIPT_OBJS) -o $@
+
+$(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test: tests/vipt_ptw_dirty_evict_race_test.cpp $(VIPT_OBJS) $(BUILD_DIR)/./MemSubSystem/MemRouteBlock.o | $(REFCPU_LIB)
+	@mkdir -p $(dir $@)
+	@$(CXX) $(CXXFLAGS) -UNDEBUG $(INCLUDES) $< $(VIPT_OBJS) $(BUILD_DIR)/./MemSubSystem/MemRouteBlock.o -o $@
+
+check-comb:
+	@python3 scripts/comb/comb_graph.py --check
+
+check-env:
+	@python3 scripts/check_env_vars.py
+
+unit-test: $(BUILD_DIR)/unit/vipt_dirty_evict_race_test $(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test
+	@echo "Running vipt_dirty_evict_race_test..."
+	@$(BUILD_DIR)/unit/vipt_dirty_evict_race_test
+	@echo "Running vipt_ptw_dirty_evict_race_test..."
+	@$(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test
+
+check: check-comb check-env unit-test
+
 # Clean
 clean:
 	@echo "Cleaning build artifacts..."
@@ -190,9 +230,15 @@ clean:
 
 help:
 	@echo "Usage:"
-	@echo "  make          - Build the simulator (single configuration: include/config.h)"
-	@echo "  make DEBUG=1  - Build with debug symbols"
-	@echo "  make clean    - Clean build files"
+	@echo "  make              - Build the simulator (single configuration: include/config.h)"
+	@echo "  make LTO=1        - Build with Link-Time Optimization"
+	@echo "  make PGO=gen|use  - Two-phase Profile-Guided Optimization build"
+	@echo "  make DEBUG=1      - Build with debug symbols"
+	@echo "  make check        - Run comb contract check, env-var doc check, and C++ unit tests"
+	@echo "  make check-comb   - Run scripts/comb/comb_graph.py --check"
+	@echo "  make check-env    - Verify active getenv/env_* calls match docs/ENV_VARS.md"
+	@echo "  make unit-test    - Build and run VIPT C++ unit tests"
+	@echo "  make clean        - Clean build files"
 	@echo "  The function model is built automatically (FM_REV=$(FM_REV), same XLEN / RVC) into $(FM_DIR)"
 
 # Include dependencies

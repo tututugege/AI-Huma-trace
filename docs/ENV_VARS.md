@@ -1,6 +1,6 @@
 # trace-model 环境变量
 
-`build/simulator` 运行时读取的环境变量（2026-12-21 对着源码 `rg getenv` 核对，commit `8d9fbae`）。写法：`NAME=值 build/simulator prog.bin`。分三类：常用的运行与 RTL 对照变量（集中在 `include/env.h` 的 `sim_env()`，另有 DRAMsim3 的三个）、设计空间参数（不设 = 默认配置）、调试打印。参考核（function-model）自己的 `REF_*` 变量不在这里，见 function-model 的文档。
+`build/simulator` 运行时读取的环境变量（由 `make check-env` / `scripts/check_env_vars.py` 自动对着源码核对）。写法：`NAME=值 build/simulator prog.bin`。分三类：常用的运行与 RTL 对照变量（集中在 `include/env.h` 的 `sim_env()`，另有 DRAMsim3 的三个）、设计空间参数（不设 = 默认配置）、调试打印。参考核（function-model）自己的 `REF_*` 变量不在这里，见 function-model 的文档。
 
 > **模型的默认配置就是 RTL 配置**：和 RTL 比周期不需要设任何环境变量。下面第二类参数只在 DSE / 预取 / 替换策略研究里用，默认值就是 RTL 配置；改了它们周期就不再对得上 RTL。
 
@@ -14,7 +14,7 @@
 | `PMU_OUT` | `pmu` | PMU 输出文件名前缀 | 同上 |
 | `PMU_INTERVAL` | 0 | 每隔这么多周期记一行时间序列 | 同上 |
 | `PMU_PCPROF` | 开 | 设 `0` 关掉按 PC 的统计 | 同上 |
-| `PF_ENABLE` | 1 | 设 `0` 关掉全部硬件预取器（L1D Timely-Berti、L2 BOP/Bingo 与 L3 Stream；nopf 门禁 / RTL 的 nopf 表用） | `include/env.h` → `MemSubSystem/include/DataPrefetcher.h`、`AxiSubsystem.cpp` |
+| `PF_ENABLE` | 1 | 设 `0` 关掉全部硬件预取器（L1D Timely-Berti、L2 BOP/Bingo 与 L3 Stream；nopf 门禁 / RTL 的 nopf 表用） | `include/env.h` → `MemSubSystem/DataPrefetcher.cpp`、`AxiSubsystem.cpp` |
 | `FPR` | 关 | 设 bin 周期数：打印 BPU 的对齐指纹（`FPR PT/UP bin= n= h=`），`rtl/scripts/align_check.py` 和 RTL 的同名输出比对 | `include/env.h` → `front-end/BPU/fpr.h` |
 | `FPR_DUMP` | 关 | `<from>:<to>`：逐条打印这段周期里的 BPU 事件（`FPRRAW`）；也是 `ISSUE_TRACE` 的周期窗口 | 同上 |
 | `TB_TRACE_COMMIT` | 关 | 每条提交打印 `[COMMIT] cyc pc inst rd v`；`rtl/scripts/first_diff.sh` 用它和 RTL 的 `SOC_TB_COMMIT` 找第一处分歧 | `include/env.h` → `bridge/trace_hook.cpp` |
@@ -28,7 +28,7 @@
 
 | 变量 | 默认 | 作用 | 位置 |
 |---|---|---|---|
-| `PF_KIND` | 4 | L1D 预取器：4 = Timely-Berti 硬件版（默认）；1 = Best-Offset（参数 `PF_BOP_*`）；2 / 3 = Berti 软件模型（3 带 h1）；0 = h1 | `MemSubSystem/include/DataPrefetcher.h` |
+| `PF_KIND` | 4 | L1D 预取器：4 = Timely-Berti 硬件版（默认）；1 = Best-Offset（参数 `PF_BOP_*`）；2 / 3 = Berti 软件模型（3 带 h1）；0 = h1 | `MemSubSystem/DataPrefetcher.cpp` |
 | `PF_BERTI_HWALLOC` | 2 | `PF_KIND=4` 时每次搜索分配的项数（最小 1） | 同上 |
 | `PF_BERTI_DEG` / `_HI` / `_LO` / `_ALLOC` / `_HW` / `_HDEDUP` / `_LATEFIX` / `_FAR` / `_APPEND` / `_RAMP` / `_VA` / `_XLATE` / `_WALK` / `_XPORT` / `_RFILT` | 12 / 65 / 35 / 1 / 64 / 0 / 1 / 0 / 0 / 0 / 0 / 1 / 0 / 0 / 64 | 只对 `PF_KIND=2/3` 的 Berti 软件模型有效（EXP-043 / 048） | 同上 |
 | `PF_BOP_ROUNDS` / `_SCORE_MAX` / `_BAD` / `_DEG` / `_RR_BITS` / `_MAXOFF` / `_NEG` | 100 / 31 / 1 / 1 / 8 / 63 / 0 | `PF_KIND=1` 的 Best-Offset 参数 | `MemSubSystem/include/Bop.h` |
@@ -41,22 +41,19 @@
 
 | 变量 | 作用 | 位置 |
 |---|---|---|
-| `PF_STATS` | 结束时打印预取器（Berti）统计 | `MemSubSystem/include/DataPrefetcher.h` |
+| `PF_STATS` | 结束时打印预取器（Berti）统计 | `MemSubSystem/DataPrefetcher.cpp` |
 | `VIPT_DATA_CHECK` | 设 `1` 开启 VIPT 数据一致性检查器，退出时打印汇总 | `MemSubSystem/include/ViptDataChecker.h` |
 | `VIPT_STATS` | 退出时打印 `[VIPT-ROUTE]` 与 `[VIPT-DCACHE]` 统计 | `MemSubSystem/MemRouteBlock.cpp`、`RealDcache.cpp` |
-| `ROBTR=<lo>:<hi>` | 打印这段周期里 ROB 提交/flush 与 LSU 翻译的事件 | `back-end/Rob.cpp`、`back-end/Lsu/LsuPipeTranslate.cpp` |
+| `ROBTR` | `<lo>:<hi>`：打印这段周期里 ROB 提交/flush 与 LSU 翻译的事件 | `include/trace_win.h` → `back-end/Rob.cpp`、`back-end/Lsu/LsuPipeTranslate.cpp` |
 | `ISSUE_TRACE` | 在 `FPR_DUMP` 窗口里打印每次发射和唤醒 | `back-end/Isu.cpp` |
 | `MSD_TRACE` / `MSD_NOPREV` / `MSD_DBG_PC` | 访存推测值通路（MsData）调试 | `back-end/include/MsData.h`、`Exu/include/Fu.h`、`Rob.cpp`、`Lsu/LsuPipeWriteback.cpp` |
 | `PARK_TRACE` | LSU 停放 / 重放调试 | `back-end/Lsu/LsuPipeRequests.cpp`、`LsuPipeWriteback.cpp` |
 | `BRIDGE_CHECK` / `BRIDGE_TRACE` / `REWIND_TRACE` / `IRQ_TRACE` | trace bridge 自检与打印 | `bridge/TraceBridge.cpp`（`REWIND_TRACE` 也在 `back-end/Rob.cpp`） |
 | `FMC_REG` | 打印参考核某个寄存器的提交值 | `bridge/trace_hook.cpp` |
 
-## 已停用（未链接的旧 `AXI_LLC.cpp` 遗留变量）
+## 已删除（2026-12-01，EXP-076 三级全真 1RW Cache 层次 + L1D 8-bank 1RW + SWB；遗留 `AXI_LLC.cpp` / `AXI_Interconnect.cpp` 已清理删除）
 
-EXP-076 起 `Makefile` 仅编译 `AXI_L2.cpp` 与 `AXI_L3.cpp`，**不再编译** `axi-interconnect-kit/axi_interconnect/AXI_LLC.cpp` 与 `AXI_Interconnect.cpp`。以下变量仍残留在该遗留源文件中，但在当前 `build/simulator` 里**不再生效**（已停用）：
-- `LLC_BOP`（及其 7 个 `LLC_BOP_*` 参数）、`LLC_BINGO`、`LLC_BOP_RES`、`LLC_BOP_INF`、`LLC_PF_LOW`、`LLC_REPL`。
-
-## 已删除（2026-12-01，EXP-076 三级全真 1RW Cache 层次 + L1D 8-bank 1RW + SWB）
+- 原 2 层 `AXI_LLC.cpp` 变量（源码已彻底移除）：`LLC_BOP`（及其 7 个 `LLC_BOP_*` 参数）、`LLC_BINGO`、`LLC_BOP_RES`、`LLC_BOP_INF`、`LLC_PF_LOW`、`LLC_REPL`。
 
 EXP-076 开发与 386 点 DSE 期间加的全部存储层次与 L1D 实验开关，已固化为默认配置（与 RTL 逐拍一致）并删除非默认分支：
 - `CACHE_HIER`（固定三级：1 MiB 4-bank 1RW 私有 L2 + 16 MiB 4-slice 1RW SRRIP NINE 共享 L3）、`PTW_L2`（固定开：L1D 仅查找探测 + 缺失经 `MASTER_PTW_R=2` 直连 L2）。

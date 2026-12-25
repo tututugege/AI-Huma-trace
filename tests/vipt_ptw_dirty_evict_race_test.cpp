@@ -251,13 +251,15 @@ struct RouteHarness {
         wb.comb_dcache_to_axi();
         mshr.comb_dcache_to_axi();
 
-        // Capture PTW / ICache outputs
+        // Capture PTW / ICache outputs (ptw_events is 1-cycle FF-registered after ptw_axi_r handshake)
+        if (!ptw_r_q.empty() && ptw_axi_r.resp.valid && ptw_axi_r.resp.ready) {
+            ptw_last_l2_word_ = ptw_r_q.front().l2_word;
+        }
         if (ptw_events.valid) {
             ptw_event_seen = true;
             ptw_event_cyc = cyc;
-            if (!ptw_r_q.empty() && ptw_axi_r.resp.valid && ptw_axi_r.resp.ready) {
-                ptw_delivered_l2_word = ptw_r_q.front().l2_word;
-            }
+            ptw_delivered_l2_word = ptw_events.data;
+            assert(ptw_last_l2_word_ == ptw_events.data && "L2 mock word and MemRouteBlock ptw_events.data diverged!");
         }
         if (ic_resp.resp_valid && ic_resp.resp_l2_stale) {
             ic_stale_seen = true;
@@ -337,14 +339,20 @@ struct RouteHarness {
     // Write a 64-bit dirty value into (pa, vcolor) via store port 0 until HIT
     void store_dirty(uint32_t pa, uint8_t vcolor, uint64_t val, uint32_t req_id) {
         l1_shadow_word[pa & ~63u] = val;
+        uint8_t line_buf[64] = {};
+        const uint32_t off = pa & 56u;
+        std::memcpy(line_buf + off, &val, sizeof(val));
+        const uint8_t wmask = static_cast<uint8_t>(1u << (off >> 3));
+        const uint64_t bmask = 0xFFull << off;
         for (int t = 0; t < 80; ++t) {
             DCacheReqPorts r; r.clear();
             r.store_ports[0].valid = true;
-            r.store_ports[0].addr = pa;
+            r.store_ports[0].addr = pa & ~63u;
             r.store_ports[0].vcolor = vcolor;
-            r.store_ports[0].strb = 0xFF;
+            r.store_ports[0].wmask = wmask;
             r.store_ports[0].req_id = req_id;
-            r.store_ports[0].dbg_data = val;
+            r.store_ports[0].dbg_bmask = bmask;
+            r.store_ports[0].dbg_data = line_buf;
             tick(r, PtwReq{}, ICacheMemPortReq{});
             tick_idle(1);
             if (lsu_resp.resp_ports.store_resps[0].valid &&
@@ -384,6 +392,7 @@ private:
     uint8_t prev_ptw_ar_id_ = 0;
     bool prev_wb_aw_acc_ = false;
     uint8_t prev_wb_aw_id_ = 0;
+    uint64_t ptw_last_l2_word_ = 0;
 };
 
 // Setup helper: place dirty target line at color=3 (PA[13:12]=0 -> PTW/ICache scans c0->c1->c2->c3!)

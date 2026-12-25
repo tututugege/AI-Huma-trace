@@ -55,7 +55,7 @@ ISA：`rv64gc`（`XLEN=64`、`FP=1`、`RVC=1` 默认开启，与 RTL 一致）�
 | [docs/STYLE.md](docs/STYLE.md) | 代码风格的完整规则 |
 | [docs/ENV_VARS.md](docs/ENV_VARS.md) | 运行期环境变量及默认值：运行与 RTL 对照、设计空间参数、调试打印三类（默认配置 = RTL 配置，与 RTL 比周期不需要任何环境变量） |
 | [docs/archive/LSU_PIPE.md](docs/archive/LSU_PIPE.md), [docs/archive/LSU_PIPE_IPC.md](docs/archive/LSU_PIPE_IPC.md) | 分级 LSU 的早期规格与 IPC 研究（历史，已归档；现状以代码和 `rtl/docs/modules/lsu.md` 为准） |
-| [front-end/](front-end/), [axi-interconnect-kit/](axi-interconnect-kit/) | 前端历史编码规范，vendored 的 AXI/L2/L3/DDR kit（现行编译 `AXI_L2.cpp`/`AXI_L3.cpp`） |
+| [axi-interconnect-kit/README.md](axi-interconnect-kit/README.md) | vendored 的二级/三级 Cache（`AXI_L2`/`AXI_L3`）与 DDR/MMIO 外设子系统说明 |
 
 ## 构建
 
@@ -68,15 +68,16 @@ rv64(main 上唯一的配置;rv32 在分支 `rv32-legacy`):
 ```bash
 make -j4 LDFLAGS="-lz"                                # build/simulator（macOS 可用 gmake）；第一次会先构建 function-model(见下)
 make LTO=1 -j4 LDFLAGS="-lz"                          # 开启 ThinLTO / LTO auto（集群 SPEC06 发布构建推荐，约 +6% 提速）
+make check                                            # 跑 comb 契约检查、环境变量文档校验与 VIPT C++ 单测
 ```
 
-function-model(`librefcpu`)由 Makefile 自己构建:取 `../function-model` 仓库里固定的版本 `FM_REV`(当前 `d5b6e47`, `git archive`,与那个 checkout
+function-model(`librefcpu`)由 Makefile 自己构建:取 `../function-model` 仓库里固定的版本 `FM_REV`(当前 `375e7c3`, `git archive`,与那个 checkout
 当前在哪个分支无关),用本次构建相同的 `XLEN` / `RVC`(FP=1)编进 `$(BUILD_DIR)/fm-<rev>-x<XLEN>c<RVC>/`。所以不会再链到一份旧的、
 配置不同的共享库(2026-11-19 之前常见的错误:门禁大面积失败或周期悄悄不对)。模型需要更新的 function-model 时,有意识地改 `FM_REV`
 (rtl 的 `scripts/env.sh` 里同名变量一起改)。`REFCPU_LIB` / `REFCPU_INC` 仍可显式指定(服务器上的静态构建),这时由使用者保证配置一致。
 
 改过编译选项后用干净的 `BUILD_DIR`。配置宏(`CFG_*`,见 `include/config.h`)用
-`make EXTRA_CXXFLAGS="-DCFG_...=..." BUILD_DIR=build_x` 覆盖。核频:`make CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。其它 Makefile 变量:`DEBUG=1`(调试构建)、`LTO=1`(链接时优化)、`FM_GIT` / `FM_REV`(function-model 的来源与固定版本)、`SOFTFLOAT_LIB`、`DS3_DIR` / `DS3_LIB`(用别处构建好的 DRAMsim3)。
+`make EXTRA_CXXFLAGS="-DCFG_...=..." BUILD_DIR=build_x` 覆盖。核频:`make CPU_FREQ_MHZ=...`(默认 2000,只在编译期)。其它 Makefile 变量:`ARCH_FLAGS`(默认 `-march=native -mtune=native`,集群可移植构建设为 `-march=x86-64-v3 -mtune=generic`)、`DEBUG=1`(调试构建)、`LTO=1`(链接时优化)、`PGO=gen|use`(两阶段 PGO 构建)、`FM_GIT` / `FM_REV`(function-model 的来源与固定版本)、`SOFTFLOAT_LIB`、`DS3_DIR` / `DS3_LIB`(worktree 默认自动回退至 `../trace-model/third_party/DRAMsim3`)。
 
 ## 运行
 
@@ -98,7 +99,7 @@ bash scripts/run_gate.sh build/simulator results/gate  # 并行;通过 = 周期�
 
 `scripts/run_gate.sh` 接受模拟器、输出目录和可选的任务数(默认 8;本地最多用 4),任何失败都以非零退出;`BASELINE=<csv>` 选择另一个基线。`scripts/run_gate_on.sh <sim> <out> . [jobs]` 只检查 difftest Success(用于改变时序的配置),`scripts/gate.sh` 把一组二进制的结果跑进 csv,`scripts/compare.sh` 比较两个结果目录。关预取门禁:`PF_ENABLE=0 BASELINE=results/baseline/baseline_nopf.csv bash scripts/run_gate.sh build/simulator results/gate_nopf`。
 有意的配置变更合入 main 时重写基线:`scripts/write_baseline.sh <sim> <新目录> results/baseline/baseline.csv`(关预取版前面加 `PF_ENABLE=0`),C 基线用 `run_gate_c.sh` 加 `WRITE=<csv>`。
-细节(大程序周期数、小 LLC 检查):
+细节(大程序周期数、C++ 单测):
 [docs/PROJECT.md](docs/PROJECT.md)。
 
 ### C 扩展(`RVC=1`,EXP-038)
