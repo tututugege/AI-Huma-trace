@@ -109,4 +109,4 @@ python3 scripts/comb/gen_top_order.py --write  # 写回 SimCpu.cpp / front_top.c
 
 ## 相关文档
 
-* 历史过程记录（[archive/FRONT_MODULES.md](archive/FRONT_MODULES.md) 及已入 git 历史的 `UNIFIED_MODULES.md`、`NEXT_STATE.md`、`MODULE_CLEANUP.md`、`MODULE_CONTRACT.md`、`REG_WIRE.md`）仅作备查，不再维护。
+* 历史过程记录（已入 git 历史的 `FRONT_MODULES.md`、 `UNIFIED_MODULES.md`、`NEXT_STATE.md`、`MODULE_CLEANUP.md`、`MODULE_CONTRACT.md`、`REG_WIRE.md`）仅作备查，不再维护。

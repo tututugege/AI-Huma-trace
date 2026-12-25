@@ -54,7 +54,6 @@ ISA：`rv64gc`（`XLEN=64`、`FP=1`、`RVC=1` 默认开启，与 RTL 一致）�
 | [docs/SCHEDULING.md](docs/SCHEDULING.md) | 一拍的调度：模块契约、自动生成的 `SimCpu::cycle()`、改了模块之后怎么做、工具看不见的共享状态 |
 | [docs/STYLE.md](docs/STYLE.md) | 代码风格的完整规则 |
 | [docs/ENV_VARS.md](docs/ENV_VARS.md) | 运行期环境变量及默认值：运行与 RTL 对照、设计空间参数、调试打印三类（默认配置 = RTL 配置，与 RTL 比周期不需要任何环境变量） |
-| [docs/archive/LSU_PIPE.md](docs/archive/LSU_PIPE.md), [docs/archive/LSU_PIPE_IPC.md](docs/archive/LSU_PIPE_IPC.md) | 分级 LSU 的早期规格与 IPC 研究（历史，已归档；现状以代码和 `rtl/docs/modules/lsu.md` 为准） |
 | [axi-interconnect-kit/README.md](axi-interconnect-kit/README.md) | vendored 的二级/三级 Cache（`AXI_L2`/`AXI_L3`）与 DDR/MMIO 外设子系统说明 |
 
 ## 构建
