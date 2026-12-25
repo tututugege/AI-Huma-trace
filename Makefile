@@ -213,19 +213,25 @@ $(BUILD_DIR)/unit/perf_primitives_test: tests/perf_primitives_test.cpp include/s
 	@mkdir -p $(dir $@)
 	@$(CXX) $(CXXFLAGS) -UNDEBUG -Iinclude $< -o $@
 
+$(BUILD_DIR)/unit/stq_cam_equiv_test: tests/stq_cam_equiv_test.cpp back-end/Lsu/LsuPipeInternal.h back-end/Lsu/include/RealLsuPipe.h include/simd_ops.h include/DirtyArray.h | $(REFCPU_LIB)
+	@mkdir -p $(dir $@)
+	@$(CXX) $(CXXFLAGS) -UNDEBUG $(INCLUDES) -I./back-end/Lsu $< -o $@
+
 check-comb:
 	@python3 scripts/comb/comb_graph.py --check
 
 check-env:
 	@python3 scripts/check_env_vars.py
 
-unit-test: $(BUILD_DIR)/unit/vipt_dirty_evict_race_test $(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test $(BUILD_DIR)/unit/perf_primitives_test
+unit-test: $(BUILD_DIR)/unit/vipt_dirty_evict_race_test $(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test $(BUILD_DIR)/unit/perf_primitives_test $(BUILD_DIR)/unit/stq_cam_equiv_test
 	@echo "Running vipt_dirty_evict_race_test..."
 	@$(BUILD_DIR)/unit/vipt_dirty_evict_race_test
 	@echo "Running vipt_ptw_dirty_evict_race_test..."
 	@$(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test
 	@echo "Running perf_primitives_test..."
 	@$(BUILD_DIR)/unit/perf_primitives_test
+	@echo "Running stq_cam_equiv_test..."
+	@$(BUILD_DIR)/unit/stq_cam_equiv_test
 
 check: check-comb check-env unit-test
 

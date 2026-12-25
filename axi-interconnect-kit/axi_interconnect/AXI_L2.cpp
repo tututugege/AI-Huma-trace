@@ -38,6 +38,11 @@ inline sim_ddr::axi_strb_t pack_strb_32(uint32_t mask) {
 // ============================================================================
 
 void AXI_L2::Bank::reset(uint32_t bank_id, const AXI_L2Config &cfg) {
+  if (cfg.mshr_per_bank > 64 || cfg.vqd_per_bank > 64) {
+    std::fprintf(stderr, "AXI_L2::Bank::reset: mshr_per_bank (%u) and vqd_per_bank (%u) must be <= 64 (64-bit bitmask)\n",
+                 cfg.mshr_per_bank, cfg.vqd_per_bank);
+    std::abort();
+  }
   id = bank_id;
   sets = cfg.sets_per_bank();
   ways = cfg.ways;

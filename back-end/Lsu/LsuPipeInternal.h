@@ -124,6 +124,59 @@ inline CamRes stq_cam(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &stq, st
   return r;
 }
 
+// Update one slot's unclipped SoA shadow masks/arrays from its committed next PStq entry.
+// Shared by RealLsu::seq() and tests/stq_cam_equiv_test.cpp so equivalence tests cover production SoA maintenance.
+inline void stq_soa_update_slot(StqCamSoa &soa, size_t i, const PStq &ns) {
+  const uint64_t bit = 1ULL << i;
+  const uint64_t nbit = ~bit;
+  soa.raw_va_only &= nbit;
+  soa.raw_pa &= nbit;
+  soa.raw_pa_wrap &= nbit;
+  soa.raw_unk &= nbit;
+  soa.raw_ss_v &= nbit;
+  soa.raw_trp &= nbit;
+  soa.raw_all_va &= nbit;
+  if (ns.trp) soa.raw_trp |= bit;
+  if (!ns.suppress) {
+    if (!ns.va_v) {
+      soa.raw_unk |= bit;
+      if (ns.ss_v) {
+        soa.raw_ss_v |= bit;
+        soa.ssid[i] = static_cast<uint8_t>(ns.ssid);
+      }
+    } else {
+      soa.raw_all_va |= bit;
+      soa.va_bidx[i] = static_cast<uint8_t>((uint32_t(ns.vaddr) >> 3) & 0xFFu);
+      if (ns.pa_v) {
+        const uint32_t sw = ld_width(ns.func3);
+        if (ns.paddr <= 0xFFFFFFFFu - sw) {
+          soa.raw_pa |= bit;
+          soa.pa_lo_b[i] = ns.paddr ^ 0x80000000u;
+          soa.pa_hi_b[i] = (ns.paddr + sw) ^ 0x80000000u;
+        } else {
+          soa.raw_pa_wrap |= bit;
+        }
+      } else {
+        const uint32_t sw = ld_width(ns.func3);
+        const uint16_t v0 = static_cast<uint16_t>(ns.vaddr & 0xFFFu);
+        soa.raw_va_only |= bit;
+        soa.va_lo[i] = v0;
+        soa.va_hi[i] = static_cast<uint16_t>(v0 + sw);
+      }
+    }
+  }
+}
+
+inline void stq_soa_refresh_masks(StqCamSoa &soa, uint64_t new_stq_live) {
+  soa.live_mask = new_stq_live;
+  soa.va_only_mask = soa.raw_va_only & new_stq_live;
+  soa.pa_mask = soa.raw_pa & new_stq_live;
+  soa.pa_wrap_mask = soa.raw_pa_wrap & new_stq_live;
+  soa.unk_mask = soa.raw_unk & new_stq_live;
+  soa.ss_v_mask = soa.raw_ss_v & new_stq_live;
+  soa.trp_mask = soa.raw_trp & new_stq_live;
+}
+
 // Branchless AVX2/NEON SoA STQ CAM (exact equivalent of stq_cam(pcur, pq.stq, 0, l, true, spec_ok)).
 inline CamRes stq_cam_simd(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &stq, const StqCamSoa &soa, const PLdq &l, bool spec_ok) {
   CamRes r;

@@ -52,46 +52,7 @@ void RealLsu::seq_pipe() {
 
   const uint64_t old_stq_live = stq_ring_mask(c.stq_head, c.stq_count);
   const uint64_t new_stq_live = stq_ring_mask(n.stq_head, n.stq_count);
-  pq_.stq.seq_with([&](size_t i, const PStq &, const PStq &ns) {
-    const uint64_t bit = 1ULL << i;
-    const uint64_t nbit = ~bit;
-    stq_soa_.raw_va_only &= nbit;
-    stq_soa_.raw_pa &= nbit;
-    stq_soa_.raw_pa_wrap &= nbit;
-    stq_soa_.raw_unk &= nbit;
-    stq_soa_.raw_ss_v &= nbit;
-    stq_soa_.raw_trp &= nbit;
-    stq_soa_.raw_all_va &= nbit;
-    if (ns.trp) stq_soa_.raw_trp |= bit;
-    if (!ns.suppress) {
-      if (!ns.va_v) {
-        stq_soa_.raw_unk |= bit;
-        if (ns.ss_v) {
-          stq_soa_.raw_ss_v |= bit;
-          stq_soa_.ssid[i] = static_cast<uint8_t>(ns.ssid);
-        }
-      } else {
-        stq_soa_.raw_all_va |= bit;
-        stq_soa_.va_bidx[i] = static_cast<uint8_t>((uint32_t(ns.vaddr) >> 3) & 0xFFu);
-        if (ns.pa_v) {
-          const uint32_t sw = ld_width(ns.func3);
-          if (ns.paddr <= 0xFFFFFFFFu - sw) {
-            stq_soa_.raw_pa |= bit;
-            stq_soa_.pa_lo_b[i] = ns.paddr ^ 0x80000000u;
-            stq_soa_.pa_hi_b[i] = (ns.paddr + sw) ^ 0x80000000u;
-          } else {
-            stq_soa_.raw_pa_wrap |= bit;
-          }
-        } else {
-          const uint32_t sw = ld_width(ns.func3);
-          const uint16_t v0 = static_cast<uint16_t>(ns.vaddr & 0xFFFu);
-          stq_soa_.raw_va_only |= bit;
-          stq_soa_.va_lo[i] = v0;
-          stq_soa_.va_hi[i] = static_cast<uint16_t>(v0 + sw);
-        }
-      }
-    }
-  });
+  pq_.stq.seq_with([&](size_t i, const PStq &, const PStq &ns) { stq_soa_update_slot(stq_soa_, i, ns); });
 #ifdef LSU_SEQ_POISON
   for (int i = 0; i < STQ_SIZE; i++) {
     if (!((new_stq_live >> i) & 1ULL)) {
@@ -100,13 +61,7 @@ void RealLsu::seq_pipe() {
     }
   }
 #endif
-  stq_soa_.live_mask = new_stq_live;
-  stq_soa_.va_only_mask = stq_soa_.raw_va_only & new_stq_live;
-  stq_soa_.pa_mask = stq_soa_.raw_pa & new_stq_live;
-  stq_soa_.pa_wrap_mask = stq_soa_.raw_pa_wrap & new_stq_live;
-  stq_soa_.unk_mask = stq_soa_.raw_unk & new_stq_live;
-  stq_soa_.ss_v_mask = stq_soa_.raw_ss_v & new_stq_live;
-  stq_soa_.trp_mask = stq_soa_.raw_trp & new_stq_live;
+  stq_soa_refresh_masks(stq_soa_, new_stq_live);
 
   // Update 256-bit registered STQ word bloom filter from cycle-start live STQ entries + accepted STAs (vaddr[10:3])
   pnxt.stq_bloom[0] = pnxt.stq_bloom[1] = pnxt.stq_bloom[2] = pnxt.stq_bloom[3] = 0;
