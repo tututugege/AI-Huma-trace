@@ -23,14 +23,14 @@ fib.bin,0,0,1514
 goldbach.bin,0,0,2682
 if-else.bin,0,0,1520
 illegal-instruction-trap.bin,0,0,1522
-interrupt-vectored.bin,0,0,3653
+interrupt-vectored.bin,0,0,3650
 itt-dispatch.bin,0,0,134192
 leap-year.bin,0,0,1932
 load-store-aligned.bin,0,0,1876
 matrix-mul.bin,0,0,2953
 max.bin,0,0,1970
 memory-boundary.bin,0,0,1684
-memory-stress-small.bin,0,0,242370
+memory-stress-small.bin,0,0,242368
 mersenne.bin,0,0,1964
 min3.bin,0,0,2356
 mov-c.bin,0,0,1356
@@ -40,7 +40,7 @@ pascal.bin,0,0,2318
 pf-stress.bin,0,0,397968
 prime.bin,0,0,8148
 quick-sort.bin,0,0,4337
-recursion.bin,0,0,3221
+recursion.bin,0,0,3446
 select-sort.bin,0,0,4973
 shift.bin,0,0,1804
 shuixianhua.bin,0,0,4228
@@ -48,7 +48,7 @@ software-interrupt-vectored.bin,0,0,2241
 stlf-overlap-boundary.bin,0,0,1412
 sub-longlong.bin,0,0,1529
 sum.bin,0,0,1971
-supervisor-external-interrupt-vectored.bin,0,0,2073
+supervisor-external-interrupt-vectored.bin,0,0,2078
 supervisor-illegal-delegation.bin,0,0,1828
 supervisor-trap-delegation.bin,0,0,2109
 switch.bin,0,0,1319

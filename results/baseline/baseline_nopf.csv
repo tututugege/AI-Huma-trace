@@ -1,5 +1,5 @@
 test,status,wall_s,cycles
-add.bin,0,0,1925
+add.bin,0,0,1924
 add-longlong.bin,0,0,1895
 atomic-boundary.bin,0,0,2275
 bit.bin,0,0,1864
@@ -23,7 +23,7 @@ fib.bin,0,0,1721
 goldbach.bin,0,0,2764
 if-else.bin,0,0,1632
 illegal-instruction-trap.bin,0,0,1628
-interrupt-vectored.bin,0,0,3867
+interrupt-vectored.bin,0,0,3870
 itt-dispatch.bin,0,0,134490
 leap-year.bin,0,0,2347
 load-store-aligned.bin,0,0,2191
@@ -48,14 +48,14 @@ software-interrupt-vectored.bin,0,0,2497
 stlf-overlap-boundary.bin,0,0,1515
 sub-longlong.bin,0,0,1895
 sum.bin,0,0,1971
-supervisor-external-interrupt-vectored.bin,0,0,2417
+supervisor-external-interrupt-vectored.bin,0,0,2422
 supervisor-illegal-delegation.bin,0,0,2100
 supervisor-trap-delegation.bin,0,0,2310
 switch.bin,0,0,1426
 test.bin,0,0,2112
 timer-interrupt-mask.bin,0,0,4814
 timer-mmio.bin,0,0,254369
-to-lower-case.bin,0,0,1753
+to-lower-case.bin,0,0,1751
 trap-boundary.bin,0,0,2348
 trap-precise-store.bin,0,0,1874
 unalign.bin,0,0,1527
