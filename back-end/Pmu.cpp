@@ -187,6 +187,10 @@ void Pmu::report(uint64_t instructions) {
   std::printf("prefetch: issued %llu useful %llu late %llu (accuracy %.1f%%)\n", (unsigned long long)total[PMU_PF_ISSUED],
               (unsigned long long)total[PMU_PF_USEFUL], (unsigned long long)total[PMU_PF_LATE],
               T(PMU_PF_ISSUED) ? 100.0 * T(PMU_PF_USEFUL) / T(PMU_PF_ISSUED) : 0.0);
+  std::printf("MDP: violations %llu (%.3f MPKI)  wait_cycles %llu (%.3f ld/cyc)  false_waits %llu (%.3f MPKI)\n",
+              (unsigned long long)total[PMU_MDP_VIOLATION], T(PMU_MDP_VIOLATION) / ki,
+              (unsigned long long)total[PMU_MDP_WAIT_CYCLES], T(PMU_MDP_WAIT_CYCLES) / cyc,
+              (unsigned long long)total[PMU_MDP_FALSE_WAIT], T(PMU_MDP_FALSE_WAIT) / ki);
   std::printf("[PF-PROBE] queue: pushed %llu dup %llu full %llu | probe: alloc %llu present %llu in-mshr %llu no-mshr %llu\n",
               (unsigned long long)g_pf_stats.q_push, (unsigned long long)g_pf_stats.q_dup, (unsigned long long)g_pf_stats.q_full,
               (unsigned long long)g_pf_stats.pr_alloc, (unsigned long long)g_pf_stats.pr_present, (unsigned long long)g_pf_stats.pr_inflight,

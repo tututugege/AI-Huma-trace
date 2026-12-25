@@ -50,6 +50,8 @@ struct PmuBackSignals {
   bool ren_no_preg = false, ren_rob_full = false, idu_no_brtag = false;
   // issue grants refused after select (EXP-046), indexed by GateRefuse - 1: FU, WB, FPWB, AGU; written by Isu::issue every cycle
   uint8_t iss_ref[4] = {}, iss_lost[4] = {};
+  // memory-dependence prediction (Store Sets / MDP) per-cycle diagnostics; written by RealLsu every cycle
+  uint8_t mdp_wait_cycles = 0, mdp_false_wait = 0;
 };
 inline PmuBackSignals g_pmu_back;
 

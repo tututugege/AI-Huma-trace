@@ -113,6 +113,7 @@ void RealLsu::l2_decide() {
     const uint32_t rank = stq_rank(j, pcur.stq_head);
     const Conf cf = stlf_confirm(er, s, rank < pcur.stq_count);
     if (pq_.ldq.q(sb.ldq).mdp_blk && cf != CF_NOADDR) {
+      if (cf == CF_REPLAY) g_pmu_back.mdp_false_wait++;
       mdp_.set_fb(sb.ldq, cf != CF_REPLAY);
       pq_.ldq.w(sb.ldq).mdp_blk = 0;
     }

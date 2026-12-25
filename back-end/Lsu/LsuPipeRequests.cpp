@@ -535,6 +535,7 @@ void RealLsu::wake_loads() {
         const Conf c = stlf_confirm(er, s, alive_b && !(pw.ev_ret & b));  // B
         PLdq &e = pq_.ldq.w(i);
         if (e.mdp_blk && c != CF_NOADDR) {
+          if (c == CF_REPLAY) g_pmu_back.mdp_false_wait++;
           if (ev_sta & b) mdp_.set_fb(i, c != CF_REPLAY);
           e.mdp_blk = 0;
         }
@@ -547,7 +548,11 @@ void RealLsu::wake_loads() {
         }
       } else if (!alive_b || pq_.stq.q(er.blk_idx).pa_v) {
         PLdq &e = pq_.ldq.w(i);
-        e.mdp_blk = 0;
+        if (er.mdp_blk) {
+          const Conf c = stlf_confirm(er, pq_.stq.q(er.blk_idx), alive_b);
+          if (c == CF_REPLAY) g_pmu_back.mdp_false_wait++;
+          e.mdp_blk = 0;
+        }
         e.st = L_RDY;
       }
       break;

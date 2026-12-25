@@ -5,6 +5,15 @@
 void RealLsu::cal() {
   const lp::LsuPipeState &pcur = pcur_;
   pw = {};
+  g_pmu_back.mdp_false_wait = 0;
+  g_pmu_back.mdp_wait_cycles = 0;
+  if (ctx->perf.pmu.enabled) {
+    uint8_t mw = 0;
+    for (uint32_t m = pcur.ldq_mask; m; m &= m - 1) {
+      if (pcur.ldq[__builtin_ctz(m)].mdp_blk) mw++;
+    }
+    g_pmu_back.mdp_wait_cycles = mw;
+  }
   mdp_.apply_pending();
   {  // single-port registered Store Set update (priority: violation train > confidence feedback); dead entries dropped
     static_assert(LSU_RQ_SIZE <= 64 && LSU_RAWQ_SIZE <= 64, "mdp bitmasks require <= 64 entries");

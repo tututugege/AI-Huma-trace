@@ -5,6 +5,7 @@
 #include <type_traits>
 #include "env.h"
 #include "BackPorts.h"
+#include "Pmu.h"
 #include "RealLsu.h"
 #include "DcacheConfig.h"
 #include "MemUtils.h"

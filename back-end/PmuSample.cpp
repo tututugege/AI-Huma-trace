@@ -153,7 +153,8 @@ void BackTop::pmu_sample() {
 
   // ---- control flow / recovery ----
   if (idu->out.dec_bcast.mispred) p.add(PMU_BR_MISPRED);
-  if (rob->out.rob_bcast.flush) p.add(rob->out.rob_bcast.exception ? PMU_FLUSH_EXCEPTION : PMU_FLUSH_OTHER);
+  if (rob->out.rob_bcast.flush)
+    p.add((rob->out.rob_bcast.exception || ctx->exit_reason == ExitReason::EBREAK) ? PMU_FLUSH_EXCEPTION : PMU_FLUSH_OTHER);
   if (p.recovering) p.add(PMU_CYC_RECOVERING);
   // recovery state for the next cycle: a redirect starts it, the first valid instruction in the dispatch stage ends it
   bool any_valid = false;
@@ -189,6 +190,9 @@ void BackTop::pmu_sample() {
   const unsigned outstanding = static_cast<unsigned>(lsu->out.lsu2rob.tma.miss_mask.count());
   p.add(PMU_DC_LD_MISS_OUT, outstanding);
   if (outstanding) p.add(PMU_CYC_LD_MISS_OUT);
+  if (rob->out.rob_bcast.flush && rob->out.rob_bcast.flush_self) p.add(PMU_MDP_VIOLATION);
+  if (g_pmu_back.mdp_wait_cycles) p.add(PMU_MDP_WAIT_CYCLES, g_pmu_back.mdp_wait_cycles);
+  if (g_pmu_back.mdp_false_wait) p.add(PMU_MDP_FALSE_WAIT, g_pmu_back.mdp_false_wait);
 
   // ---- occupancy ----
   const int ldq_occ = g_dse.ldq - static_cast<int>(lsu->out.lsu2dis.ldq_free), stq_occ = g_dse.stq - static_cast<int>(lsu->out.lsu2dis.stq_free);
