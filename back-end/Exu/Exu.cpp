@@ -73,6 +73,8 @@ void Exu::begin_cycle() {
   out.exe2iss.inflight_loads = 0;
   out.exe2iss.rf_cancel_mask = 0;
   for (auto &w : wb_exu_cur_) w = {};
+  for (auto &w : wb_fp_exu_cur_) w = {};
+  fdiv_byp_cur_ = {};
   for (int i = 0; i < LSU_AGU_COUNT; i++) out.exe2lsu.agu_req[i].valid = out.exe2lsu.agu_req[i].raw = false;
   for (int i = 0; i < LSU_SDU_COUNT; i++) out.exe2lsu.sdu_req[i].valid = false;
   out.exu2id.mispred = false;
@@ -197,6 +199,109 @@ void Exu::ready() {
         rf_cn |= (1u << reqs[r].owner_port);
       }
     }
+
+    // EXP-121 flagship: 2-Bank x 4R/bank FP PRF bank arbitration (10R: dead Port 15 fsrc3 pruned; zero collector
+    // since K=4 >= 3). Cycle-equivalent to ISS pre-arbitration registered into iss_rr_reg:
+    //   - Fixed static priority: FP0 (src1,src2,src3) > FP1 (src1,src2,src3) > FP2 (src1,src2) > STD0 (src2) > STD1 (src2)
+    //   - Bypass-before-bank-arb: WB-stage (wb_fp_pipe_q) + L1-LSU live bypass (src_byp[4:2]) + FDIV live bypass
+    //   - Same-uop dedup only (7 comparators total: 3 in FP0, 3 in FP1, 1 in FP2; zero cross-uop CAM)
+    {
+      struct FpRfReq {
+        bool need_rf;
+        int owner_port;
+        int uop_grp;    // 0:FP0, 1:FP1, 2:FP2, 3:STD0, 4:STD1
+        uint16_t preg;  // 0..FPRF_NUM-1 (offset from FP_TAG_BASE)
+      };
+      static constexpr int N_FP_RD = 10;
+      static_assert(GLOBAL_IQ_CONFIG[IQ_FP].port_num == 3 && LSU_SDU_COUNT == 2 &&
+                    IQ_FP_PORT_BASE == 13 && IQ_STD_PORT_BASE == 11,
+                    "FP PRF 10R bank arb requestor map expects 3 FP (FP2 has no fsrc3) + 2 STD ports");
+      Assert(!(q_.rr_q.iss_entry[IQ_FP_PORT_BASE + 2].valid && q_.rr_q.iss_entry[IQ_FP_PORT_BASE + 2].uop->src3_en) &&
+             "Port 15 (FP2 = FDIV|FMISC) must never read fsrc3");
+      static constexpr int kFprfWords = (FPRF_NUM + 63) / 64;
+      uint64_t fp_wb_mask[kFprfWords] = {};
+      for (int l = 0; l < FP_WB_LANES; l++) {
+        if (q_.wb_fp_pipe_q[l].wen && q_.wb_fp_pipe_q[l].preg >= FP_TAG_BASE &&
+            q_.wb_fp_pipe_q[l].preg < TAG_NUM) {
+          const uint16_t fp = static_cast<uint16_t>(q_.wb_fp_pipe_q[l].preg - FP_TAG_BASE);
+          fp_wb_mask[fp >> 6] |= 1ULL << (fp & 63);
+        }
+      }
+      auto fp_wb_hits = [&](uint16_t fp_idx) -> bool {
+        return ((fp_wb_mask[fp_idx >> 6] >> (fp_idx & 63)) & 1ULL) != 0;
+      };
+      const bool has_fdiv_byp = fdiv_byp_cur_.wen && fdiv_byp_cur_.preg >= FP_TAG_BASE && fdiv_byp_cur_.preg < TAG_NUM;
+      const uint16_t fdiv_byp_fp = has_fdiv_byp ? static_cast<uint16_t>(fdiv_byp_cur_.preg - FP_TAG_BASE) : 0;
+
+      auto mk_fp_req = [&](int p, int grp, int s) -> FpRfReq {
+        const auto &re = q_.rr_q.iss_entry[p];
+        if (!re.valid) return {false, p, grp, 0};
+        const UopS &us = *re.uop.operator->();
+        bool en = false;
+        uint32_t raw_preg = 0;
+        bool lsu_byp = false;
+        if (s == 0) {
+          en = static_cast<bool>(us.src1_en) && static_cast<bool>(us.src1_fp);
+          raw_preg = us.src1_preg;
+          lsu_byp = (re.src_byp & 4u) != 0;
+        } else if (s == 1) {
+          en = static_cast<bool>(us.src2_en) && static_cast<bool>(us.src2_fp);
+          raw_preg = us.src2_preg;
+          lsu_byp = (re.src_byp & 8u) != 0;
+        } else {
+          en = static_cast<bool>(us.src3_en);
+          raw_preg = us.src3_preg;
+          lsu_byp = (re.src_byp & 16u) != 0;
+        }
+        if (!en || raw_preg < FP_TAG_BASE || raw_preg >= TAG_NUM) return {false, p, grp, 0};
+        const uint16_t fp = static_cast<uint16_t>(raw_preg - FP_TAG_BASE);
+        const bool bypassed = fp_wb_hits(fp) || lsu_byp || (has_fdiv_byp && fp == fdiv_byp_fp);
+        return {!bypassed, p, grp, fp};
+      };
+
+      FpRfReq fpreqs[N_FP_RD];
+      int fn = 0;
+      for (int fi = 0; fi < 2; fi++) {
+        const int p = IQ_FP_PORT_BASE + fi;
+        fpreqs[fn++] = mk_fp_req(p, fi, 0);
+        fpreqs[fn++] = mk_fp_req(p, fi, 1);
+        fpreqs[fn++] = mk_fp_req(p, fi, 2);
+      }
+      fpreqs[fn++] = mk_fp_req(IQ_FP_PORT_BASE + 2, 2, 0);
+      fpreqs[fn++] = mk_fp_req(IQ_FP_PORT_BASE + 2, 2, 1);
+      fpreqs[fn++] = mk_fp_req(IQ_STD_PORT_BASE, 3, 1);
+      fpreqs[fn++] = mk_fp_req(IQ_STD_PORT_BASE + 1, 4, 1);
+      Assert(fn == N_FP_RD);
+
+      int fp_n_granted[FPRF_RD_BANK_NUM] = {};
+      bool fp_granted[N_FP_RD] = {};
+      for (int r = 0; r < N_FP_RD; r++) {
+        if (!fpreqs[r].need_rf) continue;
+        bool is_dup = false;
+        bool dup_granted = false;
+        for (int j = 0; j < r; j++) {
+          if (fpreqs[j].need_rf && fpreqs[j].uop_grp == fpreqs[r].uop_grp && fpreqs[j].preg == fpreqs[r].preg) {
+            is_dup = true;
+            dup_granted = fp_granted[j];
+            break;
+          }
+        }
+        const int b = fpreqs[r].preg & (FPRF_RD_BANK_NUM - 1);
+        bool hit = false;
+        if (is_dup) {
+          hit = dup_granted;
+        } else if (fp_n_granted[b] < FPRF_RD_BANK_PORTS) {
+          fp_n_granted[b]++;
+          hit = true;
+        }
+        fp_granted[r] = hit;
+        if (!hit) {
+          Assert(q_.rr_q.iss_entry[fpreqs[r].owner_port].rf_park && "FP PRF bank cancel on non-parked uop");
+          rf_cn |= (1u << fpreqs[r].owner_port);
+        }
+      }
+      Assert((rf_cn & (1u << IQ_FP_PORT_BASE)) == 0 && "FP0 (r=0..2) must never suffer 2Bx4R bank cancel");
+    }
   }
   out.exe2iss.rf_cancel_mask = rf_cn;
 }
@@ -242,6 +347,34 @@ void Exu::seq() {
     q_.wb_pipe_q[ALU_NUM + k] = {wen, static_cast<uint16_t>(wen ? e.uop->dest_preg : 0)};
   }
   q_.wb_pipe_q[ALU_NUM + LSU_LOAD_WB_WIDTH] = in.rob_bcast->flush ? WbPipeEntry{} : wb_exu_cur_[ALU_NUM];
+  // FP WB pipeline register (5 FPU/I2F ports + 4 LSU LD ports) + 4B x 2W_sh_2fpu write-port invariant checks
+  int fp_wr_fpu = 0, fp_wr_ld = 0;
+  int fp_wr_bank[FPRF_WR_BANK_NUM] = {};
+  for (int k = 0; k < FP_EXU_WB_LANES; k++) {
+    q_.wb_fp_pipe_q[k] = in.rob_bcast->flush ? WbPipeEntry{} : wb_fp_exu_cur_[k];
+    if (q_.wb_fp_pipe_q[k].wen && q_.wb_fp_pipe_q[k].preg >= FP_TAG_BASE) {
+      fp_wr_fpu++;
+      fp_wr_bank[(q_.wb_fp_pipe_q[k].preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+    }
+  }
+  for (int k = 0; k < LSU_LOAD_WB_WIDTH; k++) {
+    const auto &e = in.lsu2exe->wb_req[k];
+    const bool wen = !in.rob_bcast->flush && e.valid && e.uop.dest_en && !is_br_killed(e.uop, (*in.dec_bcast)) &&
+                     e.uop->dest_preg >= FP_TAG_BASE;
+    q_.wb_fp_pipe_q[FP_EXU_WB_LANES + k] = {wen, static_cast<uint16_t>(wen ? e.uop->dest_preg : 0)};
+    if (wen) {
+      fp_wr_ld++;
+      fp_wr_bank[(e.uop->dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+    }
+  }
+  Assert(fp_wr_fpu <= FPRF_FPU_WR_PORTS && "FP PRF FPU write-port limit exceeded");
+  Assert(fp_wr_ld <= LSU_LOAD_WB_WIDTH && "FP PRF LD write-port limit exceeded");
+  for (int b = 0; b < FPRF_WR_BANK_NUM; b++) {
+    Assert(fp_wr_bank[b] <= FPRF_WR_BANK_PORTS && "FP PRF per-bank write-port limit exceeded");
+  }
+  (void)fp_wr_fpu;
+  (void)fp_wr_ld;
+  (void)fp_wr_bank;
   if (in.rob_bcast->flush) {
     for (int p = 0; p < ISSUE_WIDTH; p++) port_slot_valid[p] = false;
     q_.rr_q = {};
@@ -411,8 +544,17 @@ void Exu::exec() {
       if (u.dest_en) {
         if (p >= IQ_ALU_PORT_BASE && p < IQ_ALU_PORT_BASE + ALU_NUM) {
           wb_exu_cur_[p - IQ_ALU_PORT_BASE] = {true, static_cast<uint16_t>(u->dest_preg)};
+          if ((p == IQ_ALU_PORT_BASE + 2 || p == IQ_ALU_PORT_BASE + 3) && u->dest_preg >= FP_TAG_BASE) {
+            wb_fp_exu_cur_[p - (IQ_ALU_PORT_BASE + 2)] = {true, static_cast<uint16_t>(u->dest_preg)};
+          }
         } else if (p == ISSUE_WIDTH - 1) {
           wb_exu_cur_[ALU_NUM] = {true, static_cast<uint16_t>(u->dest_preg)};
+        }
+        if (p >= IQ_FP_PORT_BASE && p < ISSUE_WIDTH && u->dest_preg >= FP_TAG_BASE) {
+          wb_fp_exu_cur_[2 + (p - IQ_FP_PORT_BASE)] = {true, static_cast<uint16_t>(u->dest_preg)};
+          if (winner.kind == FuKind::FDIV) {
+            fdiv_byp_cur_ = {true, static_cast<uint16_t>(u->dest_preg)};
+          }
         }
       }
       if (u.op != UOP_LOAD && u.op != UOP_STA) {  // loads/stores complete when the LSU writes back
@@ -531,4 +673,47 @@ void Exu::comb_exec() {
   load_wake();
   exec();
   ready();
+}
+
+void Exu::compute_fpu_wb_due(int64_t next_cyc, uint8_t bank_now[FPRF_WR_BANK_NUM],
+                             uint8_t bank_next[FPRF_WR_BANK_NUM]) const {
+  for (int b = 0; b < FPRF_WR_BANK_NUM; b++) {
+    bank_now[b] = 0;
+    bank_next[b] = 0;
+  }
+  auto add_due = [&](uint8_t bk[FPRF_WR_BANK_NUM], uint32_t preg) {
+    if (preg < FP_TAG_BASE || preg >= TAG_NUM) return;
+    bk[(preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+  };
+  for (uint64_t m = active_pipe_iter_mask_; m; m &= m - 1) {
+    const int idx = __builtin_ctzll(m);
+    const FuUnit &f = units[idx];
+    if (f.mode == FuMode::PIPE) {
+      for (int k = 0; k < f.count; k++) {
+        const int s = (f.head + k >= f.depth) ? (f.head + k - f.depth) : (f.head + k);
+        const auto &e = f.ring[s];
+        if (!e.uop.dest_en || e.uop->dest_preg < FP_TAG_BASE) continue;
+        if (e.done_cycle <= next_cyc) add_due(bank_now, e.uop->dest_preg);
+        else if (e.done_cycle == next_cyc + 1) add_due(bank_next, e.uop->dest_preg);
+      }
+    } else if (f.mode == FuMode::ITER && f.busy && f.cur.dest_en && f.cur->dest_preg >= FP_TAG_BASE) {
+      if (f.done <= next_cyc) add_due(bank_now, f.cur->dest_preg);
+      else if (f.done == next_cyc + 1) add_due(bank_next, f.cur->dest_preg);
+    }
+  }
+  // Depth-2 pipelined ops (FMISC / I2F) sitting in port_slot at end of cycle C will enter PIPE at C+1 (next_cyc)
+  // and complete at next_cyc + 2 - 1 = next_cyc + 1.
+  for (int p = 0; p < ISSUE_WIDTH; p++) {
+    if (!port_slot_valid[p]) continue;
+    const ExuInst &sl = port_slot[p];
+    if (!sl.dest_en || sl->dest_preg < FP_TAG_BASE) continue;
+    const uint64_t bit = 1ULL << sl.op;
+    for (int fu : port_fus[p]) {
+      const FuUnit &f = units[fu];
+      if (!(f.support_mask & bit)) continue;
+      if (f.mode == FuMode::SINGLE) add_due(bank_now, sl->dest_preg);
+      else if (f.mode == FuMode::PIPE && f.depth == 2) add_due(bank_next, sl->dest_preg);
+      break;
+    }
+  }
 }

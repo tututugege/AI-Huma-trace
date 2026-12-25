@@ -13,11 +13,11 @@ div.bin,0,0,1885
 dummy.bin,0,0,1181
 fact.bin,0,0,1541
 fd-basic.bin,0,0,1302
-fd-cold.bin,0,0,1525
+fd-cold.bin,0,0,1527
 fd-fcvt.bin,0,0,1724
-fd-fdiv.bin,0,0,1825
-fd-fsqrt.bin,0,0,1677
-fd-matmul.bin,0,0,34279
+fd-fdiv.bin,0,0,1824
+fd-fsqrt.bin,0,0,1676
+fd-matmul.bin,0,0,29078
 fdoff.bin,0,0,10143
 fence-i-self-modify.bin,0,0,1702
 fib.bin,0,0,1478

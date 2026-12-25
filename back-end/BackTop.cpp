@@ -108,6 +108,9 @@ void BackTop::seq() {
   exu->seq();
   rob->seq();
   lsu->seq();
+  uint8_t fp_due_now[FPRF_WR_BANK_NUM] = {}, fp_due_next[FPRF_WR_BANK_NUM] = {};
+  exu->compute_fpu_wb_due(sim_time + 1, fp_due_now, fp_due_next);
+  lsu->set_fpu_wb_due(fp_due_now, fp_due_next);
 }
 
 // Architectural state taken from the reference model / a checkpoint that the back end itself uses: the PC and the LR/SC

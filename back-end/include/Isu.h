@@ -70,6 +70,7 @@ public:
     IterWakeEntry fp_wake_slots[ISU_FP_WAKE_SLOT_NUM];
     FastSpecEntry fast_spec_q[ALU_NUM];                  // unverified L1-spec ALU destinations for 1-level grandchild cancel
     SpecWbRes wb_spec_q[ISSUE_WIDTH];                    // unverified L1-spec WB/FP-WB reservations
+    SpecWbRes wb_rf_q[ISSUE_WIDTH];                      // RF-bank-parked FP WB/FP-WB reservations (released at T+1 seq on FP rf_cancel)
     wire<1> div_busy = 0;
     wire<ROB_IDX_WIDTH> div_rob_idx = 0;
     wire<1> div_rob_flag = 0;
@@ -79,6 +80,7 @@ public:
     wire<ROB_IDX_WIDTH> fdiv_rob_idx = 0;
     wire<1> fdiv_rob_flag = 0;
     uint8_t fdiv_spec_mask = 0;
+    bool fdiv_rf_park = false;
     reg<1> ld_bgt_tog = 0;  // 1-bit free-running toggle for odd ReplayQueue ld_budget (1 or 3) across IQ_LD0 / IQ_LD1
   };
   const Regs &q() const { return q_; }
@@ -148,6 +150,7 @@ private:
   uint32_t fp_wake_mask_ = 0;
   uint32_t fast_spec_mask_ = 0;
   uint32_t wb_spec_mask_ = 0;
+  uint32_t wb_rf_mask_ = 0;
   bool mul_wake_active_ = false;
   // Apply f to every delayed-wakeup slot of the working copy (MUL pipeline stages, DIV and FP slots, fast-spec entries).
   template <class F> void for_each_wake_slot(F f) {   // the wake slots (registers)
@@ -178,10 +181,12 @@ private:
     }
     void reserve(int port, int off) { busy[port][(sim_time + off) & (kRing - 1)] = 1; }
   };
-  // FP register-file write ports (EXP-032): at most FP_WB_PORTS writes of the pipelined / iterative FP units (FMA, MISC with an FP destination,
-  // FDIV, I2F) per cycle; the write cycle is known at issue, so it is reserved there.  (FP loads write through the LSU and are not limited.)
+  // FP register-file write ports (EXP-032 / EXP-121 4B x 2W_sh_2fpu): at most FPRF_FPU_WR_PORTS (= 2) writes of the
+  // pipelined / iterative FP units (FMA, MISC with an FP destination, FDIV, I2F) per cycle; since FPRF_FPU_WR_PORTS ==
+  // FPRF_WR_BANK_PORTS (2), the global 2-port cap implies the per-bank FPU limit <= 2 automatically. LSU FP loads use
+  // the remaining per-bank write capacity in RealLsu (LsuPipeWriteback.cpp).
   struct FpWbBusy {
-    static constexpr int kRing = 64, FP_WB_PORTS = 2;
+    static constexpr int kRing = 64, FP_WB_PORTS = FPRF_FPU_WR_PORTS;
     uint8_t busy[kRing] = {};
     long long last_cycle = -1;
     void new_cycle(bool flush) {
@@ -196,6 +201,10 @@ private:
       if (b >= FP_WB_PORTS) return false;
       b++;
       return true;
+    }
+    void release(int sl) {
+      Assert(busy[sl] > 0);
+      busy[sl]--;
     }
   };
   WbBusy wb_busy_;

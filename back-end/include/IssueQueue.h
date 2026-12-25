@@ -33,8 +33,8 @@ struct IqStoredEntry {
   wire<1> valid;
   Uop uop;
   uint8_t spec_t1 = 0;  // 4-bit L1-spec load port mask for uops woken this cycle / eligible to enter RR next cycle
-  uint8_t src_byp = 0;  // bit0: s1_exu, bit1: s2_exu, bit2: s1_lsu, bit3: s2_lsu (1-cycle auto-clear, matches RTL)
-  bool rf_park = false; // set on grant: true if uop may perform an INT PRF bank read in RR
+  uint8_t src_byp = 0;  // bit0: s1_exu, bit1: s2_exu, bit2: s1_lsu, bit3: s2_lsu, bit4: s3_lsu (1-cycle auto-clear, matches RTL)
+  bool rf_park = false; // set on grant: true if uop may perform an INT or FP PRF bank read in RR
   uint8_t sub_iq = 0;   // IQ_MEM target sub-queue: 0 = LD0, 1 = LD1, 2 = STA
 };
 
@@ -115,7 +115,7 @@ private:
     IqStoredEntry entry[MAX_IQ_SIZE] = {};
     uint8_t spec_t1[MAX_IQ_SIZE] = {};  // valid for 1 cycle after L1-spec wakeup until grant or end-of-cycle clear
     uint8_t spec_rr[MAX_IQ_SIZE] = {};  // non-zero while an issued L1-spec uop awaits cancel verdict in RR
-    uint8_t src_byp[MAX_IQ_SIZE] = {};  // bit0: s1_exu, bit1: s2_exu, bit2: s1_lsu, bit3: s2_lsu
+    uint8_t src_byp[MAX_IQ_SIZE] = {};  // bit0: s1_exu, bit1: s2_exu, bit2: s1_lsu, bit3: s2_lsu, bit4: s3_lsu
     uint8_t rf_rr[MAX_IQ_SIZE] = {};    // 0 = none, (phys_port + 1) = parked awaiting RR-stage PRF bank arb verdict
     int count = 0;
     int ld0_count = 0;

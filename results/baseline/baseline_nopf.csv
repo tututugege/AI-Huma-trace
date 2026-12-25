@@ -15,9 +15,9 @@ fact.bin,0,0,1681
 fd-basic.bin,0,0,1388
 fd-cold.bin,0,0,1666
 fd-fcvt.bin,0,0,1967
-fd-fdiv.bin,0,0,1986
+fd-fdiv.bin,0,0,1985
 fd-fsqrt.bin,0,0,1749
-fd-matmul.bin,0,0,34455
+fd-matmul.bin,0,0,29434
 fence-i-self-modify.bin,0,0,1732
 fib.bin,0,0,1721
 goldbach.bin,0,0,2764

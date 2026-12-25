@@ -323,6 +323,9 @@ struct PCycle {
   uint8_t wcb_enq_pop = 0;       // bit rank (0..3): committed STQ head+rank accepted into Micro-WCB this cycle
   bool wcb_drain_hit = false;    // Micro-WCB drain completed (REPLAY_HIT) this cycle
   uint8_t wcb_drain_hit_mask = 0; // per-slot bitmask of Micro-WCB slots freed (HIT) this cycle
+  // EXP-121 4B x 2W_sh_2fpu per-cycle L3 FP write-bank admission counters
+  uint8_t fp_l3_bank_used[FPRF_WR_BANK_NUM] = {};
+  bool fp_l2b_admitted[LD] = {};
 };
 
 // Compact SoA shadow of registered pq_.stq[STQ_SIZE] for branchless AVX2/NEON STQ CAM & trp/bloom lookup.

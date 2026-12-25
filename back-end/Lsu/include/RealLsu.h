@@ -104,6 +104,13 @@ public:
 
   StqEntry get_stq_entry(int idx, bool flag);
   void seq_pipe();  // pcur = pnxt, copying only the live LDQ / STQ entries (see RealLsuPipe.cpp)
+  // Pure-FF snapshot of FPU/I2F FP writes completing in current & next cycle per write bank (updated only in BackTop::seq)
+  void set_fpu_wb_due(const uint8_t bank_now[FPRF_WR_BANK_NUM], const uint8_t bank_next[FPRF_WR_BANK_NUM]) {
+    for (int b = 0; b < FPRF_WR_BANK_NUM; b++) {
+      fpu_due_now_bank_[b] = bank_now[b];
+      fpu_due_next_bank_[b] = bank_next[b];
+    }
+  }
 
 private:
   PeripheralRespIO mmio_resp_q_{};   // the MMIO response of the previous cycle (loaded by seq)
@@ -231,6 +238,8 @@ private:
   };
   uint32_t agu_raw_ = 0, raw_ld_ = 0, raw_st_ = 0;   // valid AGU requests of this cycle: DTLB ports, load slots, STA slots
   struct EvReg { lp::stq_mask_t sta = 0, data = 0; } ev_q_, ev_d_;   // registered wake events (STAEV_REG)
+  uint8_t fpu_due_now_bank_[FPRF_WR_BANK_NUM] = {};
+  uint8_t fpu_due_next_bank_[FPRF_WR_BANK_NUM] = {};
   MemDepPred mdp_;
   LsuState cur_;
   lp::LsuPipeState pcur_;

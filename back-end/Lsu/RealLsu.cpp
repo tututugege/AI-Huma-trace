@@ -30,6 +30,10 @@ void RealLsu::init() {
   pw = {};
   ev_q_ = {};
   ev_d_ = {};
+  for (int b = 0; b < FPRF_WR_BANK_NUM; b++) {
+    fpu_due_now_bank_[b] = 0;
+    fpu_due_next_bank_[b] = 0;
+  }
   stq_soa_ = {};
   mdp_.reset();
   dtlb.reset();

@@ -52,6 +52,9 @@ public:
 
   void init();
   void seq();           // the write-back register; the FU state is updated in place (each phase runs once per cycle, in order)
+  // Pure-FF snapshot of scheduled FPU/I2F FP writes completing at next_cyc and next_cyc+1 (called from BackTop::seq)
+  void compute_fpu_wb_due(int64_t next_cyc, uint8_t bank_now[FPRF_WR_BANK_NUM],
+                          uint8_t bank_next[FPRF_WR_BANK_NUM]) const;
 
   // Outputs: the signals this module drives (it alone).
   struct Out {
@@ -92,6 +95,9 @@ private:
   };
   // Registered INT write-back pipeline stage (matches RTL prf_wb_pipe INT_WL = ALU_NUM + LSU_LOAD_WB_WIDTH + 1 lanes)
   static constexpr int INT_WB_LANES = ALU_NUM + LSU_LOAD_WB_WIDTH + 1;
+  // Registered FP write-back pipeline stage (5 FPU/I2F ports + 4 LSU LD ports)
+  static constexpr int FP_EXU_WB_LANES = 5;  // INT port 2, INT port 3, FP ports 13, 14, 15
+  static constexpr int FP_WB_LANES = FP_EXU_WB_LANES + LSU_LOAD_WB_WIDTH;
   struct WbPipeEntry {
     bool wen = false;
     uint16_t preg = 0;
@@ -103,11 +109,14 @@ private:
     LsuRobReg lsu_ld_rob_q[LSU_LOAD_WB_WIDTH] = {};
     LsuRobReg lsu_sta_rob_q[LSU_STA_COUNT] = {};
     LsuVioReq lsu_vio_rob_q[LSU_STA_COUNT] = {};
-    WbPipeEntry wb_pipe_q[INT_WB_LANES] = {};  // [0..ALU-1]: ALU/BRU ports, [ALU..ALU+LD-1]: LSU LD, [ALU+LD]: FP_LAST
+    WbPipeEntry wb_pipe_q[INT_WB_LANES] = {};    // [0..ALU-1]: ALU/BRU ports, [ALU..ALU+LD-1]: LSU LD, [ALU+LD]: FP_LAST
+    WbPipeEntry wb_fp_pipe_q[FP_WB_LANES] = {};  // [0..4]: FPU/I2F ports, [5..5+LD-1]: LSU LD FP writes
     IssPrfIO rr_q{};  // ISS -> RR pipeline stage register
   };
   Regs q_;
-  WbPipeEntry wb_exu_cur_[ALU_NUM + 1] = {};   // scratch populated in exec() for ALU ports 0..5 + FP_LAST, latched in seq()
+  WbPipeEntry wb_exu_cur_[ALU_NUM + 1] = {};          // scratch populated in exec() for ALU ports 0..5 + FP_LAST, latched in seq()
+  WbPipeEntry wb_fp_exu_cur_[FP_EXU_WB_LANES] = {};   // scratch populated in exec() for FP-writing EXU ports, latched in seq()
+  WbPipeEntry fdiv_byp_cur_{};                        // scratch populated in exec() when FDIV completes this cycle (live bypass)
   std::vector<FuUnit> units;
   bool port_slot_valid[ISSUE_WIDTH] = {};
   ExuInst port_slot[ISSUE_WIDTH] = {};

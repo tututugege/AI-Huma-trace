@@ -92,12 +92,25 @@ void RealLsu::l2_decide() {
     }
   }
   // 1. L2b: registered STLF confirm (zero CAM on this path)
+  auto fp_l3_try_admit = [&](const PLdq &e) -> bool {
+    if (e.pf || e.ma || e.uop().dest_preg < FP_TAG_BASE) return true;
+    const int b = (e.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1);
+    const int bcap = std::max(0, FPRF_WR_BANK_PORTS - int(fpu_due_next_bank_[b]));
+    if (int(pw.fp_l3_bank_used[b]) >= bcap) return false;
+    pw.fp_l3_bank_used[b]++;
+    return true;
+  };
   for (int i = 0; i < LD; i++) {
     const PL2B &sb = pcur.l2b[i];
     if (!sb.v) continue;
     const PLdq &er = pq_.ldq.d(sb.ldq);
     if (!(er.st == L_PIPE && er.epoch == sb.epoch)) continue;  // killed after L2a
     if (sb.wcb_fwd) {
+      if (!fp_l3_try_admit(er)) {
+        pq_.ldq.w(sb.ldq).st = L_WBP;
+        continue;
+      }
+      pw.fp_l2b_admitted[i] = true;
       pw.wbd_v[i] = true;
       pw.wbd_ldq[i] = sb.ldq;
       if (!l2a_sw_base[i] && !er.second && er.uop().dest_preg != 0 && !in.rob_bcast->flush &&
@@ -124,6 +137,11 @@ void RealLsu::l2_decide() {
     case CF_DATA: park(pq_.ldq.w(sb.ldq), RC_DATA, j, 0); break;
     case CF_FWD:
       ms_capture_forward(ms_ldq_[sb.ldq], er, s, ms_stq_[j]);
+      if (!fp_l3_try_admit(er)) {
+        pq_.ldq.w(sb.ldq).st = L_WBP;
+        break;
+      }
+      pw.fp_l2b_admitted[i] = true;
       pw.wbd_v[i] = true;
       pw.wbd_ldq[i] = sb.ldq;
       if (!l2a_sw_base[i] && !er.second && er.uop().dest_preg != 0 && !in.rob_bcast->flush &&
@@ -316,6 +334,20 @@ void RealLsu::l3_register() {
       if (cnt > 0) cnt--;
     }
   }
+  // EXP-121 4B x 2W_sh_2fpu FP write-bank throttling on L3 admission (defer excess FP loads to L_WBP; cancels L1/L2a spec cleanly)
+  for (int i = 0; i < LD; i++) {
+    if (!pw.wbd_v[i] || pw.fp_l2b_admitted[i]) continue;
+    const PLdq &er = pq_.ldq.d(pw.wbd_ldq[i]);
+    if (er.pf || er.ma || er.uop().dest_preg < FP_TAG_BASE) continue;
+    const int b = (er.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1);
+    const int bcap = std::max(0, FPRF_WR_BANK_PORTS - int(fpu_due_next_bank_[b]));
+    if (int(pw.fp_l3_bank_used[b]) < bcap) {
+      pw.fp_l3_bank_used[b]++;
+    } else {
+      pq_.ldq.w(pw.wbd_ldq[i]).st = L_WBP;
+      pw.wbd_v[i] = false;
+    }
+  }
   // a: the direct completions go through the L3 register (written back in the next cycle)
   for (int i = 0; i < LD; i++) {
     pnxt.l1_train[i] = {};
@@ -502,8 +534,13 @@ void RealLsu::lsu2exe() {
     pnxt.vio_pending = vpend ? 1 : 0;
   }
   bool busy[LD] = {};
+  int fp_now_bank[FPRF_WR_BANK_NUM] = {};
   for (int p = 0; p < LD; p++) {  // 1. the completions registered in L3 own their load port
     if (pcur.l3[p].v && pq_.ldq.d(pcur.l3[p].ldq).st == L_WB3) {
+      const PLdq &el = pq_.ldq.d(pcur.l3[p].ldq);
+      if (!el.pf && !el.ma && el.uop().dest_preg >= FP_TAG_BASE) {
+        fp_now_bank[(el.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+      }
       busy[p] = true;
       lp_emit_load_wb(p, pcur.l3[p].ldq, true, pcur.l3[p].sw, -1);
     }
@@ -612,9 +649,18 @@ void RealLsu::lsu2exe() {
   for (uint32_t wm = pcur.ldq_wbp_mask; wm && wp_n < lp::NWBP; wm &= wm - 1) {
     const int i = __builtin_ctz(wm);
     if (pq_.ldq.d(i).st != L_WBP) continue;
+    const PLdq &ew = pq_.ldq.d(i);
+    const bool is_fp_wr = !ew.pf && !ew.ma && ew.uop().dest_preg >= FP_TAG_BASE;
+    int b = 0;
+    if (is_fp_wr) {
+      b = (ew.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1);
+      const int bcap = std::max(0, FPRF_WR_BANK_PORTS - int(fpu_due_now_bank_[b]));
+      if (fp_now_bank[b] >= bcap) continue;
+    }
     const int p = find_free_ld_port();
     if (p < 0) break;
     busy[p] = true;
+    if (is_fp_wr) fp_now_bank[b]++;
     wp_port[wp_n] = p;
     wp_idx[wp_n] = i;
     wp_n++;

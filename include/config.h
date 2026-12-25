@@ -247,14 +247,30 @@ constexpr int PRF_BANK_RD_PORTS = 4;  // 4 read ports per bank (4 x 4 = 16 64:1 
 // F/D (FP=1): a separate FP physical register file.  In the model the physical-register tags are one number space: integer tags
 // 0..PRF_NUM-1, FP tags FP_TAG_BASE.. (the issue queues, the busy table and the wake-up buses stay unchanged); the RTL has two
 // register files and a domain bit.
+// EXP-121 flagship: 160 FP physical registers (128 managed free tags = 2^7) with ISS pre-arbitrated 2B x 4R banked read
+// (bank = (preg - FP_TAG_BASE) & 1, K=4 >= 3 -> zero 3-source FMA livelock, zero collector; dead Port 15 fsrc3 pruned 11R->10R)
+// and 4B x 2W_sh_2fpu shared banked write (bank = (preg - FP_TAG_BASE) & 3, FPU reserves <= 2, LSU uses remaining bank capacity).
 #ifndef CFG_FPRF_NUM
-#define CFG_FPRF_NUM 96
+#define CFG_FPRF_NUM 160
 #endif
 constexpr int FPRF_NUM = CFG_FPRF_NUM;
+constexpr int FPRF_RD_BANK_NUM = 2;       // 2-bank FP PRF read (80 regs/bank)
+constexpr int FPRF_RD_BANK_PORTS = 4;     // 4 read ports per bank (2 x 4 = 8 80:1 muxes, K >= 3)
+constexpr int FPRF_WR_BANK_NUM = 4;       // 4-bank FP PRF write (40 regs/bank)
+constexpr int FPRF_WR_BANK_PORTS = 2;     // 2 shared write ports per bank (FPU priority <= FPRF_FPU_WR_PORTS, LSU remainder)
+constexpr int FPRF_FPU_WR_PORTS = 2;      // max FPU/I2F FP writes per cycle (<= FPRF_WR_BANK_PORTS)
 constexpr int FP_TAG_BASE = PRF_NUM;
 constexpr int TAG_NUM = PRF_NUM + FPRF_NUM;
 constexpr int FP_ARF_NUM = 32;
 static_assert(FPRF_NUM > FP_ARF_NUM + 1, "CFG_FPRF_NUM too small");
+static_assert(is_power_of_two_u64(FPRF_RD_BANK_NUM) && (FPRF_NUM % FPRF_RD_BANK_NUM) == 0,
+              "FPRF_NUM must be divisible by power-of-two FPRF_RD_BANK_NUM");
+static_assert(FPRF_RD_BANK_PORTS >= 3,
+              "FPRF_RD_BANK_PORTS must be >= 3 to avoid 3-source FMA livelock without a collector");
+static_assert(is_power_of_two_u64(FPRF_WR_BANK_NUM) && (FPRF_NUM % FPRF_WR_BANK_NUM) == 0,
+              "FPRF_NUM must be divisible by power-of-two FPRF_WR_BANK_NUM");
+static_assert(FPRF_WR_BANK_PORTS >= 1 && FPRF_FPU_WR_PORTS >= 1 && FPRF_FPU_WR_PORTS <= FPRF_WR_BANK_PORTS,
+              "FPRF_FPU_WR_PORTS must be in [1, FPRF_WR_BANK_PORTS]");
 #ifndef CFG_MAX_BR_NUM
 #define CFG_MAX_BR_NUM 32
 #endif

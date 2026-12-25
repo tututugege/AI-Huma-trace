@@ -25,13 +25,19 @@ IssueQueue::IssueQueue(const IssueQueueConfig &cfg)
 }
 
 bool IssueQueue::slot_need_rf_park(int idx) const {
-  if (id_ == IQ_FP) return false;
   const auto &u = q_.entry[idx].uop;
   const uint8_t byp = q_.src_byp[idx];
+  if (id_ == IQ_FP) {
+    const bool s1_fp = u->src1_en && u->src1_fp && ((byp & 0x4u) == 0);
+    const bool s2_fp = u->src2_en && u->src2_fp && ((byp & 0x8u) == 0);
+    const bool s3_fp = u->src3_en && ((byp & 0x10u) == 0);
+    return s1_fp || s2_fp || s3_fp;
+  }
   const bool s1_rf = u->src1_en && (u->src1_preg != 0) && (u->src1_preg < PRF_NUM) && ((byp & 0x5u) == 0);
   const bool s2_rf = (id_ != IQ_MEM) && u->src2_en && (u->src2_preg != 0) && (u->src2_preg < PRF_NUM) &&
                      ((byp & 0xAu) == 0);
-  return s1_rf || s2_rf;
+  const bool s2_fp_rf = (id_ == IQ_STD) && u->src2_en && u->src2_fp && ((byp & 0x8u) == 0);
+  return s1_rf || s2_rf || s2_fp_rf;
 }
 
 void IssueQueue::comb_begin() {
@@ -166,7 +172,13 @@ void IssueQueue::wakeup(const uint32_t *pregs, int n) {
           if (ent.valid && q_.spec_rr[idx] == 0 && q_.rf_rr[idx] == 0 &&
               ent.uop->src3_en && ent.uop.src3_busy && ent.uop->src3_preg == preg) {
             ent.uop.src3_busy = false;
-            if (spec_m) { q_.spec_t1[idx] |= spec_m; spec_t1_mask_ |= (1ull << idx); }
+            if (spec_m) {
+              const uint64_t bit = 1ull << idx;
+              q_.spec_t1[idx] |= spec_m;
+              spec_t1_mask_ |= bit;
+              q_.src_byp[idx] |= 16u;
+              src_byp_mask_ |= bit;
+            }
             mark_slot(idx);
           }
         } while (mask3);

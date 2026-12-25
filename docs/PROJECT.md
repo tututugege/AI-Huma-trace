@@ -27,7 +27,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
   Ahead 侧含 `AFTB-4K`(`BPU_AFTB_SETS=512 × BPU_AFTB_WAYS=8`,1-bank 1RW,`WRBUF=4`,`WRB_N=8`)、2 路 6 表 Ahead ExBlockTage(`EX_TN=6`、`EX_TAGE_N=4096`)与 4 表 × 512 Ahead ITT(`FTB_ITT_N=512`);统一全局历史环 `BPU_HR_BITS=1024` 位,`FTB_BRQ_N=4`、`FTB_REC_N=512`、PTAB 检查点 `PQ=64`。
   FTQ 64 项(`FTQ_SIZE`)、指令 FIFO 16 项(`INSTRUCTION_FIFO_SIZE`)、pre-IDU buffer 64(`CFG_IBUF_SIZE`)、`DISBUF_SIZE=16`。
   64 KiB 4 路 I-cache(`ICACHE_SET_NUM=256 × ICACHE_WAY_NUM=4 × 64 B` 行,F0 → F1 两级,SRRIP 替换)配实 AXI 的 S2 确认 FDIP 指令预取。
-- 后端(`back-end/`):8 宽 decode / rename / dispatch / commit,move elimination(见下),`CFG_PRF_NUM=256`、`CFG_FPRF_NUM=96`、`CFG_ROB_NUM=256`(compact ROB,EXP-028,唯一实现)、`CFG_MAX_BR_NUM=32`、稀疏 rename checkpoint `CFG_REN_CKPT_NUM=4`(间隔 `CFG_REN_CKPT_INTERVAL=32`)。
+- 后端(`back-end/`):8 宽 decode / rename / dispatch / commit,move elimination(见下),`CFG_PRF_NUM=256`、`CFG_FPRF_NUM=160`(EXP-121 旗舰：`ISS` 预仲裁 `2B×4R` 读 + `4B×2W_sh_2fpu` 共享分 Bank 写，裁死口 Port 15 `fsrc3` 11R→10R)、`CFG_ROB_NUM=256`(compact ROB,EXP-028,唯一实现)、`CFG_MAX_BR_NUM=32`、稀疏 rename checkpoint `CFG_REN_CKPT_NUM=4`(间隔 `CFG_REN_CKPT_INTERVAL=32`)。
   发射队列(共 7 个,`IQ_NUM=7`,统一 4 入队口):两个 INT+BR 队列各 32 项(`IQ_INT_SIZE=32`、`IQ_INT_ENQ_WIDTH=4`;IQ_INT 服务口 0、1、4,IQ_INT1 服务口 2、3、5;Port 4/5 兼做 BRU + PC-ALU,EXP-092 删除 64 项独立 `IQ_BR`),
   拆分的访存队列共 64 项(`IQ_LD0`/`IQ_LD1` 各 20 项 + `IQ_STA` 24 项,`IQ_LD_SIZE=20`/`IQ_STA_SIZE=24`,`IQ_LD_ENQ_WIDTH=4`/`IQ_STA_ENQ_WIDTH=4`,总 load 派发 `IQ_MEM_ENQ_WIDTH=6`,EXP-097),STD 24 项(`CFG_STD_IQ_SIZE=24`,入队 4),FP 32 项(`CFG_FP_IQ_SIZE=32`,入队 4)。
 - 发射口(共 `ISSUE_WIDTH=16`):6 个整数口(Port 0: ALU+MUL+CSR,Port 1: ALU+DIV,Port 2: ALU+MUL+I2F,Port 3: ALU+I2F,Port 4/5: ALU+BRU+PC-ALU 共享 2 个 FTQ PC 读口),`CFG_LD_PORTS=4`,`CFG_STA_PORTS=3`(其中 `CFG_LSU_AGU_SHARED=2` 个 AGU 与 load 口共用),`CFG_STD_PORTS=2`,3 个 FP 口(FMA+MISC、FMA+MISC、FDIV+MISC);整数 PRF 采用 RR 级 `4-Bank × 4R/bank`(`PRF_BANK_NUM=4, PRF_BANK_RD_PORTS=4`,共 16 个 `64:1` Bank 读口,Wave 4E Rec-F)。
@@ -45,7 +45,7 @@ bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(librefc
 尺寸是 `CFG_*` 宏,可用 `-D` 覆盖(`make EXTRA_CXXFLAGS="-D..." BUILD_DIR=build_area/<name>`);RTL 包生成器
 (`rtl/scripts/gen_cfg.sh`)用相同的默认值并接受相同的覆盖。`CFG_*` 宏没有运行期覆盖;运行期变量(预取器、替换策略、DSE)见 [ENV_VARS.md](ENV_VARS.md)。`XLEN` 由 Makefile 设置(默认 64,`!=64` 触发 `#error`)并导出为 `XLEN_BITS`。
 不带 `CFG_` 前缀的 `constexpr`(如 `IQ_INT_SIZE`、`IQ_MEM_ENQ_WIDTH`、`BPU_*`)是固定值,要改得改代码。
-- 宽度与窗口:`CFG_BACKEND_FETCH_WIDTH`(= `FETCH_WIDTH`)、`CFG_MAX_BR_NUM`(32)、`CFG_ROB_NUM`(256)、`CFG_PRF_NUM`(256)、`CFG_FPRF_NUM`(96)、`CFG_IBUF_SIZE`(64)、`DISBUF_SIZE`(16)、`CFG_REN_CKPT_NUM`(4)/`CFG_REN_CKPT_INTERVAL`(32);
+- 宽度与窗口:`CFG_BACKEND_FETCH_WIDTH`(= `FETCH_WIDTH`)、`CFG_MAX_BR_NUM`(32)、`CFG_ROB_NUM`(256)、`CFG_PRF_NUM`(256)、`CFG_FPRF_NUM`(160; `FPRF_RD_BANK_NUM=2 × FPRF_RD_BANK_PORTS=4`, `FPRF_WR_BANK_NUM=4 × FPRF_WR_BANK_PORTS=2`, `FPRF_FPU_WR_PORTS=2`)、`CFG_IBUF_SIZE`(64)、`DISBUF_SIZE`(16)、`CFG_REN_CKPT_NUM`(4)/`CFG_REN_CKPT_INTERVAL`(32);
 - ROB 组织:compact ROB(EXP-028):在 8 bank × 32 行上顺序分配,从队头起最长的已完成前缀可提交(最多 8 条),并受已寄存的 BPU commit credit 限制;flush、fence、WFI 和中断在队头单独提交;
 - 发射队列:`IQ_LD0/1` 各 20、`IQ_STA` 24（`IQ_MEM_SIZE=64` 固定拆分为 2×20+24）、`CFG_STD_IQ_SIZE` 24、`CFG_FP_IQ_SIZE` 32;统一 4 入队口（`IQ_LD_ENQ_WIDTH`/`IQ_STA_ENQ_WIDTH`/`CFG_STD_IQ_ENQ_WIDTH`/`CFG_FP_IQ_ENQ_WIDTH` 均为 4,`IQ_BR` 已于 EXP-092 删除并入 `IQ_INT`/`IQ_INT1`）;
 - 发射口:`CFG_LD_PORTS` 4、`CFG_STA_PORTS` 3、`CFG_STD_PORTS` 2、`CFG_PLAIN_ALU_PORTS` 2(Port 4/5 复用 BRU)、`CFG_LSU_AGU_SHARED` 2,INT PRF `PRF_BANK_NUM` 4 × `PRF_BANK_RD_PORTS` 4;
@@ -115,7 +115,7 @@ FastWarm 重放的 TLB 只支持 Sv39(不再有 Sv32);重放期间参考核打�
 
 ## F/D 浮点(EXP-030;默认开启;Zfinx 已删除)
 F/D 总是编进去(Makefile 没有 `FP` 选项;function-model 的 `librefcpu` 由 Makefile 按 `FP=1` 构建:`RefCpuState` 带 `fpr[32]` 和 `fcsr`)。原来的 `FP=0` 无浮点构建与 Zfinx 路径均已删除(`tests/extra/fd-*` 是 F/D 测试)。整数代码在有无 F/D 时周期完全相同。
-- **寄存器与 tag。** 独立的 FP 物理寄存器堆(`CFG_FPRF_NUM` 96,体系结构寄存器 32),`Ren` 里有 FP RAT / free list / 每个分支的 RAT checkpoint。模型里物理寄存器 tag 是同一个数字空间(整数 `0..PRF_NUM-1`,FP `FP_TAG_BASE..`;`TAG_NUM`、`PRF_IDX_WIDTH` 随之),所以发射队列项、
+- **寄存器与 tag。** 独立的 FP 物理寄存器堆(`CFG_FPRF_NUM` 160,体系结构寄存器 32,管理池 128 = `2^7` 项),`Ren` 里有 FP RAT / free list / 每个分支的 RAT checkpoint;读口采用 `2B×4R` 分 Bank(`FPRF_RD_BANK_NUM=2, FPRF_RD_BANK_PORTS=4`,裁 Port 15 `fsrc3` 后共 10 请求口,同 uop 去重、旁路免读、零收集器、零 3 源 FMA 活锁),写口采用 `4B×2W_sh_2fpu` 共享分 Bank(`FPRF_WR_BANK_NUM=4, FPRF_WR_BANK_PORTS=2, FPRF_FPU_WR_PORTS=2`,FPU 优先预约 ≤2 写/拍,LSU 基于纯 FF `fpu_due_now/next` 在 L3/WBP 侧动态退让)。模型里物理寄存器 tag 是同一个数字空间(整数 `0..PRF_NUM-1`,FP `FP_TAG_BASE..`;`TAG_NUM`、`PRF_IDX_WIDTH` 随之),所以发射队列项、
   dispatch busy 表、唤醒总线和访存推测的 taint 表都不变;RTL 有两个寄存器堆、一个域位和分域的唤醒总线。
   `UopS` 有 `dest_fp` / `src{1,2,3}_fp`、`src3_en/areg/preg`(融合乘加)、`fp_cls`。`InstType::FP` 改名为 `FPOP`(现在这个名字是构建宏)。
 - **发射。** 新增 `IQ_FP`(`CFG_FP_IQ_SIZE` 32,入队宽度 4),带第三个唤醒矩阵;三个 FP 发射口(FMA+MISC、FMA+MISC、FDIV+MISC;每个单元是独立的 FU,
