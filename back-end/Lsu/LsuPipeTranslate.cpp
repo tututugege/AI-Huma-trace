@@ -1,17 +1,14 @@
-// The staged LSU: translate phase functions (see RealLsuPipe.cpp, docs/LSU_PIPE.md).
-#include "DataPrefetcher.h"
+// The staged LSU: translate phase functions (see RealLsuPipe.cpp, docs/archive/LSU_PIPE.md).
+#include "PfStats.h"
 #include "LsuPipeInternal.h"
 #include "AguPorts.h"
+#include "trace_win.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // AGU arrivals: STD write, STA (va), load (L1 input)
 // ---------------------------------------------------------------------------------------------------------------
 extern uint64_t g_dbg_cycle;
-static bool lsutr_on() {
-  static long lo = -1, hi = -1; static bool init = false;
-  if (!init) { init = true; if (const char *e = std::getenv("ROBTR")) std::sscanf(e, "%ld:%ld", &lo, &hi); }
-  return lo >= 0 && (long)g_dbg_cycle >= lo && (long)g_dbg_cycle <= hi;
-}
+static bool lsutr_on() { return trace_win::robtr_ok(g_dbg_cycle); }
 void RealLsu::exe2lsu() {
   const ExeLsuIO &x = (*in.exe2lsu);
   for (int i = 0; i < LSU_SDU_COUNT; i++) {

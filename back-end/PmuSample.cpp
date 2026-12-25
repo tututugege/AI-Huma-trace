@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include "BackTop.h"
-#include "DataPrefetcher.h"
+#include "PfStats.h"
 #include "Pmu.h"
 #include "BackPorts.h"
 #include "config.h"

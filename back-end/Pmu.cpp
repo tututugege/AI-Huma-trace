@@ -1,7 +1,5 @@
-#include "Bop.h"
-#include "BingoHw.h"
 #include "DseCap.h"
-#include "DataPrefetcher.h"
+#include "PfStats.h"
 #include <vector>
 #include "Pmu.h"
 #include "env.h"
@@ -219,9 +217,7 @@ void Pmu::report(uint64_t instructions) {
     std::printf("[PF-WALK] prefetch translations: queued %llu sent %llu dtlb-hit %llu walk %llu fault %llu\n",
                 (unsigned long long)g_pf_walk.pushed, (unsigned long long)g_pf_walk.sent, (unsigned long long)g_pf_walk.hit,
                 (unsigned long long)g_pf_walk.walk, (unsigned long long)g_pf_walk.fault);
-  if (g_bop_l1) g_bop_l1->print("L1D");   // EXP-048
-  if (g_bop_llc) g_bop_llc->print("LLC");
-  if (g_bingo_llc) g_bingo_llc->print();
+  if (g_pf_extra_report) g_pf_extra_report();   // EXP-048
 
   // ---- CSV ----
   if (FILE *f = std::fopen((out_prefix + "_events.csv").c_str(), "w")) {

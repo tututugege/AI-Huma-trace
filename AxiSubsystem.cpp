@@ -1,18 +1,14 @@
 // The AXI side of the SoC (include/AxiSubsystem.h).
 #include "AxiSubsystem.h"
-#include "DataPrefetcher.h"
+#include "PfStats.h"
 #include "MemSubsystem.h"
 #include "IoBacking.h"
 #include "config.h"
+#include "env.h"
 #include <cstdlib>
 #include <cstring>
 
 namespace {
-bool env_bool(const char *name, bool def_val) {
-  if (const char *v = std::getenv(name)) return std::atoi(v) != 0;
-  return def_val;
-}
-
 axi_interconnect::AXI_L2 *g_l2_pf_inst = nullptr;
 void l2_ext_pf_trampoline(bool valid, uint32_t line_addr) {
   if (g_l2_pf_inst) g_l2_pf_inst->set_ext_pf_in(valid, line_addr);
@@ -63,7 +59,7 @@ axi_interconnect::AXI_L2Config default_l2_config(bool pf_glob) {
 } // namespace
 
 void AxiSubsystem::init() {
-  const bool pf_glob = env_bool("PF_ENABLE", true);
+  const bool pf_glob = !sim_env().pf_enable || std::atoi(sim_env().pf_enable) != 0;
   const auto l3_cfg = default_l3_config(pf_glob);
   const auto l2_cfg = default_l2_config(pf_glob);
 

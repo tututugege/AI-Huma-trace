@@ -2,7 +2,7 @@
 #include "ViptDataChecker.h"
 #include "types.h"
 #include "DseCap.h"
-#include "DataPrefetcher.h"
+#include "PfStats.h"
 
 #include <cassert>
 #include <cstdio>
