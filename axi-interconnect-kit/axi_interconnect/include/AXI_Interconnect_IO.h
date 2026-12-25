@@ -131,11 +131,9 @@ struct WideWriteStrb_t {
   template <typename T,
             typename = std::enable_if_t<std::is_integral_v<T>>>
   WideWriteStrb_t &operator=(T v) {
-    if constexpr (MAX_WRITE_TRANSACTION_BYTES == 64) {
-      mask = static_cast<uint64_t>(v);
-    } else {
-      mask = static_cast<uint64_t>(v) & ((1ull << MAX_WRITE_TRANSACTION_BYTES) - 1ull);
-    }
+    constexpr uint64_t kMask =
+        (MAX_WRITE_TRANSACTION_BYTES >= 64) ? ~0ull : (~0ull >> (64 - MAX_WRITE_TRANSACTION_BYTES));
+    mask = static_cast<uint64_t>(v) & kMask;
     return *this;
   }
 

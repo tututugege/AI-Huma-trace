@@ -106,4 +106,3 @@ class Bop {
 
 // the instances, for the end-of-run report (Pmu.cpp)
 inline Bop *g_bop_l1 = nullptr;
-inline Bop *g_bop_llc = nullptr;

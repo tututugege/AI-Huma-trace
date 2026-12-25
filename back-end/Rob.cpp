@@ -63,9 +63,7 @@ inline bool rob_is_flush_inst(const Uop &u) {
          rob_is_exception(u) || u.flush_pipe || u.flush_self;
 }
 // ROBTR=<lo>:<hi> prints the ROB's dispatches and flushes of the cycles in the range (debug)
-static long robtr_lo() { static long v = [] { long lo = -1, hi = -1; if (const char *e = std::getenv("ROBTR")) std::sscanf(e, "%ld:%ld", &lo, &hi); return lo; }(); return v; }
-static long robtr_hi() { static long v = [] { long lo = -1, hi = -1; if (const char *e = std::getenv("ROBTR")) std::sscanf(e, "%ld:%ld", &lo, &hi); return hi; }(); return v; }
-#define ROBTR_ON() (robtr_lo() >= 0 && (long)ctx->perf.cycle >= robtr_lo() && (long)ctx->perf.cycle <= robtr_hi())
+#define ROBTR_ON() trace_win::robtr_ok(ctx->perf.cycle)
 // A completed load's address must be naturally aligned (only checked when the load did not fault).
 inline void check_load_alignment(const Uop &u, const char *msg) {
   if (!rob_is_load(u) || !rob_is_complete(u) || rob_is_page_fault(u)) return;

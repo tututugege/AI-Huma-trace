@@ -26,12 +26,12 @@ struct MSHRFindResp{
 };
 
 struct MSHRReq{
-    wire<1> valid;
-    wire<32> addr;
-    wire<1> is_store;
-    wire<1> lsu_origin;
-    wire<1> is_prefetch; // allocated by the L1D prefetcher (lowest priority towards AXI)
-    wire<1> no_fill;     // prefetch into the LLC only: the response is dropped, the line is not filled into the L1D
+    wire<1> valid = 0;
+    wire<32> addr = 0;
+    wire<1> is_store = 0;
+    wire<1> lsu_origin = 0;
+    wire<1> is_prefetch = 0; // allocated by the L1D prefetcher (lowest priority towards AXI)
+    wire<1> no_fill = 0;     // prefetch into the LLC only: the response is dropped, the line is not filled into the L1D
     uint16_t pc_hash = 0; // EXP-058: 12-bit load PC hash -> AXI ARUSER -> LLC Bingo
     uint8_t vcolor = 0;   // VIPT target virtual color VA[13:12]
     bool dirty_evict_seen = false; // Latch if normal dirty eviction matched PA while in 1-cycle pipe_req

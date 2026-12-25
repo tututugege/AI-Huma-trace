@@ -8,14 +8,12 @@
 #include "BPU/BPU.h"
 #include "Csr.h"
 #include "DcacheConfig.h"
-#include "AXI_LLC.h"
 #include "MemSubsystem.h"
 #include "mmio_address_map.h"
 #include "SimCpu.h"
 #include "TlbMmu.h"
 #include "config.h"
 #include "RefCore.h"
-#include "mmio_address_map.h"
 #include "refcpu_api.h"
 
 #include <cstdio>

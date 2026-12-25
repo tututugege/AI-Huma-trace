@@ -172,34 +172,7 @@ static_assert(CONFIG_AXI_SUBSYSTEM_FREQ_DIV >= 1,
 #define CONFIG_AXI_KIT_MMIO_SIZE 0x00001000u
 #endif
 
-// Enable the dedicated AXI-backed icache memory path.
-// Keep this disabled when axi-interconnect-kit is not present.
-
-// Enable the shared AXI LLC path.
-#ifndef CONFIG_AXI_LLC_ENABLE
-#define CONFIG_AXI_LLC_ENABLE 1
-#endif
-
-#ifndef CONFIG_AXI_LLC_SIZE_BYTES
-#define CONFIG_AXI_LLC_SIZE_BYTES (4ull << 20)
-#endif
-
-#ifndef CONFIG_AXI_LLC_WAYS
-#define CONFIG_AXI_LLC_WAYS 16u
-#endif
-
-#ifndef CONFIG_AXI_LLC_MSHR_NUM
-#define CONFIG_AXI_LLC_MSHR_NUM 16u
-#endif
-
-#ifndef CONFIG_AXI_LLC_LOOKUP_LATENCY
-#define CONFIG_AXI_LLC_LOOKUP_LATENCY 3u
-#endif
-
-#ifndef CONFIG_AXI_LLC_DCACHE_READ_MISS_NOALLOC
-#define CONFIG_AXI_LLC_DCACHE_READ_MISS_NOALLOC 0
-#endif
-
+// Cache geometry (L2/L3 runtime config lives in AxiSubsystem.cpp).
 
 constexpr int ICACHE_WAY_NUM = 4;
 constexpr int ICACHE_OFFSET_BITS = clog2(ICACHE_LINE_SIZE);

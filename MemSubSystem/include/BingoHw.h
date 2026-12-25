@@ -515,5 +515,3 @@ class BingoHw {
   bool evict_v_q_ = false;
   uint32_t evict_reg_q_ = 0;
 };
-
-inline BingoHw *g_bingo_llc = nullptr;
