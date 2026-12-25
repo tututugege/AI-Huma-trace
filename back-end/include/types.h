@@ -39,10 +39,12 @@ enum InstType : uint8_t {
   MUL,
   DIV,
   AMO,
-  FPOP // (not FP: that name is the F/D build macro)
+  FPOP, // (not FP: that name is the F/D build macro)
+  WRS_NTO,
+  SFENCE_INVAL
 };
 
-constexpr int INST_TYPE_COUNT = FPOP + 1;
+constexpr int INST_TYPE_COUNT = SFENCE_INVAL + 1;
 constexpr int INST_TYPE_WIDTH = bit_width_for_count(INST_TYPE_COUNT);
 
 // AMO Operations (funct7[6:2])

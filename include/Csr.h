@@ -36,7 +36,17 @@ enum enum_number_csr_code {
   number_mhartid = 0xf14,
   number_mconfigptr = 0xf15,
   number_misa = 0x301,
+  number_menvcfg = 0x30a,
+  number_senvcfg = 0x10a,
+  number_stimecmp = 0x14d,
+  number_mcounteren = 0x306,
+  number_scounteren = 0x106,
+  number_mcountinhibit = 0x320,
+  number_mcycle = 0xb00,
+  number_minstret = 0xb02,
+  number_cycle = 0xc00,
   number_time = 0xc01,
+  number_instret = 0xc02,
   number_timeh = 0xc81,
 };
 
@@ -62,7 +72,15 @@ enum enum_csr {
   csr_satp,
   csr_mhartid,
   csr_misa,
-  csr_fcsr,   // F/D (CSR_NUM = 22)
+  csr_fcsr,          // F/D
+  csr_menvcfg,       // RVA22/23 light CSRs (CSR_NUM = 30)
+  csr_senvcfg,
+  csr_stimecmp,
+  csr_mcounteren,
+  csr_scounteren,
+  csr_mcountinhibit,
+  csr_mcycle,
+  csr_minstret,
 };
 
 inline int cvt_number_to_csr(int csr_idx) {
@@ -117,10 +135,28 @@ inline int cvt_number_to_csr(int csr_idx) {
   case number_frm:
   case number_fcsr:
     return csr_fcsr;
+  case number_menvcfg:
+    return csr_menvcfg;
+  case number_senvcfg:
+    return csr_senvcfg;
+  case number_stimecmp:
+    return csr_stimecmp;
+  case number_mcounteren:
+    return csr_mcounteren;
+  case number_scounteren:
+    return csr_scounteren;
+  case number_mcountinhibit:
+    return csr_mcountinhibit;
+  case number_mcycle:
+  case number_cycle:
+    return csr_mcycle;
+  case number_minstret:
+  case number_instret:
+    return csr_minstret;
   case number_time:
   case number_timeh:
     std::fprintf(stderr,
-                 "Fatal: CSR 0x%x (time/timeh) is not implemented in Csr RegFile\n",
+                 "Fatal: CSR 0x%x (time/timeh) is not stored in CSR_RegFile (read via Csr::read)\n",
                  csr_idx);
     std::abort();
   default:
@@ -141,6 +177,8 @@ public:
     reg<XLEN> CSR_RegFile[CSR_NUM];
     reg<2> privilege  = 0b11;
     bool seip_ext     = false;   // D12: external SEIP line (PLIC/XPS_INTC), OR'd with seip_sw in CSR_RegFile[csr_mip]
+    uint64_t mtime_q  = 0;       // 1-cycle registered CLINT mtime (matches RTL csr_regfile::regs_q[R_MTIME])
+    bool stip_hw_q    = false;   // 1-cycle registered (mtime_q >= stimecmp_q) (matches RTL stip_hw_q)
   };
   const Regs &q() const { return q_; }
   Regs &q_mut() { return q_; }   // checkpoint restore only (then refresh())
@@ -163,13 +201,18 @@ public:
 
   void refresh();   // the views after the registers changed (seq, checkpoint restore)
   void seq();
-  // D12: effective mip/sip ORs seip_ext with software-written seip_sw (stored in CSR_RegFile[csr_mip] bit 9).
+  // D12 + Sstc: effective mip/sip ORs seip_ext with seip_sw, and replaces STIP with stip_hw_q when menvcfg.STCE == 1.
   reg<XLEN> effective_mip() const {
-    return q_.CSR_RegFile[csr_mip] | (q_.seip_ext ? reg<XLEN>(1u << 9) : reg<XLEN>(0));
+    reg<XLEN> m = q_.CSR_RegFile[csr_mip] | (q_.seip_ext ? reg<XLEN>(1u << 9) : reg<XLEN>(0));
+    if ((q_.CSR_RegFile[csr_menvcfg] & (reg<XLEN>(1) << 63)) != 0) {
+      m = (m & ~reg<XLEN>(1u << 5)) | (q_.stip_hw_q ? reg<XLEN>(1u << 5) : reg<XLEN>(0));
+    }
+    return m;
   }
   reg<XLEN> read(int idx) const {
     if (idx == number_mip) return effective_mip();
     if (idx == number_sip) return effective_mip() & (q_.CSR_RegFile[csr_mideleg] & reg<XLEN>(0x222u));
+    if (idx == number_time) return q_.mtime_q;
     return q_.CSR_RegFile[cvt_number_to_csr(idx)];
   }   // the read port (a combinational read of the register file)
 

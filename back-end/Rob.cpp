@@ -31,8 +31,10 @@ inline bool is_semihost_marker(xlen_t pc) {
 inline bool rob_is_complete(const Uop &u) { return u.cplt_mask == u->expect_mask; }
 inline InstType rob_type(const Uop &u) { return decode_inst_type(u->type); }
 inline bool rob_is_exception(const Uop &u) { return rob_is_mem_fault(u) || u.illegal_inst || rob_type(u) == ECALL; }
-// D01/D02/D05/D07: ROB-head commit-time privilege/RO/TVM/TSR check against committed CSR status (mirrors RTL rob_pkg::rob_is_priv_illegal).
-inline bool rob_is_priv_illegal(const Uop &u, uint8_t priv, xlen_t mstatus) {
+// D01/D02/D05/D07 + Sstc/Zicntr/Zawrs/Svinval: ROB-head commit-time privilege/RO/TVM/TW/TSR/counteren check
+// against committed CSR status (mirrors RTL rob_pkg::rob_is_sys_priv_illegal / rob_is_csr_word_illegal).
+inline bool rob_is_priv_illegal(const Uop &u, uint8_t priv, xlen_t mstatus,
+                                bool menvcfg_stce, uint8_t mcounteren, uint8_t scounteren) {
   const InstType t = rob_type(u);
   const bool tvm = ((mstatus >> 20) & 1u) != 0;
   const bool tw  = ((mstatus >> 21) & 1u) != 0;
@@ -44,18 +46,31 @@ inline bool rob_is_priv_illegal(const Uop &u, uint8_t priv, xlen_t mstatus) {
     const bool csr_we = rw_family || (u->imm != 0);
     const bool ro_we = (((csr_addr >> 10) & 3u) == 3u) && csr_we;
     const bool tvm_satp = (csr_addr == number_satp) && (priv == 1u) && tvm;
-    return (priv < min_priv) || ro_we || tvm_satp;
+    const bool stimecmp_ill = (csr_addr == number_stimecmp) && (priv == 1u) &&
+                              !(menvcfg_stce && ((mcounteren & 2u) != 0));
+    bool cntr_ill = false;
+    if (csr_addr == number_cycle || csr_addr == number_time || csr_addr == number_instret) {
+      const uint32_t cbit = csr_addr - number_cycle;
+      if (priv == 1u) cntr_ill = ((mcounteren >> cbit) & 1u) == 0;
+      else if (priv == 0u) cntr_ill = (((mcounteren & scounteren) >> cbit) & 1u) == 0;
+    }
+    return (priv < min_priv) || ro_we || tvm_satp || stimecmp_ill || cntr_ill;
   }
   if (t == MRET) return priv != 3u;
   if (t == SRET) return (priv == 0u) || (priv == 1u && tsr);
   if (t == SFENCE_VMA) return (priv == 0u) || (priv == 1u && tvm);
+  if (t == SFENCE_INVAL) return priv == 0u;
   if (t == WFI) return (priv == 0u) || (priv == 1u && tw);
+  if (t == WRS_NTO) return (priv != 3u) && tw;
   return false;
 }
-inline bool rob_is_wfi(const Uop &u) { return rob_type(u) == WFI; }
+inline bool rob_is_wfi(const Uop &u) {
+  const InstType t = rob_type(u);
+  return t == WFI || t == WRS_NTO;
+}
 inline bool rob_is_fence(const Uop &u) {
   const InstType t = rob_type(u);
-  return t == FENCE || t == FENCE_I || t == SFENCE_VMA;
+  return t == FENCE || t == FENCE_I || t == SFENCE_VMA || t == SFENCE_INVAL;
 }
 // Instructions that must retire alone and redirect the front-end.
 inline bool rob_is_flush_inst(const Uop &u) {
@@ -151,6 +166,7 @@ void Rob::commit() {
   bc.page_fault_inst = bc.page_fault_load = bc.page_fault_store = bc.misalign_load = bc.misalign_store = bc.illegal_inst = false;
   out.rob2csr.commit = false;
   out.rob2csr.interrupt_resp = false;
+  out.rob2csr.retire_cnt = 0;
   // BPU commit credits: the control-flow instructions of the prefix may not exceed the free BPU update-queue entries and the
   // fetch-block ends may not exceed the free uBTB train-queue entries (the BPU queues drop instead of back-pressuring). Both
   // come from registers only: the BPU occupancy at the start of the cycle minus what this ROB committed last cycle (those
@@ -169,13 +185,16 @@ void Rob::commit() {
   const bool intr = csr_state().interrupt_req();
   const uint8_t cur_priv = static_cast<uint8_t>(csr_state().status.privilege);
   const xlen_t cur_mstatus = csr_state().status.mstatus;
+  const bool cur_stce = static_cast<bool>(csr_state().status.menvcfg_stce);
+  const uint8_t cur_mcounteren = static_cast<uint8_t>(csr_state().status.mcounteren);
+  const uint8_t cur_scounteren = static_cast<uint8_t>(csr_state().status.scounteren);
   int n = 0;
   bool single = false;
   bool h_priv_ill = false;
   if (q.c_count > 0 && !mispred && !ren_walking) {
     const Uop &h = q.cent(q.c_head).uop;
     const bool h_alone = rob_is_flush_inst(h) || rob_is_fence(h) || rob_is_wfi(h);
-    h_priv_ill = rob_is_priv_illegal(h, cur_priv, cur_mstatus);
+    h_priv_ill = rob_is_priv_illegal(h, cur_priv, cur_mstatus, cur_stce, cur_mcounteren, cur_scounteren);
     if (intr) {
       single = true;  // the interrupt is taken on the head instruction (it retires with it)
     } else if (vio_pend) {
@@ -207,6 +226,7 @@ void Rob::commit() {
     if (k == 0 && single && !intr && h_priv_ill) out.rob_commit.commit_entry[k].uop.illegal_inst = true;
   }
   if (single) single_actions(q.cent(q.c_head).uop, h_priv_ill);
+  out.rob2csr.retire_cnt = (bc.exception || bc.flush_self) ? 0u : static_cast<uint8_t>(n);
 
 
   // the dispatch stage allocates from the tail of the registered state (entries freed this cycle are reused next cycle)
@@ -233,7 +253,7 @@ void Rob::commit() {
 void Rob::single_actions(const Uop &u, bool priv_illegal) {
   auto &bc = out.rob_bcast;
   const bool flush_inst = rob_is_flush_inst(u), wfi = rob_is_wfi(u), intr = out.rob2csr.interrupt_resp;
-  if (flush_inst || intr || wfi) {
+  if (flush_inst || intr || wfi || priv_illegal) {
     xlen_t pc = 0;
     if (flush_inst || intr || priv_illegal) {
       Assert(!is_empty());

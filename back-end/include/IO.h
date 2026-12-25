@@ -304,6 +304,7 @@ struct CsrInterruptInjectIO {
   wire<1> supervisor_external_irq_pending = {};
   wire<1> timer_irq_pending_valid = {};
   wire<1> timer_irq_pending = {};
+  uint64_t mtime = 0;   // CLINT live mtime for Zicntr time CSR & Sstc stimecmp
 };
 
 struct CsrStatusIO {
@@ -312,6 +313,9 @@ struct CsrStatusIO {
   wire<XLEN> mstatus = {};
   wire<XLEN> satp = {};
   wire<2> privilege = {};
+  wire<1> menvcfg_stce = {};
+  wire<3> mcounteren = {};
+  wire<3> scounteren = {};
 };
 
 // What the commit does to the CSR file at the clock edge (Csr::seq): the interrupt is taken, a CSR instruction writes
@@ -325,6 +329,7 @@ struct RobCsrIO {
   wire<32> wcmd = {};
   wire<XLEN> wdata = {};
   wire<1> fs_dirty = {};
+  uint8_t retire_cnt = 0;    // non-trapping instructions committed this cycle (0..COMMIT_WIDTH) for minstret
 };
 
 struct PtwWalkReq {

@@ -16,6 +16,9 @@ bool is_known_csr(uint32_t c) {
   case number_stvec: case number_scause: case number_sscratch: case number_stval: case number_sstatus:
   case number_sie: case number_sip: case number_satp: case number_mhartid: case number_misa:
   case number_mvendorid: case number_marchid: case number_mimpid: case number_mconfigptr:
+  case number_menvcfg: case number_senvcfg: case number_stimecmp:
+  case number_mcounteren: case number_scounteren: case number_mcountinhibit:
+  case number_mcycle: case number_minstret: case number_cycle: case number_time: case number_instret:
     return true;
   case number_fflags: case number_frm: case number_fcsr:
     return true;
@@ -158,12 +161,28 @@ DecodedInst decode_inst(uint32_t inst) {
         set(true, true, !r.src2_is_imm, CSR);
         r.imm = ra;  // zimm for the immediate forms
       }
+    } else if (f3 == 0b100) {  // Zimop: mop.r.0..31 & mop.rr.0..7 -> addi rd, x0, 0
+      const bool is_zimop = ((inst & 0xB3C0707Fu) == 0x81C04073u) ||
+                            ((inst & 0xB200707Fu) == 0x82004073u);
+      if (is_zimop) {
+        set(true, true, false, ADD);
+        r.rs1 = 0;
+        r.f3 = 0;
+        r.src2_is_imm = true;
+        r.imm = 0;
+      } else {
+        set(false, false, false, NOP);
+        r.illegal = true;
+      }
     } else if (inst == INST_ECALL) set(false, false, false, ECALL);
     else if (inst == INST_EBREAK) set(false, false, false, EBREAK);
     else if (inst == INST_MRET) set(false, false, false, MRET);
     else if (inst == INST_WFI) set(false, false, false, WFI);
     else if (inst == INST_SRET) set(false, false, false, SRET);
-    else if (f7 == 0b0001001 && f3 == 0 && rd == 0) set(false, true, true, SFENCE_VMA);
+    else if (inst == INST_WRS_NTO) set(false, false, false, WRS_NTO);
+    else if (inst == INST_WRS_STO) set(false, false, false, NOP);
+    else if ((f7 == 0b0001001 || f7 == 0b0001011) && f3 == 0 && rd == 0) set(false, true, true, SFENCE_VMA);
+    else if (inst == INST_SFENCE_W_INVAL || inst == INST_SFENCE_INVAL_IR) set(false, false, false, SFENCE_INVAL);
     else { set(false, false, false, NOP); r.illegal = true; }
     break;
   }

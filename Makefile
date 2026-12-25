@@ -33,7 +33,7 @@ CXXFLAGS += $(ZLIB_CFLAGS)
 # deliberately when the model needs a newer function model. REFCPU_LIB / REFCPU_INC can still be given explicitly (e.g. the static
 # server builds), then they must match XLEN / RVC.
 FM_GIT ?= ./function-model
-FM_REV ?= 375e7c3
+FM_REV ?= 290d9ac
 FM_DIR := $(BUILD_DIR)/fm-$(FM_REV)-x$(XLEN)c$(RVC)
 REFCPU_LIB ?= $(FM_DIR)/librefcpu.a
 REFCPU_INC ?= $(FM_DIR)/include/api/

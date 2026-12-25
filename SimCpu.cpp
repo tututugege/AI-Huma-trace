@@ -26,7 +26,10 @@ void SimCpu::install_arch_state(const CPU_state &state, uint8_t privilege) {
   constexpr int kStateCsrNum = static_cast<int>(sizeof(state.csr) / sizeof(state.csr[0]));
   static_assert(kStateCsrNum <= CSR_NUM, "CPU_state::csr exceeds CSR_NUM");
   for (int i = 0; i < kStateCsrNum; i++) csr.q_mut().CSR_RegFile[i] = state.csr[i];
+  for (int i = kStateCsrNum; i < CSR_NUM; i++) csr.q_mut().CSR_RegFile[i] = 0;
   csr.q_mut().CSR_RegFile[csr_fcsr] = state.fcsr;
+  csr.q_mut().mtime_q = 0;
+  csr.q_mut().stip_hw_q = false;
   csr.refresh();
   back.install_arch_state(state);
 }

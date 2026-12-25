@@ -15,7 +15,7 @@ inline bool is_int_steer_inst(const Uop &inst) {
   const InstType t = decode_inst_type(inst->type);
   return t == ADD || t == MUL || t == NOP || t == FENCE || t == ECALL ||
          t == MRET || t == SRET || t == SFENCE_VMA || t == FENCE_I ||
-         t == EBREAK || t == WFI;
+         t == EBREAK || t == WFI || t == WRS_NTO || t == SFENCE_INVAL;
 }
 // Lossless 1-to-1 inverse of RVC expansion for the only valid RVC instructions that can trap illegal_inst
 // (c.fld / c.fsd / c.fldsp / c.fsdsp when mstatus.FS == 0): rs1 == x2 distinguishes SP-relative forms.
@@ -467,8 +467,10 @@ int Dispatch::decompose_inst(const Uop &inst, UopPacket *out) {
   case SRET:       add(UK_INT, UOP_SRET); break;
   case SFENCE_VMA: add(UK_INT, UOP_SFENCE_VMA); break;
   case FENCE_I:    add(UK_INT, UOP_FENCE_I); break;
-  case EBREAK:     add(UK_INT, UOP_EBREAK); break;
-  case WFI:        add(UK_INT, UOP_WFI); break;
+  case EBREAK:       add(UK_INT, UOP_EBREAK); break;
+  case WFI:          add(UK_INT, UOP_WFI); break;
+  case WRS_NTO:      add(UK_INT, UOP_ADD); break;
+  case SFENCE_INVAL: add(UK_INT, UOP_FENCE); break;
   default: Assert(0 && "unknown instruction");
   }
 

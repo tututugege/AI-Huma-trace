@@ -65,6 +65,9 @@ public:
 
     update_external_irq();
     update_timer_irq();
+    if (csr_interrupt_inject != nullptr) {
+      csr_interrupt_inject->mtime = effective_timer_value();
+    }
   }
 
   static bool is_modeled_mmio(uint32_t paddr) {
@@ -238,6 +241,9 @@ public:
   void tick() {
     update_timer_irq();
     update_external_irq();
+    if (csr_interrupt_inject != nullptr) {
+      csr_interrupt_inject->mtime = effective_timer_value();
+    }
   }
 
 private:
@@ -279,6 +285,9 @@ private:
     timer_offset_ = 0;
     timer_cmp_ = UINT64_MAX;
     update_timer_irq();
+    if (csr_interrupt_inject != nullptr) {
+      csr_interrupt_inject->mtime = effective_timer_value();
+    }
   }
 
   void update_timer_irq() {

@@ -13,13 +13,22 @@ constexpr xlen_t kSstatusWriteMask = 0x00000000000c6122ull;  // MXR|SUM|FS|SPP|S
 constexpr xlen_t kMstatusWriteMask = 0x00000000007e79aaull;  // TSR|TW|TVM|MXR|SUM|MPRV|FS|MPP|SPP|MPIE|SPIE|MIE|SIE
 constexpr xlen_t kMstatusReset = 0x0000000A00000000ull;
 constexpr xlen_t kMedelegWriteMask = 0x000000000000b3feull;  // D10: Spike RV64GC+Sv39 WARL mask
+constexpr xlen_t kMenvcfgWriteMask = 0x8000000000000001ull;  // RVA22/23: STCE (bit 63) | FIOM (bit 0)
+constexpr xlen_t kSenvcfgWriteMask = 0x0000000000000001ull;  // RVA22/23: FIOM (bit 0)
+constexpr xlen_t kCounterenWriteMask = 0x0000000000000007ull;     // Zicntr: IR | TM | CY
+constexpr xlen_t kMcountinhibitWriteMask = 0x0000000000000005ull; // Zicntr: IR (bit 2) | CY (bit 0)
+constexpr xlen_t kMenvcfgStce = xlen_t(1) << 63;
 // Interrupt CSRs per the privileged spec (no N extension, same as the function model):
 // mie holds SSIE/MSIE/STIE/MTIE/SEIE/MEIE (0xaaa); mip SW-writable bits are SSIP/STIP/SEIP (0x222, D11);
 // mideleg holds SSI/STI/SEI (0x222); sip can only write SSIP (0x2).
 constexpr uint32_t kMipWriteMask = 0x00000222u, kMieMask = 0x00000aaau, kDelegBits = 0x00000222u;
 
 inline xlen_t eff_mip(const Csr::Regs &q) {
-  return q.CSR_RegFile[csr_mip] | (q.seip_ext ? xlen_t(MIP_SEIP) : xlen_t(0));
+  xlen_t m = q.CSR_RegFile[csr_mip] | (q.seip_ext ? xlen_t(MIP_SEIP) : xlen_t(0));
+  if ((q.CSR_RegFile[csr_menvcfg] & kMenvcfgStce) != 0) {
+    m = (m & ~xlen_t(MIP_STIP)) | (q.stip_hw_q ? xlen_t(MIP_STIP) : xlen_t(0));
+  }
+  return m;
 }
 
 // Interrupts that can be taken now, split by the privilege level that handles them (D16).
@@ -50,10 +59,14 @@ IrqState eval_interrupts(xlen_t mstatus, xlen_t mie, xlen_t mip, xlen_t mideleg,
 }  // namespace
 
 void Csr::init() {
+  for (int i = 0; i < CSR_NUM; i++) q_.CSR_RegFile[i] = 0;
   q_.CSR_RegFile[csr_misa] = (xlen_t(2) << 62) | (0x14112B | (kRvc ? 4 : 0));   // MXL = 2: U/S/M, RV64 I/A/M/B/F/D
   q_.CSR_RegFile[csr_mstatus] = kMstatusReset;
   q_.CSR_RegFile[csr_sstatus] = kMstatusReset & kSstatusMask;
+  q_.privilege = 0b11;
   q_.seip_ext = false;
+  q_.mtime_q = 0;
+  q_.stip_hw_q = false;
   refresh();
 }
 
@@ -64,6 +77,9 @@ void Csr::refresh() {
   status.sstatus = q.CSR_RegFile[csr_sstatus];
   status.satp = q.CSR_RegFile[csr_satp];
   status.privilege = q.privilege;
+  status.menvcfg_stce = (q.CSR_RegFile[csr_menvcfg] & kMenvcfgStce) != 0;
+  status.mcounteren = static_cast<uint8_t>(q.CSR_RegFile[csr_mcounteren] & 0x7u);
+  status.scounteren = static_cast<uint8_t>(q.CSR_RegFile[csr_scounteren] & 0x7u);
   const IrqState irq = eval_interrupts(q.CSR_RegFile[csr_mstatus], q.CSR_RegFile[csr_mie], eff_mip(q),
                                        q.CSR_RegFile[csr_mideleg], q.privilege);
   irq_req_ = irq.to_m() || irq.to_s();
@@ -233,10 +249,11 @@ void Csr::csr_write(const Regs &q, Regs &d) {
   if (!(w.commit && w.we)) return;
 
   const int csr_idx = w.idx;
-  // D02/D03: mhartid and misa (plus mandatory RO-0 Machine Info CSRs) are hardwired read-only
+  // D02/D03: mhartid and misa (plus mandatory RO-0 Machine Info CSRs and RO Zicntr aliases) are hardwired read-only
   if (csr_idx == number_mhartid || csr_idx == number_misa) return;
   if (csr_idx == number_mvendorid || csr_idx == number_marchid ||
       csr_idx == number_mimpid || csr_idx == number_mconfigptr) return;
+  if (csr_idx == number_cycle || csr_idx == number_time || csr_idx == number_instret) return;
 
   // D12: for mip/sip RMW, old_val reads stored software bits (seip_sw only, NOT seip_ext).
   const xlen_t deleg = q.CSR_RegFile[csr_mideleg] & kDelegBits;
@@ -258,8 +275,11 @@ void Csr::csr_write(const Regs &q, Regs &d) {
   if (csr_idx == number_mie || csr_idx == number_sie) {
     write_pair(csr_mie, csr_sie, csr_idx == number_sie, kMieMask, deleg, deleg);
   } else if (csr_idx == number_mip || csr_idx == number_sip) {
-    // D11: mip software write mask is 0x222 (preserves RO HW bits MSIP/MTIP/MEIP in CSR_RegFile[csr_mip])
-    write_pair(csr_mip, csr_sip, csr_idx == number_sip, kMipWriteMask, MIP_SSIP & deleg, deleg);
+    // D11 + Sstc: mip software write mask is 0x222 (0x202 when menvcfg.STCE == 1, STIP is RO to SW)
+    const xlen_t mip_wmask = ((q.CSR_RegFile[csr_menvcfg] & kMenvcfgStce) != 0)
+                                 ? (xlen_t(kMipWriteMask) & ~xlen_t(MIP_STIP))
+                                 : xlen_t(kMipWriteMask);
+    write_pair(csr_mip, csr_sip, csr_idx == number_sip, mip_wmask, MIP_SSIP & deleg, deleg);
     d.CSR_RegFile[csr_sip] = eff_mip(d) & deleg;
   } else if (csr_idx == number_mideleg) {
     d.CSR_RegFile[csr_mideleg] = wdata & kDelegBits;
@@ -288,6 +308,18 @@ void Csr::csr_write(const Regs &q, Regs &d) {
   } else if (csr_idx == number_satp) {
     // rv64: only Bare (0) and Sv39 (8) are implemented; any other mode leaves satp unchanged (as in the function model)
     if (!((wdata >> 60) != 0 && (wdata >> 60) != 8)) d.CSR_RegFile[csr_satp] = wdata;
+  } else if (csr_idx == number_menvcfg) {
+    d.CSR_RegFile[csr_menvcfg] = wdata & kMenvcfgWriteMask;
+    if ((d.CSR_RegFile[csr_menvcfg] & kMenvcfgStce) != 0) {
+      d.CSR_RegFile[csr_mip] &= ~xlen_t(MIP_STIP);  // Sstc: clear sw stip when STCE=1
+    }
+    d.CSR_RegFile[csr_sip] = eff_mip(d) & deleg;
+  } else if (csr_idx == number_senvcfg) {
+    d.CSR_RegFile[csr_senvcfg] = wdata & kSenvcfgWriteMask;
+  } else if (csr_idx == number_mcounteren || csr_idx == number_scounteren) {
+    d.CSR_RegFile[cvt_number_to_csr(csr_idx)] = wdata & kCounterenWriteMask;
+  } else if (csr_idx == number_mcountinhibit) {
+    d.CSR_RegFile[csr_mcountinhibit] = wdata & kMcountinhibitWriteMask;
   } else {
     d.CSR_RegFile[cvt_number_to_csr(csr_idx)] = wdata;
   }
@@ -300,5 +332,17 @@ void Csr::seq() {
   exception(q, &q_);
   csr_write(q, q_);
   interrupt_inject();
+  // Sstc & Zicntr: 1-cycle registered mtime_q / stip_hw_q and cycle/instret counters (matches RTL csr_regfile.sv)
+  q_.mtime_q = in.csr_interrupt_inject_io->mtime;
+  q_.stip_hw_q = (q.mtime_q >= q.CSR_RegFile[csr_stimecmp]);
+  const bool mcycle_wr = in.rob2csr->commit && in.rob2csr->we && (in.rob2csr->idx == number_mcycle);
+  const bool minstret_wr = in.rob2csr->commit && in.rob2csr->we && (in.rob2csr->idx == number_minstret);
+  if (!mcycle_wr && ((q.CSR_RegFile[csr_mcountinhibit] & 1u) == 0)) {
+    q_.CSR_RegFile[csr_mcycle] = q.CSR_RegFile[csr_mcycle] + 1;
+  }
+  if (!minstret_wr && ((q.CSR_RegFile[csr_mcountinhibit] & 4u) == 0) && in.rob2csr->retire_cnt != 0) {
+    q_.CSR_RegFile[csr_minstret] = q.CSR_RegFile[csr_minstret] + in.rob2csr->retire_cnt;
+  }
+  q_.CSR_RegFile[csr_sip] = eff_mip(q_) & (q_.CSR_RegFile[csr_mideleg] & kDelegBits);
   refresh();
 }

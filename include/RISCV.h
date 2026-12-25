@@ -6,6 +6,10 @@
 #define INST_MRET 0x30200073
 #define INST_SRET 0x10200073
 #define INST_WFI 0x10500073
+#define INST_WRS_NTO 0x00d00073
+#define INST_WRS_STO 0x01d00073
+#define INST_SFENCE_W_INVAL 0x18000073
+#define INST_SFENCE_INVAL_IR 0x18100073
 #define INST_NOP 0x00000013
 
 const std::string reg_names[32] = {

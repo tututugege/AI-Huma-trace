@@ -283,7 +283,7 @@ constexpr int LSU_WCB_ENQ_W = 4;
 #ifndef CFG_LSU_PIPE_RP
 #define CFG_LSU_PIPE_RP 4
 #endif
-constexpr int CSR_NUM = 22;   // F/D: + the fcsr register (fflags / frm / fcsr)
+constexpr int CSR_NUM = 30;   // 21 base + fcsr + 8 RVA22/23 CSRs (menvcfg/senvcfg/stimecmp/mcounteren/scounteren/mcountinhibit/mcycle/minstret)
 
 constexpr int ROB_BANK_NUM = DECODE_WIDTH;
 #ifndef CFG_ROB_NUM
