@@ -86,15 +86,22 @@ inline X mimmI(uint32_t i) { return xs(msext(mbits(i, 31, 20), 12)); }
 inline X mimmS(uint32_t i) { return xs(msext((mbits(i, 31, 25) << 5) | mbits(i, 11, 7), 12)); }
 inline X rolx(X x, X s) { s &= XL - 1; return s ? (x << s) | (x >> (XL - s)) : x; }
 inline X rorx(X x, X s) { s &= XL - 1; return s ? (x >> s) | (x << (XL - s)) : x; }
+inline uint32_t rol32(uint32_t x, uint32_t s) { s &= 31u; return s ? (x << s) | (x >> (32u - s)) : x; }
+inline uint32_t ror32(uint32_t x, uint32_t s) { s &= 31u; return s ? (x >> s) | (x << (32u - s)) : x; }
 inline X clzx(X a) { return a == 0 ? XL : (XL == 32 ? __builtin_clz((uint32_t)a) : __builtin_clzll((uint64_t)a)); }
 inline X ctzx(X a) { return a == 0 ? XL : (XL == 32 ? __builtin_ctz((uint32_t)a) : __builtin_ctzll((uint64_t)a)); }
 inline X popx(X a) { return XL == 32 ? __builtin_popcount((uint32_t)a) : __builtin_popcountll((uint64_t)a); }
 inline X bswapx(X a) { return XL == 32 ? (X)__builtin_bswap32((uint32_t)a) : (X)__builtin_bswap64((uint64_t)a); }
-inline uint32_t clmul(uint32_t a, uint32_t b, int mode) {  // rv32 only: 0 clmul, 1 clmulr, 2 clmulh
-  uint64_t r = 0;
-  for (int i = 0; i < 32; i++)
-    if (b >> i & 1) r ^= (uint64_t)a << i;
-  return mode == 0 ? (uint32_t)r : mode == 2 ? (uint32_t)(r >> 32) : (uint32_t)(r >> 31);
+inline X clmulx(X a, X b, int mode) {  // 0 clmul, 1 clmulr, 2 clmulh
+  X out = 0;
+  if (mode == 0) {
+    for (int i = 0; i < XL; i++) if ((b >> i) & 1) out ^= (a << i);
+  } else if (mode == 1) {
+    for (int i = 0; i < XL; i++) if ((b >> i) & 1) out ^= (a >> (XL - 1 - i));
+  } else {
+    for (int i = 1; i < XL; i++) if ((b >> i) & 1) out ^= (a >> (XL - i));
+  }
+  return out;
 }
 
 // funct7 of the shift-immediate group: rv32 compares the 7 bits, rv64 the upper 6 (shamt[5] is bit 25)
@@ -143,19 +150,28 @@ inline bool eval_alu(uint32_t in, X pc, X a, X b, X &r) {
     }
     return false;
   }
-  if (XL == 64 && op == 0x1b) {  // OP-IMM-32
+  if (XL == 64 && op == 0x1b) {  // OP-IMM-32 (RV64I + Zba/Zbb)
     const uint32_t sh = rs2f, a32 = (uint32_t)a;
     switch (f3) {
     case 0: r = xs((int32_t)(a32 + (uint32_t)mimmI(in))); return true;
-    case 1: if (f7 == 0x00) { r = xs((int32_t)(a32 << sh)); return true; } return false;
+    case 1:
+      if (f7 == 0x00) { r = xs((int32_t)(a32 << sh)); return true; }                  // slliw
+      if (fx == MS_K(0x04)) { r = (X)a32 << mbits(in, 25, 20); return true; }         // slli.uw (6-bit shamt)
+      if (f7 == 0x30) {
+        if (rs2f == 0) { r = a32 == 0 ? 32 : (X)__builtin_clz(a32); return true; }    // clzw
+        if (rs2f == 1) { r = a32 == 0 ? 32 : (X)__builtin_ctz(a32); return true; }    // ctzw
+        if (rs2f == 2) { r = (X)__builtin_popcount(a32); return true; }               // cpopw
+      }
+      return false;
     case 5:
-      if (f7 == 0x00) { r = xs((int32_t)(a32 >> sh)); return true; }
-      if (f7 == 0x20) { r = xs((int32_t)a32 >> sh); return true; }
+      if (f7 == 0x00) { r = xs((int32_t)(a32 >> sh)); return true; }                  // srliw
+      if (f7 == 0x20) { r = xs((int32_t)a32 >> sh); return true; }                    // sraiw
+      if (f7 == 0x30) { r = xs((int32_t)ror32(a32, sh)); return true; }               // roriw
       return false;
     }
     return false;
   }
-  if (XL == 64 && op == 0x3b) {  // OP-32
+  if (XL == 64 && op == 0x3b) {  // OP-32 (RV64IM + Zba/Zbb/Zbkb)
     const uint32_t a32 = (uint32_t)a, b32 = (uint32_t)b;
     switch (f7) {
     case 0x00:
@@ -187,6 +203,19 @@ inline bool eval_alu(uint32_t in, X pc, X a, X b, X &r) {
         return true;
       case 7: r = b32 == 0 ? xs((int32_t)a32) : xs((int32_t)(a32 % b32)); return true;
       }
+      return false;
+    case 0x04:
+      if (f3 == 0) { r = (X)a32 + b; return true; }                                   // add.uw
+      if (f3 == 4) { r = xs((int32_t)((a32 & 0xffffu) | (b32 << 16))); return true; } // packw / zext.h (rs2=x0)
+      return false;
+    case 0x10:
+      if (f3 == 2) { r = ((X)a32 << 1) + b; return true; }                            // sh1add.uw
+      if (f3 == 4) { r = ((X)a32 << 2) + b; return true; }                            // sh2add.uw
+      if (f3 == 6) { r = ((X)a32 << 3) + b; return true; }                            // sh3add.uw
+      return false;
+    case 0x30:
+      if (f3 == 1) { r = xs((int32_t)rol32(a32, b32)); return true; }                 // rolw
+      if (f3 == 5) { r = xs((int32_t)ror32(a32, b32)); return true; }                 // rorw
       return false;
     }
     return false;
@@ -251,9 +280,9 @@ inline bool eval_alu(uint32_t in, X pc, X a, X b, X &r) {
       return false;
     case 0x05:
       switch (f3) {
-      case 1: if (XL != 32) return false; r = clmul((uint32_t)a, (uint32_t)b, 0); return true;
-      case 2: if (XL != 32) return false; r = clmul((uint32_t)a, (uint32_t)b, 1); return true;
-      case 3: if (XL != 32) return false; r = clmul((uint32_t)a, (uint32_t)b, 2); return true;
+      case 1: r = clmulx(a, b, 0); return true;
+      case 2: r = clmulx(a, b, 1); return true;
+      case 3: r = clmulx(a, b, 2); return true;
       case 4: r = (SX)a < (SX)b ? a : b; return true;
       case 5: r = a < b ? a : b; return true;
       case 6: r = (SX)a > (SX)b ? a : b; return true;
@@ -270,7 +299,10 @@ inline bool eval_alu(uint32_t in, X pc, X a, X b, X &r) {
       if (f3 == 5) { r = (a >> (b & sm)) & 1; return true; }
       return false;
     case 0x34: if (f3 == 1) { r = a ^ ((X)1 << (b & sm)); return true; } return false;
-    case 0x04: if (XL == 32 && f3 == 4 && rs2f == 0) { r = a & 0xffff; return true; } return false;   // zext.h (rv32; on rv64 it is op 0x3b)
+    case 0x04:
+      if (f3 == 4) { const X lo_mask = ((X)1 << (XL / 2)) - 1; r = (a & lo_mask) | (b << (XL / 2)); return true; } // pack / zext.h (rv32)
+      if (f3 == 7) { r = (a & 0xffu) | ((b & 0xffu) << 8); return true; }                                          // packh
+      return false;
     case 0x07:
       if (f3 == 5) { r = (b == 0) ? 0 : a; return true; }   // czero.eqz (Zicond)
       if (f3 == 7) { r = (b != 0) ? 0 : a; return true; }   // czero.nez (Zicond)
