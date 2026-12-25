@@ -10,7 +10,7 @@ void RealLsu::cal() {
   if (ctx->perf.pmu.enabled) {
     uint8_t mw = 0;
     for (uint32_t m = pcur.ldq_mask; m; m &= m - 1) {
-      if (pcur.ldq[__builtin_ctz(m)].mdp_blk) mw++;
+      if (pq_.ldq.q(__builtin_ctz(m)).mdp_blk) mw++;
     }
     g_pmu_back.mdp_wait_cycles = mw;
   }
