@@ -703,6 +703,8 @@ void Exu::compute_fpu_wb_due(int64_t next_cyc, uint8_t bank_now[FPRF_WR_BANK_NUM
   }
   // Depth-2 pipelined ops (FMISC / I2F) sitting in port_slot at end of cycle C will enter PIPE at C+1 (next_cyc)
   // and complete at next_cyc + 2 - 1 = next_cyc + 1.
+  // Note: all FP-writeback FUs have latency >= 2 (static_assert on FP_*_LAT); FuMode::SINGLE units (e.g., AGU
+  // carrying UOP_LOAD flw/fld) do NOT write back to FPRF on next_cyc and must not consume bank_now capacity.
   for (int p = 0; p < ISSUE_WIDTH; p++) {
     if (!port_slot_valid[p]) continue;
     const ExuInst &sl = port_slot[p];
@@ -711,8 +713,7 @@ void Exu::compute_fpu_wb_due(int64_t next_cyc, uint8_t bank_now[FPRF_WR_BANK_NUM
     for (int fu : port_fus[p]) {
       const FuUnit &f = units[fu];
       if (!(f.support_mask & bit)) continue;
-      if (f.mode == FuMode::SINGLE) add_due(bank_now, sl->dest_preg);
-      else if (f.mode == FuMode::PIPE && f.depth == 2) add_due(bank_next, sl->dest_preg);
+      if (f.mode == FuMode::PIPE && f.depth == 2) add_due(bank_next, sl->dest_preg);
       break;
     }
   }
