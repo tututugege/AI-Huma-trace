@@ -30,17 +30,23 @@ static uint32_t rand_func3(std::mt19937_64 &rng) {
   return kF3[rng() & 3u];
 }
 
-static uint32_t rand_paddr(std::mt19937_64 &rng, uint32_t hotspot_base) {
-  static constexpr uint32_t kEdge[] = {
-      0x00000000u, 0x00000001u, 0x00000FFCu, 0x00000FFFu,
-      0x7FFFFFF8u, 0x7FFFFFFCu, 0x7FFFFFFEu, 0x7FFFFFFFu,
-      0x80000000u, 0x80000001u, 0x80000004u, 0x80000FFCu,
-      0xFFFFFFF8u, 0xFFFFFFFCu, 0xFFFFFFFEu, 0xFFFFFFFFu,
+static uint64_t rand_paddr(std::mt19937_64 &rng, uint64_t hotspot_base) {
+  static constexpr uint64_t kPaMask = (1ULL << PA_BITS) - 1ULL;
+  static constexpr uint64_t kEdge[] = {
+      0x000000000ULL, 0x000000001ULL, 0x000000FFFULL, 0x07FFFFFF8ULL,
+      0x07FFFFFFFULL, 0x080000000ULL, 0x0FFFFFFF8ULL, 0x0FFFFFFFCULL,
+      0x0FFFFFFFFULL, 0x100000000ULL, 0x100000004ULL, 0x180000000ULL,
+      0x180001000ULL, 0xFFFFFFFF8ULL, 0xFFFFFFFFCULL, 0xFFFFFFFFFULL,
   };
   const uint64_t r = rng() & 15u;
-  if (r < 4) return kEdge[rng() & 15u];
-  if (r < 11) return hotspot_base + static_cast<uint32_t>(rng() & 0x1Fu);
-  return static_cast<uint32_t>(rng());
+  if (r < 4) return kEdge[rng() & 15u] & kPaMask;
+  if (r < 9) return (hotspot_base + (rng() & 0x1Fu)) & kPaMask;
+  if (r < 13) {
+    // Same low-32 as hotspot_base but toggled 4 GiB slab bit (exercises pa_hi inequality!)
+    const uint64_t slab = (rng() & 3ULL) << 32;
+    return ((hotspot_base ^ slab) + (rng() & 0x1Fu)) & kPaMask;
+  }
+  return rng() & kPaMask;
 }
 
 static uint64_t rand_vaddr(std::mt19937_64 &rng, uint32_t hotspot_va_off) {
@@ -52,7 +58,7 @@ static uint64_t rand_vaddr(std::mt19937_64 &rng, uint32_t hotspot_va_off) {
   return hi | (rng() & 0xFFFu);
 }
 
-static PStq make_rand_stq(std::mt19937_64 &rng, uint32_t hotspot_pa, uint32_t hotspot_va) {
+static PStq make_rand_stq(std::mt19937_64 &rng, uint64_t hotspot_pa, uint32_t hotspot_va) {
   PStq e{};
   e.suppress = (rng() % 10u) == 0u;
   e.trp = (rng() & 7u) == 0u;
@@ -105,10 +111,11 @@ int main(int argc, char **argv) {
   LsuPipeState s{};
 
   constexpr uint64_t kIters = 200000;
-  uint64_t cov_hit_pa = 0, cov_hit_va = 0, cov_hit_unk_mdp = 0, cov_skip_unk = 0, cov_wrap = 0, cov_pa_wrap = 0;
+  uint64_t cov_hit_pa = 0, cov_hit_va = 0, cov_hit_unk_mdp = 0, cov_skip_unk = 0, cov_wrap = 0, cov_pa_wrap = 0, cov_hi_pa = 0;
 
   for (uint64_t it = 0; it < kIters; ++it) {
-    const uint32_t hotspot_pa = (rng() & 1u) ? 0x80001000u : 0x7FFFFFF0u;
+    static constexpr uint64_t kHotspots[4] = {0x080001000ULL, 0x180001000ULL, 0x0FFFFFFF0ULL, 0xFFFFFFFF0ULL};
+    const uint64_t hotspot_pa = kHotspots[rng() & 3u];
     const uint32_t hotspot_va = (rng() & 1u) ? 0x040u : 0xFF8u;
 
     // Periodically rebuild all 64 slots; otherwise apply incremental dirty updates via darr.w() + seq_with()
@@ -190,24 +197,29 @@ int main(int argc, char **argv) {
 
     if (ref.v) {
       if (ref.mdp_blk) ++cov_hit_unk_mdp;
-      else if (stq.q(ref.idx).pa_v) ++cov_hit_pa;
+      else if (stq.q(ref.idx).pa_v) {
+        ++cov_hit_pa;
+        if ((stq.q(ref.idx).paddr >> 32) != 0) ++cov_hi_pa;
+      }
       else if (stq.q(ref.idx).va_v) ++cov_hit_va;
     }
     if (ref.unk && ref.skip != 0) ++cov_skip_unk;
   }
 
   // Ensure every corner case was actually covered
-  if (!cov_hit_pa || !cov_hit_va || !cov_hit_unk_mdp || !cov_skip_unk || !cov_wrap || !cov_pa_wrap) {
-    std::fprintf(stderr, "FAIL coverage gap: pa=%llu va=%llu mdp=%llu skip=%llu wrap=%llu pa_wrap=%llu\n",
-                 static_cast<unsigned long long>(cov_hit_pa), static_cast<unsigned long long>(cov_hit_va),
-                 static_cast<unsigned long long>(cov_hit_unk_mdp), static_cast<unsigned long long>(cov_skip_unk),
-                 static_cast<unsigned long long>(cov_wrap), static_cast<unsigned long long>(cov_pa_wrap));
+  if (!cov_hit_pa || !cov_hi_pa || !cov_hit_va || !cov_hit_unk_mdp || !cov_skip_unk || !cov_wrap || !cov_pa_wrap) {
+    std::fprintf(stderr, "FAIL coverage gap: pa=%llu hi_pa=%llu va=%llu mdp=%llu skip=%llu wrap=%llu pa_wrap=%llu\n",
+                 static_cast<unsigned long long>(cov_hit_pa), static_cast<unsigned long long>(cov_hi_pa),
+                 static_cast<unsigned long long>(cov_hit_va), static_cast<unsigned long long>(cov_hit_unk_mdp),
+                 static_cast<unsigned long long>(cov_skip_unk), static_cast<unsigned long long>(cov_wrap),
+                 static_cast<unsigned long long>(cov_pa_wrap));
     return 1;
   }
 
-  std::printf("PASS stq_cam_equiv_test (200k trials, fi=%d; cov: pa=%llu va=%llu mdp=%llu skip=%llu wrap=%llu pa_wrap=%llu)\n",
-              g_fi, static_cast<unsigned long long>(cov_hit_pa), static_cast<unsigned long long>(cov_hit_va),
-              static_cast<unsigned long long>(cov_hit_unk_mdp), static_cast<unsigned long long>(cov_skip_unk),
-              static_cast<unsigned long long>(cov_wrap), static_cast<unsigned long long>(cov_pa_wrap));
+  std::printf("PASS stq_cam_equiv_test (200k trials, fi=%d; cov: pa=%llu hi_pa=%llu va=%llu mdp=%llu skip=%llu wrap=%llu pa_wrap=%llu)\n",
+              g_fi, static_cast<unsigned long long>(cov_hit_pa), static_cast<unsigned long long>(cov_hi_pa),
+              static_cast<unsigned long long>(cov_hit_va), static_cast<unsigned long long>(cov_hit_unk_mdp),
+              static_cast<unsigned long long>(cov_skip_unk), static_cast<unsigned long long>(cov_wrap),
+              static_cast<unsigned long long>(cov_pa_wrap));
   return 0;
 }

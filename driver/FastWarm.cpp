@@ -47,10 +47,10 @@ struct TlbModel {
     return true;
   }
   static bool canonical(uint64_t va) { const int64_t t = int64_t(va) >> 38; return t == 0 || t == -1; }
-  static uint64_t load_pte(RefCpuContext *rc, uint64_t pa) {   // physical memory is 32 bit: two word reads
-    return uint64_t(refcpu_load_word(rc, uint32_t(pa))) | (uint64_t(refcpu_load_word(rc, uint32_t(pa + 4))) << 32);
+  static uint64_t load_pte(RefCpuContext *rc, uint64_t pa) {
+    return uint64_t(refcpu_load_word(rc, pa)) | (uint64_t(refcpu_load_word(rc, pa + 4)) << 32);
   }
-  bool translate(RefCpuContext *rc, uint64_t satp, uint64_t va, uint32_t &pa, bool &miss) {
+  bool translate(RefCpuContext *rc, uint64_t satp, uint64_t va, uint64_t &pa, bool &miss) {
     miss = false;
     if (!canonical(va)) return false;
     const uint32_t asid = uint32_t((satp >> 44) & 0xffff);
@@ -60,38 +60,40 @@ struct TlbModel {
     uint64_t pte = 0;
     int level = 2;
     for (;; --level) {
-      if (table >> 32) return false;
+      if (table >> PA_BITS) return false;
       pte = load_pte(rc, table + uint64_t(vpn(va, level)) * 8);
       if (!(pte & 1) || ((pte & 2) && !(pte & 1))) return false;
+      if (pte >> (10 + PPN_BITS)) return false;
       if (pte & 0xe) break;                       // leaf
       if (level == 0) return false;
       table = ((pte >> 10) & 0xfffffffffffull) << 12;
     }
     const uint64_t ppn = (pte >> 10) & 0xfffffffffffull;
-    if ((ppn << 12) >> 32) return false;          // above the 32-bit physical space
+    if ((ppn << 12) >> PA_BITS) return false;     // above the PA_BITS physical space
     miss = true;
     TlbMmu::TlbEntry n{};
     n.valid = true; n.global = (pte >> 5) & 1; n.asid = asid; n.level = level;
-    n.vpn2 = vpn(va, 2); n.vpn1 = vpn(va, 1); n.vpn0 = vpn(va, 0); n.ppn = ppn; n.perm = pte & 0xff;
+    n.vpn2 = vpn(va, 2); n.vpn1 = vpn(va, 1); n.vpn0 = vpn(va, 0); n.ppn = uint32_t(ppn & PPN_MASK); n.perm = pte & 0xff;
     e[ptr] = n;
     ptr = (ptr + 1) % int(e.size());
     pa = compose(n, va);
     return true;
   }
-  static uint32_t compose(const TlbMmu::TlbEntry &x, uint64_t va) {
+  static uint64_t compose(const TlbMmu::TlbEntry &x, uint64_t va) {
     const uint64_t mask = (1ull << (12 + 9 * int(x.level))) - 1ull;
-    return uint32_t((((uint64_t(x.ppn) << 12) & ~mask) | (va & mask)) & 0xffffffffull);
+    return (((uint64_t(x.ppn) << 12) & ~mask) | (va & mask)) & PADDR_MASK;
   }
 };
 
-// L1I: 64 sets x 8 ways, tag = paddr[31:12] (the DUT indexes with the virtual address, same bits), LRU stand-in.
+// L1I: 64 sets x 8 ways, tag = paddr[PA_BITS-1:12] (the DUT indexes with the virtual address, same bits), LRU stand-in.
 struct L1iModel {
   uint32_t tag[ICACHE_SET_NUM][ICACHE_WAY_NUM] = {};
   bool valid[ICACHE_SET_NUM][ICACHE_WAY_NUM] = {};
   uint64_t stamp[ICACHE_SET_NUM][ICACHE_WAY_NUM] = {};
   uint64_t now = 0;
-  bool access(uint32_t pa) {  // true on a miss
-    const uint32_t set = (pa >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1), t = pa >> 12;
+  bool access(uint64_t pa) {  // true on a miss
+    const uint32_t set = static_cast<uint32_t>((pa >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1));
+    const uint32_t t = static_cast<uint32_t>((pa >> 12) & PPN_MASK);
     ++now;
     int victim = 0;
     for (int w = 0; w < ICACHE_WAY_NUM; ++w) {
@@ -112,7 +114,8 @@ struct Warm {
 };
 std::unique_ptr<Warm> g_warm;   // the replay's state, from fast_warm_replay to fast_warm_install
 
-inline bool is_ram(uint32_t pa) { return is_ram_addr(pa, 4); }
+inline bool is_ram(uint64_t pa) { return is_ram_addr(pa, 4); }
+constexpr uint64_t kInvalidPaddr = ~0ULL;
 
 }  // namespace
 
@@ -151,8 +154,8 @@ bool fast_warm_replay(SimCpu &cpu, bool skip_until_mret, uint64_t steps, FastWar
     // instruction line: L1I + ITLB (translate once per line)
     const uint64_t iline = pc >> ICACHE_OFFSET_BITS;
     if (iline != last_iline) {
-      uint32_t ipa = uint32_t(pc);
-      bool ok = vm || (pc >> 32) == 0;   // (a bare-mode pc above the 32-bit space is outside RAM)
+      uint64_t ipa = pc;
+      bool ok = vm || (pc >> PA_BITS) == 0;   // (a bare-mode pc above the PA_BITS space is outside RAM)
       bool miss = false;
       if (vm) ok = W.itlb.translate(rc, satp, pc, ipa, miss);
       if (miss) ++st.itlb_miss;
@@ -163,11 +166,11 @@ bool fast_warm_replay(SimCpu &cpu, bool skip_until_mret, uint64_t steps, FastWar
           if (cpu.axi.l2.enabled()) {
             bool l2_ev_dirty = false, l2_miss = false;
             ++st.llc_acc;
-            const uint32_t l2_ev = cpu.axi.l2.warm_access(ipa, false, &l2_ev_dirty, &l2_miss);
+            const uint64_t l2_ev = cpu.axi.l2.warm_access(ipa, false, &l2_ev_dirty, &l2_miss);
             if (l2_miss) ++st.llc_miss;
             if (cpu.axi.l3.enabled()) {
               const bool vmode = cpu.axi.l3.get_config().victim_mode;
-              if (l2_ev != 0xffffffffu && (l2_ev_dirty || vmode)) {
+              if (l2_ev != kInvalidPaddr && (l2_ev_dirty || vmode)) {
                 cpu.axi.l3.warm_access(l2_ev, l2_ev_dirty);
               }
               if (l2_miss && !vmode) {
@@ -210,32 +213,32 @@ bool fast_warm_replay(SimCpu &cpu, bool skip_until_mret, uint64_t steps, FastWar
       const xlen_t base = s.gpr[bits(inst, 19, 15)];
       const xlen_t va_x = base + (is_ld ? xlen_t(sxlen_t(sext(bits(inst, 31, 20), 12)))
                                 : is_st ? xlen_t(sxlen_t(sext((bits(inst, 31, 25) << 5) | bits(inst, 11, 7), 12))) : xlen_t(0));
-      uint32_t pa = uint32_t(va_x);
-      bool ok = vm || (va_x >> 32) == 0;   // (a bare-mode address above the 32-bit space is outside RAM)
+      uint64_t pa = va_x;
+      bool ok = vm || (va_x >> PA_BITS) == 0;   // (a bare-mode address above the PA_BITS space is outside RAM)
       bool miss = false;
       if (vm) ok = W.dtlb.translate(rc, satp, va_x, pa, miss);
       if (miss) ++st.dtlb_miss;
       if (ok && is_ram(pa)) {
         const bool wr = is_st || (is_amo && bits(inst, 31, 27) != 2);
         wr ? ++st.stores : ++st.loads;
-        uint32_t wb;
+        uint64_t wb;
         if (cpu.mem_subsystem.dcache_warm_access(pa, wr, &wb, va_x)) {
           ++st.l1d_miss;
           if (cpu.axi.l2.enabled()) {
             const bool vmode = cpu.axi.l3.enabled() && cpu.axi.l3.get_config().victim_mode;
-            if (wb != 0xffffffffu) {
+            if (wb != kInvalidPaddr) {
               bool l2_ev_dirty = false;
-              const uint32_t l2_ev = cpu.axi.l2.warm_access(wb, true, &l2_ev_dirty);
-              if (cpu.axi.l3.enabled() && l2_ev != 0xffffffffu && (l2_ev_dirty || vmode)) {
+              const uint64_t l2_ev = cpu.axi.l2.warm_access(wb, true, &l2_ev_dirty);
+              if (cpu.axi.l3.enabled() && l2_ev != kInvalidPaddr && (l2_ev_dirty || vmode)) {
                 cpu.axi.l3.warm_access(l2_ev, l2_ev_dirty);
               }
             }
             bool l2_ev_dirty = false, l2_miss = false;
             ++st.llc_acc;
-            const uint32_t l2_ev = cpu.axi.l2.warm_access(pa, false, &l2_ev_dirty, &l2_miss);
+            const uint64_t l2_ev = cpu.axi.l2.warm_access(pa, false, &l2_ev_dirty, &l2_miss);
             if (l2_miss) ++st.llc_miss;
             if (cpu.axi.l3.enabled()) {
-              if (l2_ev != 0xffffffffu && (l2_ev_dirty || vmode)) {
+              if (l2_ev != kInvalidPaddr && (l2_ev_dirty || vmode)) {
                 cpu.axi.l3.warm_access(l2_ev, l2_ev_dirty);
               }
               if (l2_miss && !vmode) {

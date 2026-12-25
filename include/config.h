@@ -35,11 +35,24 @@ constexpr bool is_power_of_two_u64(uint64_t n) {
 }
 
 // ============================================================
-// Global Limits
+// Global Limits & Physical Address Space
 // ============================================================
 
+#ifndef CFG_PA_BITS
+#define CFG_PA_BITS 36
+#endif
+constexpr int PA_BITS = CFG_PA_BITS;          // 36-bit physical address space (64 GiB)
+constexpr int PPN_BITS = PA_BITS - 12;        // 24-bit PPN PA[35:12]
+constexpr int PA_LINE_BITS = PA_BITS - 6;     // 30-bit 64B cache-line physical address PA[35:6]
+constexpr uint64_t PADDR_LIMIT = 1ULL << PA_BITS;
+constexpr uint64_t PADDR_MASK = PADDR_LIMIT - 1ULL;
+constexpr uint32_t PPN_MASK = (1u << PPN_BITS) - 1u;
+constexpr uint32_t PA_LINE_MASK = (1u << PA_LINE_BITS) - 1u;
+using paddr_t = uint64_t;
+static_assert(PA_BITS >= 32 && PA_BITS <= 44, "PA_BITS must be in [32, 44] for Sv39");
+
 constexpr uint64_t PHYSICAL_MEMORY_LENGTH =
-    512ULL * 1024 * 1024;                     // 512M words = 2GB bytes
+    (PADDR_LIMIT - 0x80000000ULL) / sizeof(uint32_t); // 62 GiB DDR [0x80000000, 2^PA_BITS)
 constexpr uint64_t RAM_SIZE = PHYSICAL_MEMORY_LENGTH * sizeof(uint32_t); // bytes
 constexpr uint64_t MAX_SIM_TIME = 1000000000000ULL; // 1T cycles (very large)
 
@@ -179,7 +192,7 @@ constexpr int ICACHE_OFFSET_BITS = clog2(ICACHE_LINE_SIZE);
 constexpr int ICACHE_INDEX_BITS = 8;
 constexpr int ICACHE_SET_NUM = 1 << ICACHE_INDEX_BITS;
 constexpr int ICACHE_WORD_NUM = ICACHE_LINE_SIZE / 4;
-constexpr int ICACHE_TAG_BITS = 20; // full physical PPN PA[31:12] for alias-safe VIPT
+constexpr int ICACHE_TAG_BITS = PPN_BITS; // full physical PPN PA[PA_BITS-1:12] for alias-safe VIPT
 constexpr uint32_t ICACHE_TAG_MASK = (1u << ICACHE_TAG_BITS) - 1u;
 
 
@@ -191,11 +204,11 @@ constexpr int DCACHE_WORD_NUM = DCACHE_LINE_SIZE / 4;
 
 constexpr int DCACHE_OFFSET_BITS = clog2(DCACHE_LINE_SIZE);
 constexpr int DCACHE_INDEX_BITS = clog2(DCACHE_SETS_NUM);
-// 64 KiB 4-way VIPT Scheme B: VA[13:6] indexes 256 sets (vcolor=VA[13:12]), Tag stores full 20-bit PPN PA[31:12]
+// 64 KiB 4-way VIPT Scheme B: VA[13:6] indexes 256 sets (vcolor=VA[13:12]), Tag stores full PPN PA[PA_BITS-1:12]
 constexpr int DCACHE_COLOR_BITS = (DCACHE_INDEX_BITS + DCACHE_OFFSET_BITS > 12)
                                       ? (DCACHE_INDEX_BITS + DCACHE_OFFSET_BITS - 12)
                                       : 0;
-constexpr int DCACHE_TAG_BITS = 32 - 12;
+constexpr int DCACHE_TAG_BITS = PPN_BITS;
 
 #ifndef CFG_DCACHE_MSHR
 #define CFG_DCACHE_MSHR 16
@@ -798,12 +811,12 @@ constexpr uint32_t OPENSBI_TIMERCMP_LOW_ADDR = TIMER_CMP_LOW_ADDR;
 constexpr uint32_t OPENSBI_TIMERCMP_HIGH_ADDR = TIMER_CMP_HIGH_ADDR;
 constexpr uint32_t OCSDC_ADDR_BASE = 0x1fe10000;
 constexpr uint32_t OCSDC_MMIO_SIZE = 0x00000100;
-// Cacheable memory: the whole SDRAM window [0x40000000, 0x50000000) and the whole DDR window [0x80000000, 2^32);
+// Cacheable memory: the whole SDRAM window [0x40000000, 0x50000000) and the whole DDR window [0x80000000, 2^PA_BITS);
 // everything else is MMIO. The uncached-RAM windows (0x4ff00000, 0x87f00000 and 0xfff00000, 1 MB each, left over from an
 // SoC DMA / cache coherence workaround and accessed as MMIO) are gone: Linux handed such pages to user programs.
 constexpr uint32_t SIM_CACHE_ADDR_1_MIN = 0x40000000;
 constexpr uint32_t SIM_CACHE_ADDR_1_MAX = 0x50000000;
-constexpr uint32_t SIM_CACHE_ADDR_2_MIN = 0x80000000;  // up to the end of the 32-bit space
+constexpr uint64_t SIM_CACHE_ADDR_2_MIN = 0x80000000ULL;  // up to PADDR_LIMIT (2^PA_BITS)
 // ---- RTL-only parameters --------------------------------------------------------------------------------------------
 // Exported to the RTL by rtl/harness/tools/gen_cfg_pkg.py (rtl/common/ttg_cfg_pkg.sv); the model does not read them.
 constexpr int XLEN_BITS = XLEN;

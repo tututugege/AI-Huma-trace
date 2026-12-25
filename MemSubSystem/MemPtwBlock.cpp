@@ -161,7 +161,7 @@ void MemPtwBlock::select_walk_owner() {
         d.walk_active = true;
         // PWC lookup (already missed STLB/SP)
         const uint32_t own_vpn = static_cast<uint32_t>((d.dtlb_q[s].req.vaddr >> 12) & 0x7FFFFFFu);
-        const uint32_t own_root = static_cast<uint32_t>(d.dtlb_q[s].req.satp & 0xFFFFFu);
+        const uint32_t own_root = static_cast<uint32_t>(d.dtlb_q[s].req.satp & PPN_MASK);
         const uint16_t vpn2 = static_cast<uint16_t>((own_vpn >> 18) & 0x1FFu);
         const uint16_t vpn1 = static_cast<uint16_t>((own_vpn >> 9) & 0x1FFu);
         bool pwc_hit = false;
@@ -266,22 +266,24 @@ void MemPtwBlock::project_outputs_from_state(const State &state, CombOut &out) {
   }
 
   const auto &req = state.walk_clients[client_idx(state.walk_owner)].req;
-  auto pte_addr = [&](uint64_t ppn, uint32_t level) -> uint32_t {
+  // PTE address: table base + VPN[level] * PTE size (Sv39: 9-bit VPNs, 8-byte PTEs). The
+  // physical address must fit this SoC's PA_BITS space (an Sv39 PPN is 44 bits).
+  auto pte_addr = [&](uint64_t ppn, uint32_t level) -> uint64_t {
     const uint32_t vpn_bits = 9, pte_shift = 3;
     const uint64_t vpn = (static_cast<uint64_t>(req.vaddr) >> (12 + vpn_bits * level)) & ((1ull << vpn_bits) - 1);
     const uint64_t a = (ppn << 12) + (vpn << pte_shift);
-    if ((a >> 32) != 0) {
-      std::fprintf(stderr, "[ptw] page-table address 0x%llx is beyond the 32-bit physical space\n", static_cast<unsigned long long>(a));
+    if ((a >> PA_BITS) != 0) {
+      std::fprintf(stderr, "[ptw] page-table address 0x%llx is beyond the %d-bit physical space\n", static_cast<unsigned long long>(a), PA_BITS);
       std::exit(2);
     }
-    return static_cast<uint32_t>(a);
+    return a;
   };
   if (state.walk_state == WalkState::L1_REQ) {
-    const uint64_t root_ppn = (static_cast<uint64_t>(req.satp) & 0xFFFFFFFFFFFull);
+    const uint64_t root_ppn = (static_cast<uint64_t>(req.satp) & PPN_MASK);
     out.issue_walk_read = true;
     out.walk_read_addr = pte_addr(root_ppn, state.walk_level);
   } else if (state.walk_state == WalkState::L2_REQ) {
-    const uint64_t ppn = ((state.walk_l1_pte >> 10) & 0xFFFFFFFFFFFull);
+    const uint64_t ppn = ((state.walk_l1_pte >> 10) & PPN_MASK);
     out.issue_walk_read = true;
     out.walk_read_addr = pte_addr(ppn, state.walk_level);
   }
@@ -388,9 +390,9 @@ MemPtwBlock::WalkRespResult MemPtwBlock::on_walk_mem_resp(size_t req_id, uint64_
 
   if (d.walk_state == WalkState::L1_WAIT_RESP || d.walk_state == WalkState::L2_WAIT_RESP) {
     const uint8_t level = d.walk_level;
-    // Sv39: PTE bits 63:54 are reserved (Svnapot / Svpbmt not implemented), and bits 53:30 exceed
-    // the 32-bit physical address space (PA >= 4 GiB) -> fault (aligned with function-model).
-    const bool reserved_bits = (pte >> 30) != 0;
+    // Sv39: PTE bits 63:54 are reserved (Svnapot / Svpbmt not implemented), and bits 53:(10+PPN_BITS) exceed
+    // the PA_BITS physical address space (PA >= 2^PA_BITS) -> fault (aligned with function-model).
+    const bool reserved_bits = (pte >> (10 + PPN_BITS)) != 0;
     const bool non_leaf_rsvd = (pte & (PTE_D | PTE_A | PTE_U)) != 0;
     const uint64_t ppn = (pte >> 10) & 0xFFFFFFFFFFFull;
     const uint32_t vpn_bits = 9;
@@ -402,14 +404,14 @@ MemPtwBlock::WalkRespResult MemPtwBlock::on_walk_mem_resp(size_t req_id, uint64_
         publish_fault();
       } else {
         const uint32_t own_vpn = static_cast<uint32_t>((wc.req.vaddr >> 12) & 0x7FFFFFFu);
-        const uint32_t own_root = static_cast<uint32_t>(wc.req.satp & 0xFFFFFu);
+        const uint32_t own_root = static_cast<uint32_t>(wc.req.satp & PPN_MASK);
         if (level == 0) {
           // Queue 4KB STLB SRAM write into 1-cycle wr_pend buffer (0-conflict 1RW SRAM arbitration).
           d.stlb_wr_pend.valid  = true;
           d.stlb_wr_pend.global = (pte & PTE_G) != 0;
           d.stlb_wr_pend.root   = own_root;
           d.stlb_wr_pend.vpn    = own_vpn;
-          d.stlb_wr_pend.ppn    = static_cast<uint32_t>(ppn & 0xFFFFFu);
+          d.stlb_wr_pend.ppn    = static_cast<uint32_t>(ppn & PPN_MASK);
           d.stlb_wr_pend.perm   = static_cast<uint8_t>(pte & 0xFFu);
         } else {
           d.l2_op.wr_sp     = true;
@@ -417,7 +419,7 @@ MemPtwBlock::WalkRespResult MemPtwBlock::on_walk_mem_resp(size_t req_id, uint64_
           d.l2_op.wr_level  = level;
           d.l2_op.wr_root   = own_root;
           d.l2_op.wr_vpn    = own_vpn;
-          d.l2_op.wr_ppn    = static_cast<uint32_t>(ppn & 0xFFFFFu);
+          d.l2_op.wr_ppn    = static_cast<uint32_t>(ppn & PPN_MASK);
           d.l2_op.wr_perm   = static_cast<uint8_t>(pte & 0xFFu);
         }
         publish_leaf(level);
@@ -426,12 +428,12 @@ MemPtwBlock::WalkRespResult MemPtwBlock::on_walk_mem_resp(size_t req_id, uint64_
       publish_fault();
     } else {
       const uint32_t own_vpn = static_cast<uint32_t>((wc.req.vaddr >> 12) & 0x7FFFFFFu);
-      const uint32_t own_root = static_cast<uint32_t>(wc.req.satp & 0xFFFFFu);
+      const uint32_t own_root = static_cast<uint32_t>(wc.req.satp & PPN_MASK);
       d.l2_op.wr_pwc = true;
       d.l2_op.wr_level = level;
       d.l2_op.wr_root = own_root;
       d.l2_op.wr_vpn = own_vpn;
-      d.l2_op.wr_ppn = static_cast<uint32_t>(ppn & 0xFFFFFu);
+      d.l2_op.wr_ppn = static_cast<uint32_t>(ppn & PPN_MASK);
       d.walk_l1_pte = pte;
       d.walk_level = level - 1;
       d.walk_state = WalkState::L2_REQ;
@@ -540,7 +542,7 @@ void MemPtwBlock::apply_stlb_lookup() {
   if (q_.walk_state != WalkState::STLB_LK) return;
   auto &wc = d.walk_clients[client_idx(q_.walk_owner)];
   const uint32_t own_vpn = static_cast<uint32_t>((wc.req.vaddr >> 12) & 0x7FFFFFFu);
-  const uint32_t own_root = static_cast<uint32_t>(wc.req.satp & 0xFFFFFu);
+  const uint32_t own_root = static_cast<uint32_t>(wc.req.satp & PPN_MASK);
   const uint16_t vpn2 = static_cast<uint16_t>((own_vpn >> 18) & 0x1FFu);
   const uint16_t vpn1 = static_cast<uint16_t>((own_vpn >> 9) & 0x1FFu);
   const uint16_t idx = stlb_index(own_vpn);
@@ -620,7 +622,7 @@ void MemPtwBlock::apply_dtlb_stlb_and_resp() {
       auto &qe = d.dtlb_q[s];
       qe.stlb_checked = true;
       const uint32_t own_vpn = static_cast<uint32_t>((qe.req.vaddr >> 12) & 0x7FFFFFFu);
-      const uint32_t own_root = static_cast<uint32_t>(qe.req.satp & 0xFFFFFu);
+      const uint32_t own_root = static_cast<uint32_t>(qe.req.satp & PPN_MASK);
       const uint16_t vpn2 = static_cast<uint16_t>((own_vpn >> 18) & 0x1FFu);
       const uint16_t vpn1 = static_cast<uint16_t>((own_vpn >> 9) & 0x1FFu);
       const uint16_t idx = stlb_index(own_vpn);

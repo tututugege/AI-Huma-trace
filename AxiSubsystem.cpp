@@ -10,7 +10,7 @@
 
 namespace {
 axi_interconnect::AXI_L2 *g_l2_pf_inst = nullptr;
-void l2_ext_pf_trampoline(bool valid, uint32_t line_addr) {
+void l2_ext_pf_trampoline(bool valid, uint64_t line_addr) {
   if (g_l2_pf_inst) g_l2_pf_inst->set_ext_pf_in(valid, line_addr);
 }
 

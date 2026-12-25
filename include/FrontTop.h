@@ -16,7 +16,7 @@ struct ReadMasterPort_t;
 
 struct ICacheMemPortReq{
   bool req_valid = false;
-  uint32_t req_addr = 0;
+  uint64_t req_addr = 0;
 };
 struct ICacheMemPortResp{
   bool resp_valid = false;

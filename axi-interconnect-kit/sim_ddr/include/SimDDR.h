@@ -52,10 +52,10 @@ public:
 
 private:
   enum Mode : uint8_t { None, Read, Write };
-  struct WrTxn { uint16_t beats, accepted, drained; uint8_t id; bool data_done; uint32_t addr = 0; };
+  struct WrTxn { uint16_t beats, accepted, drained; uint8_t id; bool data_done; uint64_t addr = 0; };
   struct RdTxn { uint32_t lat; uint8_t id, len, beat; bool in_data, complete;
     uint32_t tag;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
   };
   struct Resp { uint8_t id; uint32_t lat; };
 

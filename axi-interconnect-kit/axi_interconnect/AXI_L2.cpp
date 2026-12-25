@@ -145,7 +145,7 @@ void AXI_L2::Bank::capture_snapshot(uint32_t /*set_shift*/, uint32_t /*set_mask*
   }
   if (!snap_wr_lines.empty() || !wr_q.empty()) {
     snap_wr_lines.clear();
-    for (const auto &w : wr_q) snap_wr_lines.push_back(w.addr & ~63u);
+    for (const auto &w : wr_q) snap_wr_lines.push_back(w.addr & ~63ULL);
   }
   snap_tag_wr_busy = tag_wr_busy_q;
   bool s2_v = false;
@@ -187,19 +187,19 @@ int AXI_L2::Bank::snap_find_free_vqd() const {
   return free_m ? __builtin_ctzll(free_m) : -1;
 }
 
-int AXI_L2::Bank::snap_find_mshr_by_line(uint32_t line, bool include_stale) const {
+int AXI_L2::Bank::snap_find_mshr_by_line(uint64_t line, bool include_stale) const {
   for (uint64_t bm = snap_mshr_busy_mask; bm; bm &= bm - 1) {
     const int i = __builtin_ctzll(bm);
     const auto &m = snap_mshr[i];
     if (!include_stale && m.stale_drop) continue;
-    if ((m.addr & ~63u) == line) return i;
+    if ((m.addr & ~63ULL) == line) return i;
   }
   return -1;
 }
 
-bool AXI_L2::Bank::snap_line_in_tag_pipe(uint32_t line) const {
+bool AXI_L2::Bank::snap_line_in_tag_pipe(uint64_t line) const {
   for (const auto &p : snap_tp) {
-    if (p.kind != OpKind::NONE && (p.addr & ~63u) == line) return true;
+    if (p.kind != OpKind::NONE && (p.addr & ~63ULL) == line) return true;
   }
   return false;
 }
@@ -214,16 +214,16 @@ bool AXI_L2::Bank::snap_evict_set_haz(uint32_t set, uint32_t set_shift, uint32_t
   return false;
 }
 
-bool AXI_L2::Bank::snap_line_in_vqd(uint32_t line) const {
+bool AXI_L2::Bank::snap_line_in_vqd(uint64_t line) const {
   for (uint64_t bm = snap_vqd_busy_mask; bm; bm &= bm - 1) {
     const auto &v = snap_vqd[__builtin_ctzll(bm)];
-    if ((v.addr & ~63u) == line) return true;
+    if ((v.addr & ~63ULL) == line) return true;
   }
   return false;
 }
 
-bool AXI_L2::Bank::snap_line_in_wr_q(uint32_t line) const {
-  for (uint32_t ln : snap_wr_lines) {
+bool AXI_L2::Bank::snap_line_in_wr_q(uint64_t line) const {
+  for (uint64_t ln : snap_wr_lines) {
     if (ln == line) return true;
   }
   return false;
@@ -263,33 +263,33 @@ int AXI_L2::Bank::find_free_vqd() const {
   return -1;
 }
 
-int AXI_L2::Bank::find_mshr_by_line(uint32_t line, bool include_stale) const {
+int AXI_L2::Bank::find_mshr_by_line(uint64_t line, bool include_stale) const {
   for (size_t i = 0; i < mshr.size(); ++i) {
     const auto &m = mshr[i];
     if (m.state == MshrState::FREE) continue;
     if (!include_stale && m.stale_drop) continue;
-    if ((m.addr & ~63u) == line) return int(i);
+    if ((m.addr & ~63ULL) == line) return int(i);
   }
   return -1;
 }
 
-bool AXI_L2::Bank::line_in_tag_pipe(uint32_t line) const {
+bool AXI_L2::Bank::line_in_tag_pipe(uint64_t line) const {
   for (const auto &p : tag_pipe) {
-    if (p.kind != OpKind::NONE && (p.addr & ~63u) == line) return true;
+    if (p.kind != OpKind::NONE && (p.addr & ~63ULL) == line) return true;
   }
   return false;
 }
 
-bool AXI_L2::Bank::line_in_vqd(uint32_t line) const {
+bool AXI_L2::Bank::line_in_vqd(uint64_t line) const {
   for (const auto &v : vqd) {
-    if (v.state != VqdState::FREE && (v.addr & ~63u) == line) return true;
+    if (v.state != VqdState::FREE && (v.addr & ~63ULL) == line) return true;
   }
   return false;
 }
 
-bool AXI_L2::Bank::line_in_wr_q(uint32_t line) const {
+bool AXI_L2::Bank::line_in_wr_q(uint64_t line) const {
   for (const auto &w : wr_q) {
-    if ((w.addr & ~63u) == line) return true;
+    if ((w.addr & ~63ULL) == line) return true;
   }
   return false;
 }
@@ -403,10 +403,10 @@ void AXI_L2::init() {
   }
 }
 
-uint32_t AXI_L2::warm_access(uint32_t addr, bool is_write, bool *victim_dirty, bool *was_miss) {
+uint64_t AXI_L2::warm_access(uint64_t addr, bool is_write, bool *victim_dirty, bool *was_miss) {
   if (victim_dirty) *victim_dirty = false;
   if (was_miss) *was_miss = false;
-  if (!enabled_ || !is_ram_line_ok(addr)) return 0xffffffffu;
+  if (!enabled_ || !is_ram_line_ok(addr)) return ~0ULL;
   Bank &bk = banks_[bank_of(addr)];
   const uint32_t set = set_of(addr);
   const uint32_t tag = tag_of(addr);
@@ -415,12 +415,12 @@ uint32_t AXI_L2::warm_access(uint32_t addr, bool is_write, bool *victim_dirty, b
     if (bk.valid[base + w] && bk.tag[base + w] == tag) {
       bk.rrpv[base + w] = 0u;
       if (is_write) bk.dirty[base + w] = 1u;
-      return 0xffffffffu;
+      return ~0ULL;
     }
   }
   if (was_miss) *was_miss = true;
   const uint32_t vic = srrip_pick_victim(bk, set);
-  uint32_t evict_addr = 0xffffffffu;
+  uint64_t evict_addr = ~0ULL;
   if (bk.valid[base + vic]) {
     evict_addr = addr_of(bk.id, set, bk.tag[base + vic]);
     if (victim_dirty) *victim_dirty = (bk.dirty[base + vic] != 0);
@@ -462,13 +462,13 @@ void AXI_L2::print_stats() const {
 }
 
 void AXI_L2::dump_debug() const {
-  std::fprintf(stderr, "[L2-DBG] dn_ar(v=%d b=%u s=%u a=0x%08x) dn_wr(act=%d aw=%d w=%d b=%u s=%u id=0x%02x a=0x%08x)\n",
-               (int)dn_ar_.valid, dn_ar_.bank, dn_ar_.slot, dn_ar_.addr,
-               (int)dn_wr_.act, (int)dn_wr_.aw_done, (int)dn_wr_.w_done, dn_wr_.bank, dn_wr_.slot, dn_wr_.id, dn_wr_.addr);
+  std::fprintf(stderr, "[L2-DBG] dn_ar(v=%d b=%u s=%u a=0x%09llx) dn_wr(act=%d aw=%d w=%d b=%u s=%u id=0x%02x a=0x%09llx)\n",
+               (int)dn_ar_.valid, dn_ar_.bank, dn_ar_.slot, (unsigned long long)dn_ar_.addr,
+               (int)dn_wr_.act, (int)dn_wr_.aw_done, (int)dn_wr_.w_done, dn_wr_.bank, dn_wr_.slot, dn_wr_.id, (unsigned long long)dn_wr_.addr);
   for (uint32_t m = 0; m < NUM_READ_MASTERS; ++m) {
     if (up_rd_q_[m].valid || !up_r_q_[m].empty()) {
-      std::fprintf(stderr, "  up_rd[%u] v=%d a=0x%08x acc=%d r_q=%zu (req_v=%d req_id=%u resp_rdy=%d) ids=",
-                   m, (int)up_rd_q_[m].valid, up_rd_q_[m].addr, (int)rd_acc_q_[m], up_r_q_[m].size(),
+      std::fprintf(stderr, "  up_rd[%u] v=%d a=0x%09llx acc=%d r_q=%zu (req_v=%d req_id=%u resp_rdy=%d) ids=",
+                   m, (int)up_rd_q_[m].valid, (unsigned long long)up_rd_q_[m].addr, (int)rd_acc_q_[m], up_r_q_[m].size(),
                    (int)read_ports[m].req.valid, (unsigned)read_ports[m].req.id, (int)read_ports[m].resp.ready);
       for (const auto &r : up_r_q_[m]) std::fprintf(stderr, "%u,", (unsigned)r.id);
       std::fprintf(stderr, "\n");
@@ -480,14 +480,14 @@ void AXI_L2::dump_debug() const {
     for (size_t i = 0; i < bk.mshr.size(); ++i) {
       const auto &m = bk.mshr[i];
       if (m.state != MshrState::FREE)
-        std::fprintf(stderr, "    mshr[%zu] st=%d a=0x%08x wcnt=%u ptw=%d pf=%d stale=%d\n",
-                     i, (int)m.state, m.addr, m.waiter_cnt, (int)m.is_ptw, (int)m.is_pf, (int)m.stale_drop);
+        std::fprintf(stderr, "    mshr[%zu] st=%d a=0x%09llx wcnt=%u ptw=%d pf=%d stale=%d\n",
+                     i, (int)m.state, (unsigned long long)m.addr, m.waiter_cnt, (int)m.is_ptw, (int)m.is_pf, (int)m.stale_drop);
     }
     for (size_t i = 0; i < bk.vqd.size(); ++i) {
       const auto &v = bk.vqd[i];
       if (v.state != VqdState::FREE)
-        std::fprintf(stderr, "    vqd[%zu] st=%d a=0x%08x clean=%d byp=%d\n",
-                     i, (int)v.state, v.addr, (int)v.is_clean_victim, (int)v.is_bypass);
+        std::fprintf(stderr, "    vqd[%zu] st=%d a=0x%09llx clean=%d byp=%d\n",
+                     i, (int)v.state, (unsigned long long)v.addr, (int)v.is_clean_victim, (int)v.is_bypass);
     }
   }
   std::fflush(stderr);
@@ -543,7 +543,7 @@ void AXI_L2::comb_outputs() {
   dn_ddr_io.ar.arvalid = dn_ar_.valid;
   dn_ddr_io.ar.arid    = dn_ar_.valid ? dn_ar_.id : 0;
   dn_ddr_io.ar.araddr  = dn_ar_.valid
-                             ? ((dn_ar_.is_bypass && dn_ar_.len == 0u) ? (dn_ar_.addr & ~31u) : dn_ar_.addr)
+                             ? ((dn_ar_.is_bypass && dn_ar_.len == 0u) ? (dn_ar_.addr & ~31ULL) : dn_ar_.addr)
                              : 0;
   dn_ddr_io.ar.arlen   = dn_ar_.valid ? dn_ar_.len : 0;
   dn_ddr_io.ar.arsize  = sim_ddr::AXI_SIZE_CODE;
@@ -553,7 +553,7 @@ void AXI_L2::comb_outputs() {
   dn_ddr_io.aw.awvalid = dn_wr_.act && !dn_wr_.aw_done;
   dn_ddr_io.aw.awid    = dn_ddr_io.aw.awvalid ? dn_wr_.id : 0;
   dn_ddr_io.aw.awaddr  = dn_ddr_io.aw.awvalid
-                             ? ((dn_wr_.is_bypass && dn_wr_.len == 0u) ? (dn_wr_.addr & ~31u) : dn_wr_.addr)
+                             ? ((dn_wr_.is_bypass && dn_wr_.len == 0u) ? (dn_wr_.addr & ~31ULL) : dn_wr_.addr)
                              : 0;
   dn_ddr_io.aw.awlen   = dn_ddr_io.aw.awvalid ? dn_wr_.len : 0;
   dn_ddr_io.aw.awsize  = sim_ddr::AXI_SIZE_CODE;
@@ -598,8 +598,8 @@ void AXI_L2::comb_outputs() {
 // Prefetcher Trigger Helper (DCache demand only; never PTW/ICache)
 // ============================================================================
 
-void AXI_L2::on_dcache_pf_trigger(uint32_t line_addr, uint16_t pc_hash, bool was_pf, bool from_bingo) {
-  const uint32_t line = line_addr >> 6;
+void AXI_L2::on_dcache_pf_trigger(uint64_t line_addr, uint16_t pc_hash, bool was_pf, bool from_bingo) {
+  const uint32_t line = static_cast<uint32_t>(line_addr >> 6);
   if (!pf_ev_trig_v_) {
     pf_ev_trig_v_ = true;
     pf_ev_trig_pf_ = was_pf && from_bingo;
@@ -636,11 +636,11 @@ void AXI_L2::resolve_bank_op(Bank &bk, PipeEnt &op, bool &next_tag_wr_busy, bool
 
   auto maybe_evict_victim = [&](uint32_t vic) {
     if (!bk.valid[base + vic]) return;
-    const uint32_t vaddr = addr_of(bk.id, set, bk.tag[base + vic]);
+    const uint64_t vaddr = addr_of(bk.id, set, bk.tag[base + vic]);
     const bool is_dirty = (bk.dirty[base + vic] != 0);
     if (cfg_.pf_bingo_enable && !pf_ev_evict_v_) {
       pf_ev_evict_v_ = true;
-      pf_ev_evict_line_ = vaddr >> 6;
+      pf_ev_evict_line_ = static_cast<uint32_t>(vaddr >> 6);
     }
     if (is_dirty || cfg_.send_clean_victims) {
       const int vslot = bk.snap_find_free_vqd();
@@ -977,7 +977,7 @@ void AXI_L2::step_bank_s0(Bank &bk) {
     const MshrEnt &m = bk.snap_mshr[i];
     if (m.state != MshrState::WAIT_REFILL || m.stale_drop) continue;
     if (refill_in_tp(uint8_t(i))) continue;
-    const uint32_t line = line_of(m.addr);
+    const uint64_t line = line_of(m.addr);
     if (m.is_bypass) {
       if (avail_rout < m.waiter_cnt) continue;
     } else {
@@ -996,7 +996,7 @@ void AXI_L2::step_bank_s0(Bank &bk) {
   // Priority 2: L1D Writeback / Bypass Write (wr_q)
   if (bk.snap_wr_cnt != 0u) {
     const BankWrReq &w = bk.wr_q.front();
-    const uint32_t line = line_of(w.addr);
+    const uint64_t line = line_of(w.addr);
     const uint32_t wset = set_of(w.addr);
     bool blocked = bk.snap_line_in_tag_pipe(line) || bk.snap_line_in_vqd(line) || (avail_vqd < 1u) ||
                    (!w.is_bypass && bk.snap_evict_set_haz(wset, set_shift_, set_mask_));
@@ -1035,7 +1035,7 @@ void AXI_L2::step_bank_s0(Bank &bk) {
   auto try_launch_read = [&](std::deque<BankRdReq> &q, uint32_t snap_cnt, bool is_ptw) -> bool {
     if (snap_cnt == 0u) return false;
     const BankRdReq &r = q.front();
-    const uint32_t line = line_of(r.addr);
+    const uint64_t line = line_of(r.addr);
     const uint32_t rset = set_of(r.addr);
     if (bk.snap_line_in_wr_q(line) || bk.snap_line_in_tag_pipe(line) || bk.snap_line_in_vqd(line) ||
         bk.snap_evict_set_haz(rset, set_shift_, set_mask_)) {
@@ -1092,7 +1092,7 @@ void AXI_L2::step_bank_s0(Bank &bk) {
   // Priority 5: L2 Prefetch (BOP / Bingo) — only when demand queues are idle
   if (bk.snap_pf_cnt != 0u && bk.snap_ptw_cnt == 0u && bk.snap_rd_cnt == 0u && bk.snap_wr_cnt == 0u) {
     const BankPfReq pf = bk.pf_q.front();
-    const uint32_t line = line_of(pf.line_addr);
+    const uint64_t line = line_of(pf.line_addr);
     const uint32_t pset = set_of(line);
     if (bk.snap_line_in_tag_pipe(line) || bk.snap_line_in_vqd(line) || bk.snap_find_mshr_by_line(line, true) >= 0) {
       bk.pf_q.pop_front();
@@ -1123,30 +1123,30 @@ void AXI_L2::step_prefetchers() {
 
   // Dispatch at most 1 candidate per cycle: ext_pf_q_ (L1-directed L2 far / Berti LLC) > BOP > Bingo
   if (!ext_pf_q_.empty()) {
-    const uint32_t addr = ext_pf_q_.front();
+    const uint64_t addr = ext_pf_q_.front();
     Bank &bk = banks_[bank_of(addr)];
     if (bk.snap_pf_cnt < cfg_.pf_q_depth) {
       bool dup = false;
-      for (uint32_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
+      for (uint64_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
       if (!dup) bk.pf_q.push_back(BankPfReq{addr, false});
       ext_pf_q_.pop_front();
     }
   } else if (cfg_.pf_bop_enable && !bop_.q_empty()) {
-    const uint32_t addr = bop_.q_head_line() << 6;
+    const uint64_t addr = static_cast<uint64_t>(bop_.q_head_line()) << 6;
     Bank &bk = banks_[bank_of(addr)];
     if (bk.snap_pf_cnt < cfg_.pf_q_depth) {
       bool dup = false;
-      for (uint32_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
+      for (uint64_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
       if (!dup) bk.pf_q.push_back(BankPfReq{addr, false});
       bop_pop = true;
     }
   } else if (cfg_.pf_bingo_enable && !bingo_.q_empty()) {
-    const uint32_t addr = bingo_.q_head_line() << 6;
+    const uint64_t addr = static_cast<uint64_t>(bingo_.q_head_line()) << 6;
     if (is_ram_line_ok(addr)) {
       Bank &bk = banks_[bank_of(addr)];
       if (bk.snap_pf_cnt < cfg_.pf_q_depth) {
         bool dup = false;
-        for (uint32_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
+        for (uint64_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
         if (!dup) bk.pf_q.push_back(BankPfReq{addr, true});
         bingo_pop = true;
       }
@@ -1158,9 +1158,9 @@ void AXI_L2::step_prefetchers() {
   // Enqueue registered external L2 prefetch input AFTER pop (matches l2_pfq #(.N(16)) dedup & drop-oldest)
   if (ext_pf_in_v_) {
     if (enabled_ && is_ram_line_ok(ext_pf_in_addr_)) {
-      const uint32_t pa = line_of(ext_pf_in_addr_);
+      const uint64_t pa = line_of(ext_pf_in_addr_);
       bool dup = false;
-      for (uint32_t q : ext_pf_q_) if (q == pa) { dup = true; break; }
+      for (uint64_t q : ext_pf_q_) if (q == pa) { dup = true; break; }
       if (!dup) {
         if (ext_pf_q_.size() >= 16) ext_pf_q_.pop_front();
         ext_pf_q_.push_back(pa);
@@ -1281,7 +1281,7 @@ void AXI_L2::step_upstream_ingress(const ReadMasterPort_t read_ports[NUM_READ_MA
   // 1. Dispatch captured up_wr_q slots -> MMIO or target Bank wr_q (uses registered wr_cnt_q snapshot)
   // Wave 3B (W16b): snapshot start-of-cycle up_wr_q validity/line for decoupled Step 6.2 RAW hazard check
   bool snap_up_wr_v[NUM_WRITE_MASTERS]{};
-  uint32_t snap_up_wr_line[NUM_WRITE_MASTERS]{};
+  uint64_t snap_up_wr_line[NUM_WRITE_MASTERS]{};
   for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
     snap_up_wr_v[w] = up_wr_q_[w].valid;
     snap_up_wr_line[w] = line_of(up_wr_q_[w].addr);
@@ -1355,7 +1355,7 @@ void AXI_L2::step_upstream_ingress(const ReadMasterPort_t read_ports[NUM_READ_MA
       continue;
     }
     // Preserve RAW ordering against any start-of-cycle captured write to the same line (W16b decoupled)
-    const uint32_t line = line_of(s.addr);
+    const uint64_t line = line_of(s.addr);
     bool wr_haz = false;
     for (uint32_t w = 0; w < NUM_WRITE_MASTERS; ++w) {
       if (snap_up_wr_v[w] && snap_up_wr_line[w] == line) { wr_haz = true; break; }

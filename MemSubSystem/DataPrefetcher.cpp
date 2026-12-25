@@ -156,7 +156,7 @@ void DataPrefetcher::seq_bop() {
 // Timely-Berti (Unified Far-Berti Prefetcher, PF_KIND=4): exact RTL spec for dcache_pf.sv + dcache_pf_tstride.sv.
 void DataPrefetcher::seq_berti_hw() {
   // 0. Forward previous cycle's registered ext_pf output to AXI_L2 (matches posedge clk sampling in l2_cache)
-  if (g_l2_ext_pf_in) g_l2_ext_pf_in(ext_pf_r_v_, ext_pf_r_line_ << 6);
+  if (g_l2_ext_pf_in) g_l2_ext_pf_in(ext_pf_r_v_, static_cast<uint64_t>(ext_pf_r_line_) << 6);
 
   // 1. Stage 1: pop srchq -> next_hist1 (must read hist before step 4 bertihw_.record() modifies hist)
   bool has_next_hist1 = false;
@@ -338,7 +338,7 @@ void DataPrefetcher::seq_berti_hw() {
   pfi_r_v_ = s2_pf_alloc_v;
   pfi_r_line_ = s2_pf_alloc_line;
   fill_r_v_ = fill_in.valid;
-  fill_r_line_ = (fill_in.paddr >> 6) & pf::wmask(PF_LINE_BITS);
+  fill_r_line_ = static_cast<uint32_t>((fill_in.paddr >> 6) & pf::wmask(PF_LINE_BITS));
   fill_r_is_pf_ = fill_in.is_prefetch;
 
   // 4b. Evaluate active pipeline stages lazily (eval_tab_s1a reads tab before commit_tab_s2 writes it), then advance.
@@ -362,7 +362,7 @@ void DataPrefetcher::seq_berti_hw() {
     if (!a.valid || !(a.miss || a.pf_hit)) continue;
     if (bertihw_.trnq_n < BertiHw::TRNQ_N) {
       bertihw_.trnq[bertihw_.trnq_n++] = {
-        a.pc, uint32_t(a.va >> 6), (a.paddr >> 6) & pf::wmask(PF_LINE_BITS), ((a.va >> 38) & 1ull) != 0, a.miss
+        a.pc, uint32_t(a.va >> 6), static_cast<uint32_t>((a.paddr >> 6) & pf::wmask(PF_LINE_BITS)), ((a.va >> 38) & 1ull) != 0, a.miss
       };
     }
     taken++;
@@ -417,9 +417,9 @@ void DataPrefetcher::berti_train(const PfAccess &a) {
       }
       if (bxlate_used_ >= bxlate_) { g_pf_stats.x_port++; continue; }
       bxlate_used_++;
-      uint32_t pa = 0;
+      uint64_t pa = 0;
       const uint64_t tva = (a.va & ~uint64_t(0x3fffffffffull)) | (uint64_t(t) << 6);
-      if (g_pf_translate && g_pf_translate(pa, tva)) { g_pf_stats.x_ok++; c[m++] = {(pa >> 6) & pf::wmask(PF_LINE_BITS), c[i].llc}; }
+      if (g_pf_translate && g_pf_translate(pa, tva)) { g_pf_stats.x_ok++; c[m++] = {static_cast<uint32_t>((pa >> 6) & pf::wmask(PF_LINE_BITS)), c[i].llc}; }
       else { g_pf_stats.x_miss++; if (bwalk_) g_pf_walk.push(tva); }
     }
     n = m;

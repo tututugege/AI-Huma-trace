@@ -2,20 +2,21 @@
 // Shared L1D prefetcher sideband hooks, cross-page translation queues, access/fill event
 // structs, and model-only diagnostic statistics. Kept lightweight so LSU / PMU / MSHR /
 // AxiSubsystem do not need to include the full prefetcher implementations.
+#include "config.h"
 #include <cstdint>
 #include <map>
 #include <utility>
 
-constexpr int PF_LINE_BITS = 32 - 6;  // physical line number (64 B lines, 32-bit physical address)
+constexpr int PF_LINE_BITS = PA_LINE_BITS;  // physical line number (64 B lines, PA_BITS-bit physical address)
 
 inline void extern_reset_xq();
 
 // EXP-048: the L1D prefetcher's translation of a virtual address (a side-effect-free DTLB lookup, set by the LSU);
 // false when the DTLB does not hold the page.
-inline bool (*g_pf_translate)(uint32_t &pa, uint64_t va) = nullptr;
+inline bool (*g_pf_translate)(uint64_t &pa, uint64_t va) = nullptr;
 
 // Timely-Berti: registered 1-line/cycle direct-to-L2 prefetch sideband (dcache_pf ext_pf_r_q -> l2_cache ext_pf_q).
-inline void (*g_l2_ext_pf_in)(bool valid, uint32_t line_addr) = nullptr;
+inline void (*g_l2_ext_pf_in)(bool valid, uint64_t line_addr) = nullptr;
 
 // Optional model-only report callback for alternate DSE prefetchers (e.g. PF_KIND=1 BOP).
 inline void (*g_pf_extra_report)() = nullptr;
@@ -85,7 +86,7 @@ inline PfStats g_pf_stats;
 // One load access seen at stage 2 of the L1D pipeline.
 struct PfAccess {
   bool valid = false;
-  uint32_t paddr = 0;
+  uint64_t paddr = 0;
   bool miss = false;     // L1D miss (new, or merged into an in-flight line)
   bool pf_hit = false;   // hit on a line brought in by a prefetch and not used before
   uint32_t pc = 0;       // load PC
@@ -95,6 +96,6 @@ struct PfAccess {
 // One line written into the L1D.
 struct PfFill {
   bool valid = false;
-  uint32_t paddr = 0;
+  uint64_t paddr = 0;
   bool is_prefetch = false;
 };

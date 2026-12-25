@@ -73,7 +73,7 @@ struct PLdq {
   wire<4> st = L_EMPTY;
   wire<XLEN> vaddr = 0;
   wire<1> pa_v = 0;           // paddr valid (translated once; replays skip the DTLB)
-  wire<32> paddr = 0;
+  wire<PA_BITS> paddr = 0;
   wire<1> mmio = 0;
   wire<1> pf = 0;
   wire<1> ma = 0;             // load / LR address misaligned (cause 4), checked at AGU before DTLB
@@ -111,7 +111,7 @@ struct PStq {
   wire<1> va_v = 0;           // STA arrived (vaddr[11:0] + size known: partial CAM can compare)
   wire<XLEN> vaddr = 0;
   wire<1> pa_v = 0;           // DTLB hit: paddr known
-  wire<32> paddr = 0;
+  wire<PA_BITS> paddr = 0;
   wire<1> data_v = 0;
   wire<XLEN> data = 0;
   wire<3> func3 = 0;
@@ -140,7 +140,7 @@ struct MsLdq {
 struct MsStq {                // what the trace says the store writes (captured the cycle after dispatch: the fact leaves the bridge at commit)
   bool init = false, v = false, amo = false;
   bool atnt = false;          // the address came from a stale base register
-  uint32_t w = 0;             // physical unit address (XLEN/8 bytes aligned)
+  uint64_t w = 0;             // physical unit address (XLEN/8 bytes aligned)
   uint64_t old_ = 0, new_ = 0, rs2 = 0;   // the unit before / after, the true rs2
   uint8_t off = 0, sz = 0;    // byte lane inside the unit
 };
@@ -177,13 +177,13 @@ struct PCn {
   wire<1> v = 0;
   wire<PRF_IDX_WIDTH> preg = 0;
 };
-// 1-cycle registered post-DTLB 32-bit PA violation check entry (one per STA port)
+// 1-cycle registered post-DTLB PA violation check entry (one per STA port)
 struct PStaChk {
   wire<1> v = 0;
   wire<STQ_IDX_WIDTH> stq = 0;
   wire<ROB_IDX_WIDTH> rob_idx = 0;
   wire<1> rob_flag = 0;
-  wire<32> paddr = 0;
+  wire<PA_BITS> paddr = 0;
   wire<3> func3 = 0;
   wire<LSU_MDP_BITS> mdp = 0;
 };
@@ -216,7 +216,7 @@ struct PRawEnt {
   wire<1> v = 0;
   wire<ROB_IDX_WIDTH> rob_idx = 0;
   wire<1> rob_flag = 0;
-  wire<32> paddr = 0;
+  wire<PA_BITS> paddr = 0;
   wire<3> func3 = 0;
   wire<STQ_IDX_WIDTH> snap_idx = 0;
   wire<1> snap_flag = 0;
@@ -232,7 +232,7 @@ struct PWcbE {
   uint8_t rtype = 0;
   uint8_t rwait = 0;
   uint8_t vcolor = 0;           // VIPT VA[13:12]: forbid coalescing same-PA different-vcolor stores
-  uint32_t line = 0;            // 26-bit PA[31:6]
+  uint32_t line = 0;            // PA_LINE_BITS-bit PA[PA_BITS-1:6]
   uint64_t byte_mask = 0;       // 64-bit dirty byte mask
 };
 
@@ -292,7 +292,7 @@ struct PL1 {
   uint8_t ldq = 0;
   uint8_t tlb = 0;
   bool hit = false, mmio = false;
-  uint32_t paddr = 0;
+  uint64_t paddr = 0;
   bool cand_v = false;
   uint8_t cand = 0;
   bool launch = false;
@@ -317,7 +317,7 @@ struct PCycle {
   bool l2b_w[LD] = {};           // L2b confirmed STLF wake-up this cycle
   stq_mask_t ev_sta = 0, ev_data = 0, ev_ret = 0, ev_sc = 0;  // STQ events of this cycle (bit = STQ index)
   bool fill = false;
-  uint32_t fill_addr = 0;
+  uint64_t fill_addr = 0;
   int mmio_ld = -1;              // ReplayQueue entry whose MMIO response arrived this cycle
   uint64_t rawq_l2a_reuse = 0;   // RawQueue entries owned & re-checked in L2a this cycle (pure FF-derived)
   uint8_t wcb_enq_pop = 0;       // bit rank (0..3): committed STQ head+rank accepted into Micro-WCB this cycle
@@ -342,6 +342,7 @@ struct StqCamSoa {
   uint64_t raw_ss_v = 0;
   uint64_t raw_trp = 0;
   uint64_t raw_all_va = 0;
+  alignas(32) uint32_t pa_hi[STQ_SIZE] = {};
   alignas(32) uint32_t pa_lo_b[STQ_SIZE] = {};
   alignas(32) uint32_t pa_hi_b[STQ_SIZE] = {};
   alignas(32) uint16_t va_lo[STQ_SIZE] = {};

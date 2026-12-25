@@ -464,7 +464,7 @@ void RealLsu::lsu2exe() {
         for (int k = 0; k < STA; k++) {
           if (!sc_v[k] || sc_rank[k] < spec_lo || sc_rank[k] >= older) continue;
           const PStaChk &sc = pcur.sta_chk[k];
-          if (range_rel(rc.paddr, lw, sc.paddr, ld_width(sc.func3), 32) == DISJOINT) continue;
+          if (range_rel(rc.paddr, lw, sc.paddr, ld_width(sc.func3), PA_BITS) == DISJOINT) continue;
           PRawEnt &rn = pq_.rawq.w(r);
           rn.vio = 1;
           rn.vio_smdp = sc.mdp;
@@ -669,12 +669,12 @@ void RealLsu::ms_load_written_back(int idx, bool defer) {
   xlen_t v = 0;
   { static const char *dbg = std::getenv("MSD_DBG_PC");   // MSD_DBG_PC=<hex pc>: dump the STQ view of the stale-value computation of this pc's loads
     if (dbg && f && f->pc == (xlen_t)std::strtoull(dbg, nullptr, 16)) {
-      constexpr uint32_t XB = XLEN / 8; const uint32_t W = l.paddr & ~(XB - 1);
-      std::fprintf(stderr, "[MSDBG] cyc=%lld load rob=%d pc=%llx W=%x paddr=%x defer=%d skip=%llx stq_head=%u count=%u snap=%u/%u\n", (long long)sim_time, (int)l.uop().rob_idx, (unsigned long long)f->pc, W, l.paddr, (int)defer,
+      constexpr uint64_t XB = XLEN / 8; const uint64_t W = l.paddr & ~(XB - 1);
+      std::fprintf(stderr, "[MSDBG] cyc=%lld load rob=%d pc=%llx W=%llx paddr=%llx defer=%d skip=%llx stq_head=%u count=%u snap=%u/%u\n", (long long)sim_time, (int)l.uop().rob_idx, (unsigned long long)f->pc, (unsigned long long)W, (unsigned long long)l.paddr, (int)defer,
                    (unsigned long long)ml.skip, (unsigned)pnxt.stq_head, (unsigned)pnxt.stq_count, (unsigned)l.snap_flag, (unsigned)l.snap_idx);
       for (uint32_t rank = 0; rank < pnxt.stq_count; rank++) {
         const uint32_t j = (pnxt.stq_head + rank) % STQ_SIZE; const PStq &t = pq_.stq.d(j); const MsStq &m = ms_stq_[j];
-        std::fprintf(stderr, "[MSDBG]   (any) rank=%u stq=%u pc=%x va_v=%d pa_v=%d paddr=%x m.init=%d m.v=%d m.w=%x m.atnt=%d\n", rank, j, (unsigned)t.pc, (int)t.va_v, (int)t.pa_v, (unsigned)t.paddr, (int)m.init, (int)m.v, (unsigned)m.w, (int)m.atnt);
+        std::fprintf(stderr, "[MSDBG]   (any) rank=%u stq=%u pc=%x va_v=%d pa_v=%d paddr=%llx m.init=%d m.v=%d m.w=%llx m.atnt=%d\n", rank, j, (unsigned)t.pc, (int)t.va_v, (int)t.pa_v, (unsigned long long)t.paddr, (int)m.init, (int)m.v, (unsigned long long)m.w, (int)m.atnt);
         if (!m.v || m.w != W) continue;
         std::fprintf(stderr, "[MSDBG]   rank=%u stq=%u pc=%x cmt=%d done=%d suppress=%d data_v=%d old=%llx new=%llx rs2=%llx skipbit=%d\n", rank, j, (unsigned)t.pc, (int)t.cmt, (int)t.done, (int)t.suppress, (int)t.data_v,
                      (unsigned long long)m.old_, (unsigned long long)m.new_, (unsigned long long)m.rs2, (int)(ml.skip >> j & 1));

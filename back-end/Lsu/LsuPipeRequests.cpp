@@ -281,7 +281,7 @@ void RealLsu::wcb_drain(bool drain_issued[LSU_WCB_ENTRIES]) {
   Assert(wm != 0 && "Micro-WCB entry has empty word mask");
   auto &p = ports[0];
   p.valid = true;
-  p.addr = e.line << 6;
+  p.addr = static_cast<uint64_t>(e.line) << 6;
   p.req_id = static_cast<uint32_t>(pick);
   p.replay = e.rtype != static_cast<uint8_t>(ReplayType::HIT);
   p.vcolor = e.vcolor;
@@ -326,7 +326,7 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
     const PStq &sc = pq_.stq.q(j);
     if (sc.done) continue;   // suppressed / failed SC / completed MMIO: retires directly
     if (sc.mmio) break;      // pending MMIO store must complete at STQ head first
-    const uint32_t line = sc.paddr >> 6;
+    const uint32_t line = static_cast<uint32_t>(sc.paddr >> 6);
     const uint8_t vcolor = static_cast<uint8_t>((sc.vaddr >> 12) & 3u);
     const uint64_t smask = wcb_byte_mask(sc.paddr, ld_width(sc.func3));
     Assert(smask != 0 && "committed store has empty byte mask");

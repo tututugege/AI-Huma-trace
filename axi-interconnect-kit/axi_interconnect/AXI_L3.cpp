@@ -179,7 +179,7 @@ void AXI_L3::Slice::capture_snapshot(bool track_data) {
   if (!snap_pf_lines.empty() || !pf_q.empty()) snap_pf_lines.assign(pf_q.begin(), pf_q.end());
   if (!snap_wr_lines.empty() || !wr_q.empty()) {
     snap_wr_lines.clear();
-    for (const auto &w : wr_q) snap_wr_lines.push_back(w.addr & ~63u);
+    for (const auto &w : wr_q) snap_wr_lines.push_back(w.addr & ~63ULL);
   }
   snap_tag_wr_busy = tag_wr_busy_q;
   snap_tag_rd_hold = tag_rd_hold_q;
@@ -223,19 +223,19 @@ int AXI_L3::Slice::snap_find_free_vqd() const {
   return free_m ? __builtin_ctz(free_m) : -1;
 }
 
-int AXI_L3::Slice::snap_find_mshr_by_line(uint32_t line, bool include_stale) const {
+int AXI_L3::Slice::snap_find_mshr_by_line(uint64_t line, bool include_stale) const {
   for (uint32_t bm = snap_mshr_busy_mask; bm; bm &= bm - 1) {
     const int i = __builtin_ctz(bm);
     const auto &m = snap_mshr[i];
     if (!include_stale && m.stale_drop) continue;
-    if ((m.addr & ~63u) == line) return i;
+    if ((m.addr & ~63ULL) == line) return i;
   }
   return -1;
 }
 
-bool AXI_L3::Slice::snap_line_in_tag_pipe(uint32_t line) const {
+bool AXI_L3::Slice::snap_line_in_tag_pipe(uint64_t line) const {
   for (const auto &p : snap_tp) {
-    if (p.kind != OpKind::NONE && (p.addr & ~63u) == line) return true;
+    if (p.kind != OpKind::NONE && (p.addr & ~63ULL) == line) return true;
   }
   return false;
 }
@@ -250,16 +250,16 @@ bool AXI_L3::Slice::snap_evict_set_haz(uint32_t set, uint32_t set_shift, uint32_
   return false;
 }
 
-bool AXI_L3::Slice::snap_line_in_vqd(uint32_t line) const {
+bool AXI_L3::Slice::snap_line_in_vqd(uint64_t line) const {
   for (uint32_t bm = snap_vqd_busy_mask; bm; bm &= bm - 1) {
     const auto &v = snap_vqd[__builtin_ctz(bm)];
-    if ((v.addr & ~63u) == line) return true;
+    if ((v.addr & ~63ULL) == line) return true;
   }
   return false;
 }
 
-bool AXI_L3::Slice::snap_line_in_wr_q(uint32_t line) const {
-  for (uint32_t ln : snap_wr_lines) {
+bool AXI_L3::Slice::snap_line_in_wr_q(uint64_t line) const {
+  for (uint64_t ln : snap_wr_lines) {
     if (ln == line) return true;
   }
   return false;
@@ -299,33 +299,33 @@ int AXI_L3::Slice::find_free_vqd() const {
   return -1;
 }
 
-int AXI_L3::Slice::find_mshr_by_line(uint32_t line, bool include_stale) const {
+int AXI_L3::Slice::find_mshr_by_line(uint64_t line, bool include_stale) const {
   for (size_t i = 0; i < mshr.size(); ++i) {
     const auto &m = mshr[i];
     if (m.state == MshrState::FREE) continue;
     if (!include_stale && m.stale_drop) continue;
-    if ((m.addr & ~63u) == line) return int(i);
+    if ((m.addr & ~63ULL) == line) return int(i);
   }
   return -1;
 }
 
-bool AXI_L3::Slice::line_in_tag_pipe(uint32_t line) const {
+bool AXI_L3::Slice::line_in_tag_pipe(uint64_t line) const {
   for (const auto &p : tag_pipe) {
-    if (p.kind != OpKind::NONE && (p.addr & ~63u) == line) return true;
+    if (p.kind != OpKind::NONE && (p.addr & ~63ULL) == line) return true;
   }
   return false;
 }
 
-bool AXI_L3::Slice::line_in_vqd(uint32_t line) const {
+bool AXI_L3::Slice::line_in_vqd(uint64_t line) const {
   for (const auto &v : vqd) {
-    if (v.state != VqdState::FREE && (v.addr & ~63u) == line) return true;
+    if (v.state != VqdState::FREE && (v.addr & ~63ULL) == line) return true;
   }
   return false;
 }
 
-bool AXI_L3::Slice::line_in_wr_q(uint32_t line) const {
+bool AXI_L3::Slice::line_in_wr_q(uint64_t line) const {
   for (const auto &w : wr_q) {
-    if ((w.addr & ~63u) == line) return true;
+    if ((w.addr & ~63ULL) == line) return true;
   }
   return false;
 }
@@ -380,11 +380,11 @@ uint32_t AXI_L3::StreamPrefetcher::pick_plru() const {
 bool AXI_L3::StreamPrefetcher::check_next_ok(bool in_rng, uint32_t nln, uint32_t last_ln, uint8_t conf) const {
   if (!in_rng) return false;
   const bool page_ok = (conf >= 2u) || ((nln >> 6) == (last_ln >> 6));
-  const uint32_t paddr = nln << 6;
-  return page_ok && AXI_L3::is_ram_line_ok(paddr) && (uint64_t(paddr) + 64ull <= ram_max_addr);
+  const uint64_t paddr = static_cast<uint64_t>(nln) << 6;
+  return page_ok && AXI_L3::is_ram_line_ok(paddr) && (paddr + 64ull <= ram_max_addr);
 }
 
-bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool train_miss, uint32_t &out_addr) {
+bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint64_t train_addr, bool train_miss, uint64_t &out_addr) {
   if (!enabled) {
     trn_v_q = false;
     trn_line_q = 0;
@@ -431,11 +431,11 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
   uint32_t emit_rr_d = emit_rr;
   if (cand_v) {
     const Ent &we = ent[pop_win];
-    out_addr = we.next_line << 6;
+    out_addr = static_cast<uint64_t>(we.next_line) << 6;
     emit_rr_d = (uint32_t(pop_win) + 1u) % kMaxEntries;
     const int64_t nxt_s = int64_t(we.next_line) + int64_t(we.dir);
-    const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
-    a_next_ln = uint32_t(nxt_s) & 0x03ffffffu;
+    const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << PA_LINE_BITS));
+    a_next_ln = uint32_t(nxt_s) & PA_LINE_MASK;
     a_next_ok = check_next_ok(in_rng, a_next_ln, we.last_line, we.conf);
     a_ahead = (we.ahead < 31u) ? uint8_t(we.ahead + 1u) : 31u;
   }
@@ -460,8 +460,8 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
         e.last_line = s2_line_q;
         cur_ahead = 0;
         const int64_t nxt_s = int64_t(s2_line_q) + int64_t(e.dir);
-        const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
-        e.next_line = uint32_t(nxt_s) & 0x03ffffffu;
+        const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << PA_LINE_BITS));
+        e.next_line = uint32_t(nxt_s) & PA_LINE_MASK;
         e.next_ok = check_next_ok(in_rng, e.next_line, s2_line_q, 1u);
         e.ahead = 1u;
       } else {
@@ -475,8 +475,8 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
         } else {
           cur_ahead = 0;
           const int64_t nxt_s = int64_t(s2_line_q) + int64_t(e.dir);
-          const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << 26));
-          e.next_line = uint32_t(nxt_s) & 0x03ffffffu;
+          const bool in_rng = (nxt_s >= 0) && (nxt_s < (1ll << PA_LINE_BITS));
+          e.next_line = uint32_t(nxt_s) & PA_LINE_MASK;
           e.next_ok = check_next_ok(in_rng, e.next_line, s2_line_q, e.conf);
           e.ahead = 1u;
         }
@@ -569,7 +569,7 @@ bool AXI_L3::StreamPrefetcher::tick(bool train_v, uint32_t train_addr, bool trai
   s2_step_m_q = s2_step_m_d;
   s2_line_q = s2_line_d;
   trn_v_q = train_v;
-  trn_line_q = train_addr >> 6;
+  trn_line_q = static_cast<uint32_t>((train_addr >> 6) & PA_LINE_MASK);
   trn_miss_q = train_miss;
   return cand_v;
 }
@@ -687,7 +687,7 @@ void AXI_L3::init() {
   pf_.init(cfg_);
 }
 
-void AXI_L3::warm_access(uint32_t addr, bool is_write) {
+void AXI_L3::warm_access(uint64_t addr, bool is_write) {
   if (!enabled_ || !is_ram_line_ok(addr)) return;
   Slice &sl = slices_[slice_of(addr)];
   const uint32_t set = set_of(addr);
@@ -728,24 +728,24 @@ void AXI_L3::print_stats() const {
 }
 
 void AXI_L3::dump_debug() const {
-  std::fprintf(stderr, "[L3-DBG] up(ar=%zu aw=%zu w=%zu r=%zu b=%zu) dn_ar(v=%d s=%u sl=%u a=0x%08x) dn_wr(act=%d aw=%d w=%d s=%u sl=%u a=0x%08x)\n",
+  std::fprintf(stderr, "[L3-DBG] up(ar=%zu aw=%zu w=%zu r=%zu b=%zu) dn_ar(v=%d s=%u sl=%u a=0x%09llx) dn_wr(act=%d aw=%d w=%d s=%u sl=%u a=0x%09llx)\n",
                up_ar_q_.size(), up_aw_q_.size(), up_w_q_.size(), up_r_q_.size(), up_b_q_.size(),
-               (int)dn_ar_.valid, dn_ar_.slice, dn_ar_.slot, dn_ar_.addr,
-               (int)dn_wr_.act, (int)dn_wr_.aw_done, (int)dn_wr_.w_done, dn_wr_.slice, dn_wr_.slot, dn_wr_.addr);
+               (int)dn_ar_.valid, dn_ar_.slice, dn_ar_.slot, (unsigned long long)dn_ar_.addr,
+               (int)dn_wr_.act, (int)dn_wr_.aw_done, (int)dn_wr_.w_done, dn_wr_.slice, dn_wr_.slot, (unsigned long long)dn_wr_.addr);
   for (const auto &sl : slices_) {
     std::fprintf(stderr, "  slice[%u] rd_q=%zu wr_q=%zu tp=%zu dp=%zu rout=%zu\n",
                  sl.id, sl.rd_q.size(), sl.wr_q.size(), sl.tag_pipe.size(), sl.data_pipe.size(), sl.r_out_q.size());
     for (size_t i = 0; i < sl.mshr.size(); ++i) {
       const auto &m = sl.mshr[i];
       if (m.state != MshrState::FREE)
-        std::fprintf(stderr, "    mshr[%zu] st=%d a=0x%08x wcnt=%u pf=%d stale=%d\n",
-                     i, (int)m.state, m.addr, m.waiter_cnt, (int)m.is_pf, (int)m.stale_drop);
+        std::fprintf(stderr, "    mshr[%zu] st=%d a=0x%09llx wcnt=%u pf=%d stale=%d\n",
+                     i, (int)m.state, (unsigned long long)m.addr, m.waiter_cnt, (int)m.is_pf, (int)m.stale_drop);
     }
     for (size_t i = 0; i < sl.vqd.size(); ++i) {
       const auto &v = sl.vqd[i];
       if (v.state != VqdState::FREE)
-        std::fprintf(stderr, "    vqd[%zu] st=%d a=0x%08x byp=%d\n",
-                     i, (int)v.state, v.addr, (int)v.is_bypass);
+        std::fprintf(stderr, "    vqd[%zu] st=%d a=0x%09llx byp=%d\n",
+                     i, (int)v.state, (unsigned long long)v.addr, (int)v.is_bypass);
     }
   }
   std::fflush(stderr);
@@ -785,7 +785,7 @@ void AXI_L3::comb_outputs() {
   dn_io.ar.arvalid = dn_ar_.valid;
   dn_io.ar.arid    = dn_ar_.valid ? dn_ar_.id : 0;
   dn_io.ar.araddr  = dn_ar_.valid
-                         ? ((dn_ar_.is_bypass && dn_ar_.len == 0u) ? (dn_ar_.addr & ~31u) : dn_ar_.addr)
+                         ? ((dn_ar_.is_bypass && dn_ar_.len == 0u) ? (dn_ar_.addr & ~31ULL) : dn_ar_.addr)
                          : 0;
   dn_io.ar.arlen   = dn_ar_.valid ? dn_ar_.len : 0;
   dn_io.ar.arsize  = sim_ddr::AXI_SIZE_CODE;
@@ -795,7 +795,7 @@ void AXI_L3::comb_outputs() {
   dn_io.aw.awvalid = dn_wr_.act && !dn_wr_.aw_done;
   dn_io.aw.awid    = dn_io.aw.awvalid ? dn_wr_.id : 0;
   dn_io.aw.awaddr  = dn_io.aw.awvalid
-                         ? ((dn_wr_.is_bypass && dn_wr_.len == 0u) ? (dn_wr_.addr & ~31u) : dn_wr_.addr)
+                         ? ((dn_wr_.is_bypass && dn_wr_.len == 0u) ? (dn_wr_.addr & ~31ULL) : dn_wr_.addr)
                          : 0;
   dn_io.aw.awlen   = dn_io.aw.awvalid ? dn_wr_.len : 0;
   dn_io.aw.awsize  = sim_ddr::AXI_SIZE_CODE;
@@ -1236,7 +1236,7 @@ void AXI_L3::step_slice_s0(Slice &sl) {
     const MshrEnt &m = sl.snap_mshr[i];
     if (m.state != MshrState::WAIT_REFILL || m.stale_drop) continue;
     if (refill_in_tp(uint8_t(i))) continue;
-    const uint32_t line = line_of(m.addr);
+    const uint64_t line = line_of(m.addr);
     if (m.is_bypass) {
       if (avail_rout < m.waiter_cnt) continue;
     } else {
@@ -1256,7 +1256,7 @@ void AXI_L3::step_slice_s0(Slice &sl) {
   // Priority 2: L2 Writeback / Clean Victim / Bypass Write
   if (sl.snap_wr_cnt != 0u) {
     const SliceWrReq &w = sl.wr_q.front();
-    const uint32_t line = line_of(w.addr);
+    const uint64_t line = line_of(w.addr);
     const uint32_t wset = set_of(w.addr);
     bool blocked = sl.snap_line_in_tag_pipe(line) || sl.snap_line_in_vqd(line) || (avail_vqd < 1u) ||
                    (!w.is_bypass && sl.snap_evict_set_haz(wset, set_shift_, set_mask_));
@@ -1295,7 +1295,7 @@ void AXI_L3::step_slice_s0(Slice &sl) {
   // Priority 3: Demand Read / Bypass Read
   if (sl.snap_rd_cnt != 0u) {
     const SliceRdReq &r = sl.rd_q.front();
-    const uint32_t line = line_of(r.addr);
+    const uint64_t line = line_of(r.addr);
     const uint32_t rset = set_of(r.addr);
     const bool haz = sl.snap_line_in_wr_q(line) || sl.snap_line_in_tag_pipe(line) ||
                      sl.snap_line_in_vqd(line) || sl.snap_evict_set_haz(rset, set_shift_, set_mask_);
@@ -1338,8 +1338,8 @@ void AXI_L3::step_slice_s0(Slice &sl) {
 
   // Priority 4: Hardware Stream Prefetch
   if (sl.snap_pf_cnt != 0u && sl.snap_rd_cnt == 0u && sl.snap_wr_cnt == 0u) {
-    const uint32_t addr = sl.pf_q.front();
-    const uint32_t line = line_of(addr);
+    const uint64_t addr = sl.pf_q.front();
+    const uint64_t line = line_of(addr);
     const uint32_t pset = set_of(addr);
     if (sl.snap_line_in_tag_pipe(line) || sl.snap_line_in_vqd(line) || sl.snap_find_mshr_by_line(line, true) >= 0) {
       sl.pf_q.pop_front();
@@ -1408,7 +1408,7 @@ void AXI_L3::step_upstream_ingress() {
 
   if (!up_ar_q_.empty()) {
     const UpArEnt &ar = up_ar_q_.front();
-    const uint32_t line = line_of(ar.addr);
+    const uint64_t line = line_of(ar.addr);
     bool aw_haz = false;
     for (const auto &aw : up_aw_q_) {
       if (line_of(aw.addr) == line) { aw_haz = true; break; }
@@ -1424,7 +1424,7 @@ void AXI_L3::step_upstream_ingress() {
   if (ar_hs) {
     UpArEnt e{};
     e.id = uint8_t(up_io.ar.arid);
-    e.addr = uint32_t(up_io.ar.araddr);
+    e.addr = uint64_t(up_io.ar.araddr);
     e.len = uint8_t(up_io.ar.arlen);
     e.size = uint8_t(up_io.ar.arsize);
     const bool cacheable = (e.len == 1u) && ((e.addr & 63u) == 0u) && is_ram_line_ok(e.addr);
@@ -1436,7 +1436,7 @@ void AXI_L3::step_upstream_ingress() {
     const uint8_t raw_id = uint8_t(up_io.aw.awid);
     e.id = raw_id; // preserve full ID for upstream B response (L2 strips bit 6)
     e.is_clean_victim = ((raw_id & kAxiCleanVictimIdBit) != 0u);
-    e.addr = uint32_t(up_io.aw.awaddr);
+    e.addr = uint64_t(up_io.aw.awaddr);
     e.len = uint8_t(up_io.aw.awlen);
     e.size = uint8_t(up_io.aw.awsize);
     up_aw_q_.push_back(e);
@@ -1449,12 +1449,12 @@ void AXI_L3::step_upstream_ingress() {
     up_w_q_.push_back(wb);
   }
 
-  uint32_t pf_addr = 0;
+  uint64_t pf_addr = 0;
   if (pf_.tick(pf_ev_v_, pf_ev_addr_, pf_ev_miss_, pf_addr)) {
     Slice &sl = slices_[slice_of(pf_addr)];
     if (sl.snap_pf_cnt < cfg_.pf_q_depth) {
       bool dup = false;
-      for (uint32_t a : sl.snap_pf_lines) if (a == pf_addr) { dup = true; break; }
+      for (uint64_t a : sl.snap_pf_lines) if (a == pf_addr) { dup = true; break; }
       if (!dup) {
         sl.pf_q.push_back(pf_addr);
         stats_.pf_gen++;

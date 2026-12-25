@@ -113,7 +113,7 @@ void MemRouteBlock::comb_response() {
   ic_enter_wait_wb_ = false;
   ic_wb_done_ = false;
 
-  auto route_wb_has_line = [&](uint32_t pa) -> bool {
+  auto route_wb_has_line = [&](uint64_t pa) -> bool {
     if (dirty_evict_v_ && cache_line_match(dirty_evict_a_, pa)) return true;
     for (int k = 0; k < DCACHE_WB_ENTRIES; ++k) {
       if (((in.dcache_resp->wb_valid_mask >> k) & 1u) &&
@@ -298,7 +298,7 @@ void MemRouteBlock::comb_request() {
   memcpy(&out.dcache_req->req_ports, in.lsu_req, sizeof(DCacheReqPorts));
 
   Owner ptw_owner = Owner::NONE;
-  uint32_t ptw_addr = 0;
+  uint64_t ptw_addr = 0;
   req_is_cont_ = false;
   req_c0_ = 0;
   req_step_ = 0;
@@ -381,7 +381,7 @@ void MemRouteBlock::comb_request() {
         // Pure-FF AR gating (zero combinational path from RealDcache::stage2 dirty_evict!)
         if (!q.ptw_wait_wb && !q.ptw_l2_reissue && !q.ptw_dirty_evict_seen && !q.ptw_l2_discard) {
           out.ptw_axi->req.valid = true;
-          out.ptw_axi->req.addr = q.ptw_l2_addr & ~63u;
+          out.ptw_axi->req.addr = q.ptw_l2_addr & ~63ULL;
           out.ptw_axi->req.total_size = 63u;
           out.ptw_axi->req.id = q.ptw_l2_axi_id;
           out.ptw_axi->req.bypass = false;
@@ -396,7 +396,7 @@ void MemRouteBlock::comb_request() {
       out.ptw_axi->resp.ready = true;
       if (ptw_l2_start_) {
         out.ptw_axi->req.valid = true;
-        out.ptw_axi->req.addr = ptw_l2_start_addr_ & ~63u;
+        out.ptw_axi->req.addr = ptw_l2_start_addr_ & ~63ULL;
         out.ptw_axi->req.total_size = 63u;
         out.ptw_axi->req.id = uint8_t((q.ptw_l2_axi_id + 1u) & 0xfu);
         out.ptw_axi->req.bypass = false;
@@ -404,7 +404,7 @@ void MemRouteBlock::comb_request() {
     } else if (ptw_l2_start_) {
       // Launch speculative MASTER_PTW_R L2 read in parallel with step 0 of the 4-color L1D probe (zero bubble)
       out.ptw_axi->req.valid = true;
-      out.ptw_axi->req.addr = ptw_l2_start_addr_ & ~63u;
+      out.ptw_axi->req.addr = ptw_l2_start_addr_ & ~63ULL;
       out.ptw_axi->req.total_size = 63u;
       out.ptw_axi->req.id = q.ptw_l2_axi_id;
       out.ptw_axi->req.bypass = false;

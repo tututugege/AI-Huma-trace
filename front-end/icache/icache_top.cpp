@@ -46,8 +46,8 @@ inline int l0_plru_victim(const bool *valid, const uint8_t *plru, int cap) {
   }
   return lo;
 }
-inline void snapshot_icache_line(uint32_t paddr, uint32_t *dst) {
-  const uint32_t base = paddr & ~uint32_t(ICACHE_LINE_SIZE - 1u);
+inline void snapshot_icache_line(uint64_t paddr, uint32_t *dst) {
+  const uint64_t base = paddr & ~uint64_t(ICACHE_LINE_SIZE - 1u);
   // Committed memory only: uncommitted speculative ROB stores never reach L1D/L2/L3/DDR (matching RTL icache_arr).
   for (uint32_t w = 0; w < ICACHE_WORD_NUM; ++w) dst[w] = tbhook::mem_read_committed(base + 4u * w);
 }
@@ -116,7 +116,7 @@ void ICacheTop::drive_fetch_group(ICacheOut *co) {
       line_ptr = line_buf;
     } else {
       const uint32_t idx = static_cast<uint32_t>((o.ifu_resp_pc >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
-      const uint32_t ptag = o.ifu_resp_paddr >> 12;
+      const uint32_t ptag = static_cast<uint32_t>((o.ifu_resp_paddr >> 12) & PPN_MASK);
       const int way = peek_way(idx, ptag);
       if (way >= 0) line_ptr = data_[idx][way];
     }
@@ -125,7 +125,7 @@ void ICacheTop::drive_fetch_group(ICacheOut *co) {
     if (pf) {
       co->fetch_group[i] = INST_NOP;
     } else if (line_ptr != nullptr) {
-      co->fetch_group[i] = read_line_window(line_ptr, (o.ifu_resp_paddr + SLOT_BYTES * i) & (ICACHE_LINE_SIZE - 1u));
+      co->fetch_group[i] = read_line_window(line_ptr, static_cast<uint32_t>((o.ifu_resp_paddr + SLOT_BYTES * i) & (ICACHE_LINE_SIZE - 1u)));
     } else {
       co->fetch_group[i] = tbhook::fetch_window_at(o.ifu_resp_paddr + SLOT_BYTES * i);
     }
@@ -259,7 +259,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
           if (translate) {
             itlb_invoked = true;
             itlb_ret = resp.result;
-            if (itlb_ret == TlbMmu::Result::OK) { hin.ppn_valid = true; hin.ppn = resp.paddr >> 12; }
+            if (itlb_ret == TlbMmu::Result::OK) { hin.ppn_valid = true; hin.ppn = static_cast<uint32_t>((resp.paddr >> 12) & PPN_MASK); }
             else if (itlb_ret == TlbMmu::Result::FAULT) { hin.ppn_valid = true; hin.page_fault = true; }
           }
         } else {
@@ -297,7 +297,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
           if (resp.result == TlbMmu::Result::OK) {
             l0_install_d_ = true;
             l0_install_vtag_d_ = vtag;
-            l0_install_ppn_d_ = resp.paddr >> 12;
+            l0_install_ppn_d_ = static_cast<uint32_t>((resp.paddr >> 12) & PPN_MASK);
           } else if (resp.result == TlbMmu::Result::FAULT) {
             l0_fault_v_d_ = true;
             l0_fault_vtag_d_ = vtag;
@@ -395,13 +395,13 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
       for (int s = 0; s < kFdipN; s++) if (!fdip_d_.slots[s].active) return s;
       return -1;
     };
-    auto is_dup_pa = [&](uint32_t pa) {
+    auto is_dup_pa = [&](uint64_t pa) {
       if (mod_.io.regs.miss_txid_valid_r &&
-          ((mod_.io.regs.ppn_r << 12) | ((mod_.io.regs.req_index_r & 0x3Fu) << ICACHE_OFFSET_BITS)) == pa)
+          ((static_cast<uint64_t>(mod_.io.regs.ppn_r & PPN_MASK) << 12) | ((mod_.io.regs.req_index_r & 0x3Fu) << ICACHE_OFFSET_BITS)) == pa)
         return true;
       for (int s = 0; s < kFdipN; s++) if (fdip_d_.slots[s].active && fdip_d_.slots[s].paddr == pa) return true;
       if (fdip_q_.fb_v &&
-          (((fdip_q_.fb_ptag << 12) | ((fdip_q_.fb_idx & 0x3Fu) << ICACHE_OFFSET_BITS)) == pa))
+          (((static_cast<uint64_t>(fdip_q_.fb_ptag & PPN_MASK) << 12) | ((fdip_q_.fb_idx & 0x3Fu) << ICACHE_OFFSET_BITS)) == pa))
         return true;
       return false;
     };
@@ -416,9 +416,9 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
           if (in.probe_resp->resp_retry) {
             if (!demand_dc_busy) fdip_d_.probe_retry = true;
           } else if (in.probe_resp->resp_miss) {
-            const uint32_t pa = fdip_d_.probe_pa;
+            const uint64_t pa = fdip_d_.probe_pa;
             const uint32_t idx = fdip_d_.probe_idx;
-            const uint32_t ptag = pa >> 12;
+            const uint32_t ptag = static_cast<uint32_t>((pa >> 12) & PPN_MASK);
             const int free_s = find_free_slot();
             if (fdip_d_.sending < 0 && !ho.mem_req_valid && free_s >= 0 && !is_dup_pa(pa)) {
               FdipSlot sl{true, false, false, pa, idx, ptag, {}};
@@ -446,7 +446,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
     } else if (!fdip_q_.probe_v && fdip_d_.sending < 0 && !ho.mem_req_valid &&
                find_free_slot() >= 0 && fdip_q_.pk_chk_v) {
       fdip_d_.pk_chk_v = false;
-      const uint32_t pa = fdip_q_.pk_chk_pa;
+      const uint64_t pa = fdip_q_.pk_chk_pa;
       const uint32_t idx = fdip_q_.pk_chk_idx;
       if (!is_dup_pa(pa)) {
         fdip_d_.probe_v = true;
@@ -460,9 +460,9 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
     // Stage P1: 1-cycle ICache tag-array pre-filter (pk_v_q -> pk_chk_v_q)
     if (!ci->refetch && !ci->fence_i && !fdip_q_.pk_chk_v && fdip_q_.pk_v) {
       fdip_d_.pk_v = false;
-      const uint32_t pa = fdip_q_.pk_pa;
+      const uint64_t pa = fdip_q_.pk_pa;
       const uint32_t idx = fdip_q_.pk_idx;
-      const uint32_t ptag = pa >> 12;
+      const uint32_t ptag = static_cast<uint32_t>((pa >> 12) & PPN_MASK);
       if (!peek_hit(idx, ptag)) {
         fdip_d_.pk_chk_v = true;
         fdip_d_.pk_chk_pa = pa;
@@ -474,10 +474,10 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
       const pc_t va = fdip_d_.q[fdip_d_.qh];
       fdip_d_.qh = (fdip_d_.qh + 1) % kFdipQ;
       fdip_d_.qn--;
-      uint32_t pa = 0;
+      uint64_t pa = 0;
       if (peek_translate(va, pa)) {
-        pa &= ~uint32_t(ICACHE_LINE_SIZE - 1u);
-        if (pa >= 0x80000000u) {
+        pa &= ~uint64_t(ICACHE_LINE_SIZE - 1u);
+        if (pa >= 0x80000000ULL && pa < PADDR_LIMIT) {
           fdip_d_.pk_v = true;
           fdip_d_.pk_pa = pa;
           fdip_d_.pk_idx = static_cast<uint32_t>((va >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
@@ -618,7 +618,7 @@ void ICacheTop::seq() {
       valid_write.payload.chunks[tw.way][0] = tw.valid;
       tag_write.chunk_enable[tw.way] = valid_write.chunk_enable[tw.way] = true;
       snapshot_icache_line(
-          (static_cast<uint32_t>(tw.tag) << 12) | (static_cast<uint32_t>(tw.index & 0x3Fu) << ICACHE_OFFSET_BITS),
+          (static_cast<uint64_t>(tw.tag) << 12) | (static_cast<uint64_t>(tw.index & 0x3Fu) << ICACHE_OFFSET_BITS),
           data_[tw.index][tw.way]);
     }
     if (tw.invalidate_all) { demand_tw_we = true; valid_.reset(); }
@@ -690,10 +690,10 @@ bool ICacheTop::fetch_second(pc_t a_vpc, pc_t a_paddr, pc_t b_vpc, int nwords, u
   actual_n = 0;
   if (mod_.io.table_write.we) return false;
   if ((a_vpc >> 12) != (b_vpc >> 12)) return false;   // (the caller only asks for a line of the same page)
-  const uint32_t pb = (static_cast<uint32_t>(a_paddr) & ~0xFFFu) | static_cast<uint32_t>(b_vpc & 0xFFFu);
-  if (pb < 0x80000000u) return false;
+  const uint64_t pb = (static_cast<uint64_t>(a_paddr) & ~0xFFFULL) | static_cast<uint64_t>(b_vpc & 0xFFFu);
+  if (pb < 0x80000000ULL || pb >= PADDR_LIMIT) return false;
   const uint32_t idx0 = static_cast<uint32_t>((b_vpc >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
-  const uint32_t ptag0 = pb >> 12;
+  const uint32_t ptag0 = static_cast<uint32_t>((pb >> 12) & PPN_MASK);
   const int way0 = peek_way(idx0, ptag0);
   if (way0 < 0) {
     if (!edge_.kill_step) {
@@ -709,14 +709,14 @@ bool ICacheTop::fetch_second(pc_t a_vpc, pc_t a_paddr, pc_t b_vpc, int nwords, u
   int avail = kLineSlots - b_slot0;
   if (avail > nwords) avail = nwords;
   actual_n = avail;
-  const bool same_line = (pb >> ICACHE_OFFSET_BITS) == (static_cast<uint32_t>(a_paddr) >> ICACHE_OFFSET_BITS);
+  const bool same_line = (pb >> ICACHE_OFFSET_BITS) == (static_cast<uint64_t>(a_paddr) >> ICACHE_OFFSET_BITS);
   uint32_t line_buf[ICACHE_WORD_NUM];
   const uint32_t *line_ptr = data_[idx0][way0];
   if (same_line && mod_.io.table_write.we) {
     snapshot_icache_line(pb, line_buf);
     line_ptr = line_buf;
   }
-  for (int i = 0; i < avail; ++i) words[i] = read_line_window(line_ptr, (pb + SLOT_BYTES * i) & (ICACHE_LINE_SIZE - 1u));
+  for (int i = 0; i < avail; ++i) words[i] = read_line_window(line_ptr, static_cast<uint32_t>((pb + SLOT_BYTES * i) & (ICACHE_LINE_SIZE - 1u)));
   return avail > 0;
 }
 
@@ -739,7 +739,7 @@ void ICacheTop::enqueue_fdip(const pc_t *cand, int n, bool clear_all) {
 }
 
 // ITLB lookup without side effects (read-only 8-entry L0 ITLB peek under Sv39; bare/M-mode identity).
-bool ICacheTop::peek_translate(pc_t v_addr, uint32_t &p_addr) {
+bool ICacheTop::peek_translate(pc_t v_addr, uint64_t &p_addr) {
   const CsrStatusIO &cs = csr_state().status;
   const uint64_t cur_satp = static_cast<uint64_t>(cs.satp);
   const uint8_t cur_priv = static_cast<uint8_t>(cs.privilege & 0x3u);
@@ -749,7 +749,7 @@ bool ICacheTop::peek_translate(pc_t v_addr, uint32_t &p_addr) {
     const uint64_t vtag = static_cast<uint64_t>(v_addr) >> 12;
     for (int i = 0; i < kL0ItlbEntries; ++i) {
       if (l0_v_q_[i] && l0_vtag_q_[i] == vtag) {
-        p_addr = (l0_ppn_q_[i] << 12) | static_cast<uint32_t>(v_addr & 0xfffu);
+        p_addr = (static_cast<uint64_t>(l0_ppn_q_[i] & PPN_MASK) << 12) | static_cast<uint64_t>(v_addr & 0xfffu);
         return true;
       }
     }
@@ -770,7 +770,7 @@ void ICacheTop::warm_install(const uint32_t tag[ICACHE_SET_NUM][ICACHE_WAY_NUM],
       vw.payload.chunks[w][0] = valid[set][w];
       tw.chunk_enable[w] = vw.chunk_enable[w] = true;
       if (valid[set][w])
-        snapshot_icache_line((tag[set][w] << 12) | ((static_cast<uint32_t>(set) & 0x3Fu) << ICACHE_OFFSET_BITS),
+        snapshot_icache_line((static_cast<uint64_t>(tag[set][w]) << 12) | ((static_cast<uint64_t>(set) & 0x3Fu) << ICACHE_OFFSET_BITS),
                              data_[set][w]);
     }
     tags_.seq(TagTable::ReadReq{}, tw);

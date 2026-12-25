@@ -578,7 +578,7 @@ static void test_d21(void) {
     else    report_fail("D21", "WFI privilege / mstatus.TW check broken");
 }
 
-/* ---- D22: Sv39 non-leaf PTE reserved D/A/U bits & PA >= 4 GiB fault ---- */
+/* ---- D22: Sv39 non-leaf PTE reserved D/A/U bits & PA >= 64 GiB fault ---- */
 static void test_d22(void) {
     int ok = 1;
     reset_handlers_and_deleg();
@@ -626,9 +626,9 @@ static void test_d22(void) {
     );
     if (g_mtrap_cnt != 0) ok = 0;
 
-    /* 22e: leaf PTE with PA >= 4 GiB (PPN bit 20 / pte[30] = 1) faults on 32-bit PA SoC */
+    /* 22e: leaf PTE with PA >= 64 GiB (PPN bit 24 / pte[34] = 1) faults on 36-bit PA SoC */
 #ifndef TARGET_SPIKE
-    g_sv39_l2[2] = ((0x80000000ULL >> 12) << 10) | (1ULL << 30) | 0xCFULL;
+    g_sv39_l2[2] = ((0x80000000ULL >> 12) << 10) | (1ULL << 34) | 0xCFULL;
     asm volatile("sfence.vma" ::: "memory");
     clear_trap_logs();
     asm volatile(
@@ -644,8 +644,8 @@ static void test_d22(void) {
 
     CSRW(satp, 0ULL);
     asm volatile("sfence.vma" ::: "memory");
-    if (ok) report_pass("D22", "Sv39 non-leaf D/A/U & PA>=4GiB fault, clean non-leaf passes");
-    else    report_fail("D22", "Sv39 non-leaf D/A/U or PA>=4GiB check broken");
+    if (ok) report_pass("D22", "Sv39 non-leaf D/A/U & PA>=64GiB fault, clean non-leaf passes");
+    else    report_fail("D22", "Sv39 non-leaf D/A/U or PA>=64GiB check broken");
 }
 
 /* ---- D23: LR/SC reservation cleared on trap (R-7), preserved across MRET ---- */

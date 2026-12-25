@@ -33,7 +33,7 @@ private:
   struct PendingRead {
     bool active;
     uint8_t id;
-    uint32_t addr;
+    uint64_t addr;
     uint8_t len;
     uint8_t size;
     uint8_t burst;
@@ -47,7 +47,7 @@ private:
   struct PendingWrite {
     bool active;
     uint8_t id;
-    uint32_t addr;
+    uint64_t addr;
     uint8_t len;
     uint8_t size;
     uint8_t burst;
@@ -69,9 +69,9 @@ private:
 
   static constexpr uint32_t MMIO_LATENCY = 1;
 
-  MMIO_Device *find_device(uint32_t addr, uint32_t &base) const;
+  MMIO_Device *find_device(uint64_t addr, uint32_t &base) const;
   static uint8_t beat_bytes(uint8_t size);
-  static uint32_t beat_addr(uint32_t base_addr, uint8_t burst, uint8_t size,
+  static uint64_t beat_addr(uint64_t base_addr, uint8_t burst, uint8_t size,
                             uint8_t beat_idx);
   static sim_ddr::axi_data_t load_beat(const uint8_t *p, uint8_t nbytes);
   static void store_beat(uint8_t *p, sim_ddr::axi_data_t v, uint8_t nbytes);

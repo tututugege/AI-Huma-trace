@@ -110,8 +110,8 @@ void RealDcache::stage1() {
     d.bank_retry = q.bank_retry;
     if (g_vipt_dc.enabled) std::memcpy(retry_store_dbg_nxt_, retry_store_dbg_cur_, sizeof(retry_store_dbg_nxt_));
 
-    auto line_id = [](uint32_t addr) -> uint32_t {
-        return addr >> DCACHE_OFFSET_BITS;
+    auto line_id = [](uint64_t addr) -> uint32_t {
+        return static_cast<uint32_t>(addr >> DCACHE_OFFSET_BITS);
     };
     auto bank_index = [](const AddrFields &f) -> uint32_t {
         return static_cast<uint32_t>(f.bank);
@@ -343,7 +343,7 @@ void RealDcache::stage1() {
         const bool use_hidden_retry = use_pending_retry || use_new_retry;
         const bool req_valid =
             lsu_req.valid || use_pending_retry || use_new_retry;
-        const uint32_t req_addr =
+        const uint64_t req_addr =
             lsu_req.valid ? lsu_req.addr
                           : (use_pending_retry ? pending_retry.addr
                                                : new_retry.addr);
@@ -439,7 +439,7 @@ void RealDcache::stage1() {
         const bool use_hidden_retry = use_pending_retry || use_new_retry;
         const bool req_valid =
             lsu_req.valid || use_pending_retry || use_new_retry;
-        const uint32_t req_addr =
+        const uint64_t req_addr =
             lsu_req.valid ? lsu_req.addr
                           : (use_pending_retry ? pending_retry.addr
                                                : new_retry.addr);
@@ -517,7 +517,7 @@ void RealDcache::stage1() {
         for (int i = 0; i < LSU_LDU_COUNT; i++) {
             S1S2Reg::LoadSlot &slot = d.s1s2.loads[i];
             if (slot.valid) continue;                      // port busy with a demand request or a retry
-            const uint32_t pf_addr = pf.head_addr();
+            const uint64_t pf_addr = pf.head_addr();
             const uint8_t pf_vcolor = pf.head_vcolor();
             const AddrFields f = decode_vipt(pf_addr, pf_vcolor);
             if (!try_grant_bank(f, line_id(pf_addr))) break;
@@ -708,8 +708,8 @@ void RealDcache::stage1() {
         if (need != 0u) {
             const uint8_t nid = static_cast<uint8_t>(__builtin_ctz(need));
             const uint8_t nvc = in.mshr2dcache->mshr_vcolor[nid] & 3u;
-            const uint32_t npa = in.mshr2dcache->mshr_line_addr[nid];
-            const uint32_t po_set = (npa >> DCACHE_OFFSET_BITS) & 0x3Fu;
+            const uint64_t npa = in.mshr2dcache->mshr_line_addr[nid];
+            const uint32_t po_set = static_cast<uint32_t>((npa >> DCACHE_OFFSET_BITS) & 0x3Fu);
             uint8_t tried = static_cast<uint8_t>(1u << nvc);
             for (uint32_t c = 0; c < 4u; ++c) {
                 if ((tried >> c) & 1u) continue;
@@ -762,7 +762,7 @@ void RealDcache::stage2() {
     probe_resp_valid_w_ = false;
     probe_resp_id_w_ = 0;
     bool dirty_push_v = false;
-    uint32_t dirty_push_addr = 0;
+    uint64_t dirty_push_addr = 0;
     dirty_push_v_ = false;
     dirty_push_addr_ = 0;
     
@@ -794,7 +794,7 @@ void RealDcache::stage2() {
                 out.dcache2wb->dirty_info.valid = true;
                 out.dcache2wb->dirty_info.lsu_origin =
                     q.s1s2.fill_write.lsu_origin;
-                const uint32_t evict_pa = get_addr(q.s1s2.fill_write.set_idx, fill_in_.tag_snap[select_way], 0);
+                const uint64_t evict_pa = get_addr(q.s1s2.fill_write.set_idx, fill_in_.tag_snap[select_way], 0);
                 out.dcache2wb->dirty_info.addr = evict_pa;
                 dirty_push_v = true;
                 dirty_push_addr = evict_pa;
@@ -819,7 +819,7 @@ void RealDcache::stage2() {
         }
         else{
             if (fill_in_.valid_snap[select_way]) {
-                const uint32_t old_pa = get_addr(q.s1s2.fill_write.set_idx, fill_in_.tag_snap[select_way], 0);
+                const uint64_t old_pa = get_addr(q.s1s2.fill_write.set_idx, fill_in_.tag_snap[select_way], 0);
                 g_vipt_dc.on_clean_evict_or_inval(old_pa, q.s1s2.fill_write.set_idx,
                                                   static_cast<uint8_t>(select_way), false);
             }
@@ -838,7 +838,7 @@ void RealDcache::stage2() {
 
     // Helper: check if physical line (64B-aligned) is in WriteBuffer OR being pushed to WB this cycle
     const WBDcacheIO *wb_in = in.wb2dcache;
-    auto wb_has_line = [wb_in, &dirty_push_v, &dirty_push_addr](uint32_t line_pa) -> bool {
+    auto wb_has_line = [wb_in, &dirty_push_v, &dirty_push_addr](uint64_t line_pa) -> bool {
         if (dirty_push_v && cache_line_match(dirty_push_addr, line_pa)) {
             return true;
         }
@@ -861,7 +861,7 @@ void RealDcache::stage2() {
             syn_after_s2_ = {};
         } else {
             const uint8_t w = q.probe.syn.syn_way;
-            const uint32_t ptag = q.probe.syn.pa_line >> 12;
+            const uint32_t ptag = static_cast<uint32_t>((q.probe.syn.pa_line >> 12) & PPN_MASK);
             const bool still_there = fill_in_.valid_snap[w] && fill_in_.tag_snap[w] == ptag;
             if (!still_there) {
                 g_vipt_stats.syn_gone_before_evict++;
@@ -930,7 +930,7 @@ void RealDcache::stage2() {
                 }
                 p2_clear_inflight_w_ |= (1u << p2_id);
             } else {
-                const uint32_t ptag = q.probe.p2.pa_line >> 12;
+                const uint32_t ptag = static_cast<uint32_t>((q.probe.p2.pa_line >> 12) & PPN_MASK);
                 int hit_w = -1;
                 uint16_t hit_set = 0;
                 int any_snap = 0;
@@ -1269,7 +1269,7 @@ void RealDcache::stage2() {
             out.dcache2mshr->mshr_req[pf_slot] = MSHRReq{.valid = true, .addr = slot.addr, .is_prefetch = true, .no_fill = pf_llc_only, .vcolor = pf_vc};
             if (!pf_llc_only) {
                 pf.s2_pf_alloc_v = true;
-                pf.s2_pf_alloc_line = (slot.addr >> 6) & pf::wmask(PF_LINE_BITS);
+                pf.s2_pf_alloc_line = static_cast<uint32_t>((slot.addr >> 6) & pf::wmask(PF_LINE_BITS));
             }
             mshr_free_entries--;
         }

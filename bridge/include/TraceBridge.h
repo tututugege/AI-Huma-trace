@@ -48,19 +48,19 @@ struct Fact {
   xlen_t rs1_value = 0;        // full rs1 before the instruction (EXP-020: stale-value evaluation of the speculative window)
   xlen_t mem_old = 0;          // the XLEN-wide unit at mem_waddr before the store (valid with has_mem_write)
   bool has_mem_write = false;  // an executed store/AMO that changes RAM: unit address and the unit after it
-  uint32_t mem_waddr = 0;      // the store's XLEN/8-byte aligned unit (a store that crosses the unit: its first unit)
+  uint64_t mem_waddr = 0;      // the store's XLEN/8-byte aligned unit (a store that crosses the unit: its first unit)
   xlen_t mem_wdata = 0;
   xlen_t csr_wdata = 0;        // SYSTEM csrr*: rs1 value or zimm
 };
 
 class Bridge {
 public:
-  Bridge(RefCpuContext *ctx, uint32_t ram_base, uint32_t ram_bytes);
+  Bridge(RefCpuContext *ctx, uint64_t ram_base, uint64_t ram_bytes);
   const Fact &dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t len = 4);
   void rewind_after(int64_t uid);   // keep entries with uid <= given (-1: drop all)
   void commit(uint64_t uid);        // must be the oldest entry
   // Instructions can also be fetched from the boot ROM region (word-backed MMIO in the core).
-  void set_boot_region(uint32_t base, uint32_t bytes) { boot_base_ = base; boot_bytes_ = bytes; }
+  void set_boot_region(uint64_t base, uint64_t bytes) { boot_base_ = base; boot_bytes_ = bytes; }
   // A value the core cannot know (MMIO/timer read, mip/time CSR read) arrives from the model:
   // rewind everything younger than uid, write the destination register, replay the younger
   // entries (same uid/pc/inst) so their facts follow the patched value.
@@ -77,15 +77,15 @@ public:
   size_t kill_older_than(uint64_t uid);  // returns the number of killed entries
   const Fact *find(uint64_t uid) const;
   // Functional word at a physical address as the core sees it now (RAM or boot ROM).
-  bool read_word(uint32_t paddr, uint32_t &word) const;
+  bool read_word(uint64_t paddr, uint32_t &word) const;
   // Architectural (committed) word at paddr: undoes any uncommitted in-flight stores in chain_.
-  bool read_committed_word(uint32_t paddr, uint32_t &word) const;
+  bool read_committed_word(uint64_t paddr, uint32_t &word) const;
 
 private:
   struct Entry;
   RefCpuContext *ctx_;
-  uint32_t ram_base_, ram_bytes_;
-  uint32_t boot_base_ = 0, boot_bytes_ = 0;
+  uint64_t ram_base_, ram_bytes_;
+  uint64_t boot_base_ = 0, boot_bytes_ = 0;
   std::deque<Entry *> chain_;
   std::vector<Entry *> pool_;   // released entries, reused by alloc_entry (no allocation per instruction)
   Entry *alloc_entry();
@@ -102,7 +102,7 @@ private:
   void retire_entry(Entry *e);
   const Fact *find_slow(uint64_t uid) const;
   void free_entry(Entry *e);
-  bool in_ram(uint32_t addr, uint32_t size) const;
+  bool in_ram(uint64_t addr, uint32_t size) const;
 };
 
 } // namespace tb

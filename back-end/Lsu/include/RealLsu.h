@@ -15,7 +15,7 @@ class SimContext;
 struct UncachedUnit {
   wire<1> valid;
   wire<1> is_load;
-  wire<32> addr;
+  wire<PA_BITS> addr;
   wire<32> wdata;
   wire<3> func3;
   wire<MAX_IDX_WIDTH> idx;
@@ -23,7 +23,7 @@ struct UncachedUnit {
 
 struct LrScUnit {
   wire<1> reserve_valid;
-  wire<32> reserve_addr;
+  wire<PA_BITS> reserve_addr;
   wire<ROB_IDX_WIDTH> reserve_rob_idx;
   wire<1> reserve_rob_flag;
   wire<1> reserve_spec;

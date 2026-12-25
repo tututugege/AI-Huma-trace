@@ -10,6 +10,7 @@
 //   - 1-candidate/cycle burst emitter -> 16-entry deduplicated FIFO (bingo_q) launched at lower priority than BOP.
 //   - Dense-stream filter (popcount >= 48) + accuracy throttler (win=256, min=26 => 10.16%, 1/8 probe with deg=2).
 
+#include "config.h"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -354,7 +355,7 @@ class BingoHw {
     }
 
     if (trig_v) {
-      const uint32_t reg = (trig_line >> 6) & 0xFFFFFu;
+      const uint32_t reg = (trig_line >> 6) & PPN_MASK;
       const uint8_t  off = uint8_t(trig_line & 63u);
       const uint16_t pch = uint16_t(trig_pch & 0xFFFu);
       const uint32_t key = (uint32_t(pch) << 6) | uint32_t(off);
@@ -407,7 +408,7 @@ class BingoHw {
     for (int i = 0; i < CMTQ_N; i++) cmt_q_[i] = cmt_q_d[i];
     cmt_cnt_ = cmt_cnt_d;
     evict_v_q_ = evict_v;
-    evict_reg_q_ = (evict_line >> 6) & 0xFFFFFu;
+    evict_reg_q_ = (evict_line >> 6) & PPN_MASK;
   }
 
   uint64_t stats_issued = 0, stats_sent = 0, stats_useful = 0;

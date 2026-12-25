@@ -53,7 +53,7 @@ struct AXI_L3Config {
   uint32_t pf_res_mshr = 2;
   uint32_t pf_max_inflight = 4;
   uint32_t pf_q_depth = 8;
-  uint64_t pf_ram_max_addr = 0x100000000ull;
+  uint64_t pf_ram_max_addr = PADDR_LIMIT;
 
   bool valid() const {
     if (line_bytes != 64 || ways == 0 || (ways & (ways - 1)) != 0) return false;
@@ -114,10 +114,11 @@ public:
   void seq();
 
   // FastWarm support: warm-install a cache line (no timing side effect)
-  void warm_access(uint32_t addr, bool is_write);
+  void warm_access(uint64_t addr, bool is_write);
 
-  static bool is_ram_line_ok(uint32_t addr) {
-    return (addr >= 0x40000000u && addr < 0x50000000u) || (addr >= 0x80000000u);
+  static bool is_ram_line_ok(uint64_t addr) {
+    return (addr >= 0x40000000ull && addr < 0x50000000ull) ||
+           (addr >= 0x80000000ull && addr < PADDR_LIMIT);
   }
 
 private:
@@ -135,14 +136,14 @@ private:
 
   struct UpArEnt {
     uint8_t id = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t len = 0;
     uint8_t size = 0;
     bool is_bypass = false;
   };
   struct UpAwEnt {
     uint8_t id = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t len = 0;
     uint8_t size = 0;
     bool is_clean_victim = false;
@@ -174,14 +175,14 @@ private:
   };
 
   struct SliceRdReq {
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t up_id = 0;
     uint8_t len = 0;
     bool is_bypass = false;
   };
 
   struct SliceWrReq {
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t up_id = 0;
     uint8_t len = 0;
     bool is_bypass = false;
@@ -192,7 +193,7 @@ private:
 
   struct PipeEnt {
     OpKind kind = OpKind::NONE;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t up_id = 0;
     uint8_t len = 0;
     uint8_t mshr_slot = 0;
@@ -210,12 +211,12 @@ private:
   struct MshrWaiter {
     uint8_t up_id = 0;
     uint8_t len = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
   };
 
   struct MshrEnt {
     MshrState state = MshrState::FREE;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t len = 1;
     bool is_pf = false;
     bool is_bypass = false;
@@ -230,7 +231,7 @@ private:
 
   struct VqdEnt {
     VqdState state = VqdState::FREE;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t len = 1;
     uint8_t up_id = 0;
     bool is_bypass = false;
@@ -240,7 +241,7 @@ private:
   struct SnapTpEnt {
     OpKind kind = OpKind::NONE;
     uint8_t mshr_slot = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
   };
 
   struct Slice {
@@ -260,7 +261,7 @@ private:
 
     std::deque<SliceRdReq> rd_q;
     std::deque<SliceWrReq> wr_q;
-    std::deque<uint32_t> pf_q;
+    std::deque<uint64_t> pf_q;
     std::deque<UpREnt> r_out_q;
     bool rout_reg_v = false;
     UpREnt rout_reg{};
@@ -294,8 +295,8 @@ private:
     uint32_t snap_wr_cnt = 0;
     uint32_t snap_rd_cnt = 0;
     uint32_t snap_pf_cnt = 0;
-    std::vector<uint32_t> snap_pf_lines;
-    std::vector<uint32_t> snap_wr_lines;
+    std::vector<uint64_t> snap_pf_lines;
+    std::vector<uint64_t> snap_wr_lines;
     bool snap_tag_wr_busy = false;
     bool snap_tag_rd_hold = false;
     bool snap_s3_stalled = false;
@@ -316,20 +317,20 @@ private:
     uint32_t free_vqd_count() const;
     int find_free_mshr() const;
     int find_free_vqd() const;
-    int find_mshr_by_line(uint32_t line, bool include_stale = false) const;
-    bool line_in_tag_pipe(uint32_t line) const;
-    bool line_in_vqd(uint32_t line) const;
-    bool line_in_wr_q(uint32_t line) const;
+    int find_mshr_by_line(uint64_t line, bool include_stale = false) const;
+    bool line_in_tag_pipe(uint64_t line) const;
+    bool line_in_vqd(uint64_t line) const;
+    bool line_in_wr_q(uint64_t line) const;
     uint32_t snap_free_mshr_count() const;
     uint32_t snap_inflight_pf_count() const;
     uint32_t snap_free_vqd_count() const;
     int snap_find_free_mshr() const;
     int snap_find_free_vqd() const;
-    int snap_find_mshr_by_line(uint32_t line, bool include_stale = false) const;
-    bool snap_line_in_tag_pipe(uint32_t line) const;
+    int snap_find_mshr_by_line(uint64_t line, bool include_stale = false) const;
+    bool snap_line_in_tag_pipe(uint64_t line) const;
     bool snap_evict_set_haz(uint32_t set, uint32_t set_shift, uint32_t set_mask) const;
-    bool snap_line_in_vqd(uint32_t line) const;
-    bool snap_line_in_wr_q(uint32_t line) const;
+    bool snap_line_in_vqd(uint64_t line) const;
+    bool snap_line_in_wr_q(uint64_t line) const;
   };
 
   struct StreamPrefetcher {
@@ -347,7 +348,7 @@ private:
     bool enabled = false;
     uint32_t degree = 4;
     uint32_t max_dist = 16;
-    uint64_t ram_max_addr = 0x100000000ull;
+    uint64_t ram_max_addr = PADDR_LIMIT;
     uint32_t plru_bits = 0;
     uint32_t emit_rr = 0;
     uint32_t valid_mask = 0;
@@ -370,7 +371,7 @@ private:
     static uint32_t touch_plru_bits(uint32_t bits, uint32_t idx);
     uint32_t pick_plru() const;
     bool check_next_ok(bool in_rng, uint32_t nln, uint32_t last_ln, uint8_t conf) const;
-    bool tick(bool train_v, uint32_t train_addr, bool train_miss, uint32_t &out_addr);
+    bool tick(bool train_v, uint64_t train_addr, bool train_miss, uint64_t &out_addr);
   };
 
   struct DnArCur {
@@ -378,7 +379,7 @@ private:
     uint8_t slice = 0;
     uint8_t slot = 0;
     uint8_t id = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t len = 1;
     bool is_bypass = false;
   };
@@ -389,7 +390,7 @@ private:
     uint8_t slice = 0;
     uint8_t slot = 0;
     uint8_t id = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t len = 1;
     uint8_t beat = 0;
     bool is_bypass = false;
@@ -425,7 +426,7 @@ private:
 
   // Single-event-per-cycle Stream Prefetcher train latch (1-port hardware l3_stream_pf)
   bool pf_ev_v_ = false;
-  uint32_t pf_ev_addr_ = 0;
+  uint64_t pf_ev_addr_ = 0;
   bool pf_ev_miss_ = false;
 
   // Invertible XOR slice hash using bits inside `set` (zero extra tag bits!)
@@ -434,16 +435,18 @@ private:
     const uint32_t sh = (set_bits_ >= 6u + slice_bits_) ? 6u : 0u;
     return (set >> sh) & slice_mask_;
   }
-  uint32_t set_of(uint32_t addr) const { return (addr >> set_shift_) & set_mask_; }
-  uint32_t slice_of(uint32_t addr) const {
-    return ((addr >> 6) & slice_mask_) ^ xor_of_set(set_of(addr));
+  uint32_t set_of(uint64_t addr) const { return static_cast<uint32_t>((addr >> set_shift_) & set_mask_); }
+  uint32_t slice_of(uint64_t addr) const {
+    return static_cast<uint32_t>((addr >> 6) & slice_mask_) ^ xor_of_set(set_of(addr));
   }
-  uint32_t tag_of(uint32_t addr) const { return addr >> tag_shift_; }
-  uint32_t addr_of(uint32_t slice_id, uint32_t set, uint32_t tag) const {
+  uint32_t tag_of(uint64_t addr) const { return static_cast<uint32_t>(addr >> tag_shift_); }
+  uint64_t addr_of(uint32_t slice_id, uint32_t set, uint32_t tag) const {
     const uint32_t raw_slice = slice_id ^ xor_of_set(set);
-    return (tag << tag_shift_) | (set << set_shift_) | (raw_slice << 6);
+    return (static_cast<uint64_t>(tag) << tag_shift_) |
+           (static_cast<uint64_t>(set) << set_shift_) |
+           (static_cast<uint64_t>(raw_slice) << 6);
   }
-  static uint32_t line_of(uint32_t addr) { return addr & ~63u; }
+  static uint64_t line_of(uint64_t addr) { return addr & ~63ULL; }
 
   static uint32_t rrip_pick_victim(const Slice &sl, uint32_t set);
   void rrip_insert(Slice &sl, uint32_t set, uint32_t way);

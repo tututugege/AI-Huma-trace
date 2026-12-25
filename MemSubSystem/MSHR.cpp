@@ -10,7 +10,7 @@
 #include <cstring>
 
 namespace {
-int find_entry_idx(const darr<MSHREntry, DCACHE_MSHR_ENTRIES> &entries, uint32_t line_addr) {
+int find_entry_idx(const darr<MSHREntry, DCACHE_MSHR_ENTRIES> &entries, uint64_t line_addr) {
     for (int i = 0; i < DCACHE_MSHR_ENTRIES; i++) {
         const MSHREntry &e = entries.d(i);
         if (e.valid && e.addr == line_addr) {
@@ -53,15 +53,16 @@ void MSHR::comb_outputs_dcache()
     out.mshr2dcache->free = dse_free(g_dse.mshr, (int)d.mshr_count + pipe_resv);
     out.mshr2dcache->release_event = nofill_released;
 
-    // Pre-gather live MSHR valid mask and addresses once for SIMD find_req lookup and probe export.
-    alignas(32) uint32_t live_addrs[DCACHE_MSHR_ENTRIES] = {};
+    // Pre-gather live MSHR valid mask and 64B line indices (PA_LINE_BITS <= 32) once for SIMD find_req lookup.
+    static_assert(PA_LINE_BITS <= 32, "MSHR SIMD live_lines assumes PA_LINE_BITS <= 32");
+    alignas(32) uint32_t live_lines[DCACHE_MSHR_ENTRIES] = {};
     uint32_t live_vm = 0;
     if (d.mshr_count > 0) {
         for (uint32_t j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
             const MSHREntry &e = entries_.d(j);
             if (e.valid) {
                 live_vm |= (1u << j);
-                live_addrs[j] = e.addr;
+                live_lines[j] = static_cast<uint32_t>(e.addr >> 6);
             }
         }
     }
@@ -69,12 +70,13 @@ void MSHR::comb_outputs_dcache()
     for(int i=0;i<LSU_LDU_COUNT + DCACHE_STORE_PORTS;i++){
         bool hit = false;
         if (in.s1_q->find_req[i].valid && (live_vm != 0 || pipe_resv > 0)) {
-            const uint32_t find_addr =
+            const uint64_t find_addr =
                 get_addr(in.s1_q->find_req[i].set_idx,
                          in.s1_q->find_req[i].tag, 0);
+            const uint32_t find_line = static_cast<uint32_t>(find_addr >> 6);
             if (live_vm != 0) {
                 static_assert(DCACHE_MSHR_ENTRIES == 16, "MSHR SIMD assumes 16 entries");
-                const uint32_t hm = live_vm & simd::eq_u32_16(live_addrs, find_addr);
+                const uint32_t hm = live_vm & simd::eq_u32_16(live_lines, find_line);
                 if (hm) {
                     const int j = __builtin_ctz(hm);
                     const MSHREntry &er = entries_.d(j);
@@ -213,7 +215,7 @@ void MSHR::comb_inputs_dcache()
     for(int i=0;i<LSU_LDU_COUNT + DCACHE_STORE_PORTS;i++){
         if(req_src[i].valid){
             const AddrFields f = decode(req_src[i].addr);
-            const uint32_t line_addr = get_addr(f.set_idx, f.tag, 0);
+            const uint64_t line_addr = get_addr(f.set_idx, f.tag, 0);
 
             int entry_idx = find_entry_idx(entries_, line_addr);
             bool is_new_alloc = false;

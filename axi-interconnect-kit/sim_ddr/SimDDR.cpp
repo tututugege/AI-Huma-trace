@@ -119,7 +119,7 @@ void SimDDR::seq() {
   for (Resp &r : resp_) r.lat++;
 
   if (io.aw.awvalid && io.aw.awready)
-    pend_.push_back({uint16_t(uint16_t(io.aw.awlen) + 1u), 0, 0, uint8_t(io.aw.awid), false, uint32_t(io.aw.awaddr)});
+    pend_.push_back({uint16_t(uint16_t(io.aw.awlen) + 1u), 0, 0, uint8_t(io.aw.awid), false, uint64_t(io.aw.awaddr)});
 
   if (io.w.wvalid && io.w.wready) {
     const int t = data_target();
@@ -145,8 +145,8 @@ void SimDDR::seq() {
 
   if (io.ar.arvalid && io.ar.arready) {
     rd_.push_back({0, uint8_t(io.ar.arid), uint8_t(io.ar.arlen), 0, false, false,
-                   ds3_->d.add_read(uint32_t(io.ar.araddr), (uint32_t(io.ar.arlen) + 1u) * AXI_DATA_BYTES)});
-    rd_.back().addr = uint32_t(io.ar.araddr);
+                   ds3_->d.add_read(uint64_t(io.ar.araddr), (uint32_t(io.ar.arlen) + 1u) * AXI_DATA_BYTES)});
+    rd_.back().addr = uint64_t(io.ar.araddr);
   }
   if (read_grant_ && io.r.rvalid && io.r.rready && sel_ >= 0) {
     RdTxn &t = rd_[sel_];

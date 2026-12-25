@@ -82,7 +82,7 @@ CPU_state from_ref_state(const RefCpuState &ref_state) {
 } // namespace
 
 bool refcore_init() {
-  g_core = refcpu_init(0, static_cast<uint32_t>(RAM_SIZE));
+  g_core = refcpu_init(0, RAM_SIZE);
   if (g_core == nullptr) return false;
   refcpu_set_uart_print(g_core, false);
   return refcpu_get_ram_ptr(g_core) != nullptr && refcpu_get_sdram_ptr(g_core) != nullptr;
@@ -98,7 +98,7 @@ uint32_t *refcore_ram_ptr() { return refcpu_get_ram_ptr(core()); }
 
 // RAM, SDRAM and the device registers back to zero (before a checkpoint is restored into them).
 void refcore_clear_memory() {
-  clear_sparse(refcpu_get_ram_ptr(core()), RAM_SIZE);
+  refcpu_clear_ram(core());
   clear_sparse(refcpu_get_sdram_ptr(core()), PMEM_SDRAM_SIZE);
   io_clear();
 }

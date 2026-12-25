@@ -27,7 +27,7 @@ enum class Owner : uint8_t {
 };
 struct PtwReq {
   wire<1> valid;
-  wire<32> addr;
+  wire<PA_BITS> addr;
 };
 struct PtwGrant {
   wire<1> valid;
@@ -39,7 +39,7 @@ struct PtwEvent {
   Owner owner;
   uint64_t data;   // the PTE for page-walk reads (rv64: 8 bytes)
   uint8_t replay;
-  uint32_t req_addr;
+  uint64_t req_addr;
   uint32_t req_id;
 };
 struct ReplayWakeup {
@@ -69,7 +69,7 @@ struct MemRouteOut {
 };
 struct IssueTag {
   Owner owner = Owner::NONE;
-  uint32_t req_addr = 0;
+  uint64_t req_addr = 0;
   uint32_t req_id = 0;
 };
 struct MemRouteBlockState {
@@ -85,7 +85,7 @@ struct MemRouteBlockState {
   bool ptw_l2_busy = false;
   bool ptw_l2_sent = false;
   bool ptw_l2_discard = false;
-  uint32_t ptw_l2_addr = 0;
+  uint64_t ptw_l2_addr = 0;
   uint32_t ptw_l2_req_id = 0;
   uint8_t ptw_l2_axi_id = 0;
   // 4-color physical-address probe FSM on Load port P3 (ICache / PTW) — 100% pure-FF driven into dcache_s1
@@ -93,13 +93,13 @@ struct MemRouteBlockState {
   bool probe_cont_q = false;
   uint8_t probe_next_step_q = 0;
   Owner probe_owner = Owner::NONE;
-  uint32_t probe_addr = 0;
+  uint64_t probe_addr = 0;
   uint32_t probe_req_id = 0;
   uint8_t probe_step = 0;
   uint8_t probe_c0 = 0;
   uint8_t ic_hint_color = 0;
   bool ic_pend_valid = false;
-  uint32_t ic_pend_addr = 0;
+  uint64_t ic_pend_addr = 0;
   // Dirty-eviction snoop state for speculative parallel MASTER_PTW_R & ICache L2 reads (BLOCKER 1)
   bool ptw_dirty_evict_seen = false;
   bool ptw_wait_wb = false;
@@ -109,7 +109,7 @@ struct MemRouteBlockState {
   // 1-cycle registered PTW response & wakeup outputs (severs dcache/l2 -> mem_route -> ptw)
   bool ptw_event_valid_q = false;
   uint64_t ptw_event_data_q = 0;
-  uint32_t ptw_event_addr_q = 0;
+  uint64_t ptw_event_addr_q = 0;
   uint32_t ptw_event_req_id_q = 0;
   bool ptw_wakeup_walk_q = false;
 };
@@ -123,12 +123,12 @@ public:
   // wires of the cycle (seq records them): the walker's wait for a fill (-1: unchanged), the injected request
   int wait_walk_ = -1;
   Owner req_owner_ = Owner::NONE;
-  uint32_t req_addr_ = 0;
+  uint64_t req_addr_ = 0;
   bool ptw_l2_enable_ = false;
   bool ptw_l2_acc_ = false;
   bool ptw_l2_done_ = false;
   bool ptw_l2_start_ = false;
-  uint32_t ptw_l2_start_addr_ = 0;
+  uint64_t ptw_l2_start_addr_ = 0;
   uint32_t ptw_l2_start_id_ = 0;
   bool probe_cont_ = false;
   uint8_t probe_next_step_ = 0;
@@ -140,12 +140,12 @@ public:
   uint32_t req_id_used_ = 0;
   bool ic_pend_take_ = false;
   bool ic_pend_set_ = false;
-  uint32_t ic_pend_set_addr_ = 0;
+  uint64_t ic_pend_set_addr_ = 0;
   bool ptw_l2_mark_discard_ = false;
   bool ptw_l2_cancel_ = false;
   bool probe_resp_done_ = false;
   bool dirty_evict_v_ = false;
-  uint32_t dirty_evict_a_ = 0;
+  uint64_t dirty_evict_a_ = 0;
   bool ptw_dirty_snoop_ = false;
   bool ptw_l2_drop_stale_ = false;
   bool ptw_wb_drained_ = false;
@@ -154,7 +154,7 @@ public:
   bool ic_wb_done_ = false;
   bool ptw_event_valid_d_ = false;
   uint64_t ptw_event_data_d_ = 0;
-  uint32_t ptw_event_addr_d_ = 0;
+  uint64_t ptw_event_addr_d_ = 0;
   uint32_t ptw_event_req_id_d_ = 0;
   bool ptw_wakeup_walk_d_ = false;
   const Regs &q() const { return q_; }

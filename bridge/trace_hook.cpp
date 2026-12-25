@@ -4,6 +4,7 @@
 #include "TraceBridge.h"
 extern long long sim_time;   // timing-model cycle counter (main.cpp)
 #include "config.h"
+#include "mmio_address_map.h"
 #include "RefCore.h"
 #include "IoBacking.h"
 #include "refcpu_api.h"
@@ -28,7 +29,7 @@ void ensure() {
     const uint32_t w = io_read(a);
     if (w) refcpu_set_io_word(g_ctx, a, w);
   }
-  g_bridge.reset(new tb::Bridge(g_ctx, 0x80000000u, static_cast<uint32_t>(RAM_SIZE)));
+  g_bridge.reset(new tb::Bridge(g_ctx, PMEM_RAM_BASE, RAM_SIZE));
   g_bridge->set_boot_region(0, 0x100000u);
 }
 } // namespace
@@ -49,14 +50,14 @@ void on_mispredict(uint64_t branch_uid) {
   g_bridge->rewind_after((int64_t)branch_uid);
 }
 
-uint32_t mem_read(uint32_t paddr) {
+uint32_t mem_read(uint64_t paddr) {
   ensure();
   uint32_t w;
   if (g_bridge->read_word(paddr, w)) return w;
   return io_read(paddr);
 }
 
-uint32_t mem_read_committed(uint32_t paddr) {
+uint32_t mem_read_committed(uint64_t paddr) {
   ensure();
   uint32_t w;
   if (g_bridge->read_committed_word(paddr, w)) return w;

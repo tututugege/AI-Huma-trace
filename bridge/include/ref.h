@@ -69,7 +69,7 @@ typedef struct CPU_state {
   xlen_t csr[21];
   xlen_t pc;
 
-  uint32_t store_addr;
+  paddr_t store_addr;
   xlen_t store_data;
   uint32_t store_strb;
   bool store;
@@ -80,5 +80,5 @@ typedef struct CPU_state {
   uint32_t inst_idx;
   xlen_t commit_pc;
   bool reserve_valid;
-  uint32_t reserve_addr;
+  paddr_t reserve_addr;
 } CPU_state;

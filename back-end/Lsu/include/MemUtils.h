@@ -28,8 +28,8 @@ namespace {
 }
 
 
-[[maybe_unused]] static inline uint8_t get_store_strb(uint32_t addr, uint8_t func3) {
-  uint32_t off = addr & 0x3;
+[[maybe_unused]] static inline uint8_t get_store_strb(uint64_t addr, uint8_t func3) {
+  uint32_t off = static_cast<uint32_t>(addr & 0x3u);
   switch (func3 & 0x3) {
   case 0:
     return 0x1u << off; // SB
@@ -84,7 +84,7 @@ template <typename PtrT>
   return (head + count) % STQ_SIZE;
 }
 
-[[maybe_unused]] static bool lsu_is_mmio_addr(uint32_t paddr) {
+[[maybe_unused]] static bool lsu_is_mmio_addr(uint64_t paddr) {
   return simulator_is_mmio_addr(paddr);
 }
 

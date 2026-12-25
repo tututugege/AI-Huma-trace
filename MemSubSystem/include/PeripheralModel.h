@@ -70,12 +70,12 @@ public:
     }
   }
 
-  static bool is_modeled_mmio(uint32_t paddr) {
-    const auto in_range = [](uint32_t addr, uint32_t base, uint32_t size) {
+  static bool is_modeled_mmio(uint64_t paddr) {
+    const auto in_range = [](uint64_t addr, uint64_t base, uint64_t size) {
       if (addr < base) {
         return false;
       }
-      return static_cast<uint64_t>(addr - base) < static_cast<uint64_t>(size);
+      return (addr - base) < size;
     };
     return in_range(paddr, BOOT_IO_BASE, BOOT_IO_SIZE) ||
            in_range(paddr, UART_ADDR_BASE, UART_MMIO_SIZE) ||
@@ -84,7 +84,7 @@ public:
   }
 
   // 64-bit value of a load (rv64 ld reads two aligned words; lb/lh/lw sign-extend to 64b; lbu/lhu/lwu zero-extend)
-  uint64_t read_load64(uint32_t paddr, uint8_t func3) const {
+  uint64_t read_load64(uint64_t paddr, uint8_t func3) const {
     if ((func3 & 0x3u) == 0x3u) {
       return static_cast<uint64_t>(read_load(paddr, 2)) | (static_cast<uint64_t>(read_load(paddr + 4u, 2)) << 32);
     }
@@ -93,7 +93,7 @@ public:
                                  : static_cast<uint64_t>(v);
   }
 
-  uint32_t read_load(uint32_t paddr, uint8_t func3) const {
+  uint32_t read_load(uint64_t paddr, uint8_t func3) const {
     if (!is_modeled_mmio(paddr)) {
       return 0;
     }
@@ -109,9 +109,9 @@ public:
       data = static_cast<uint32_t>(timer_cmp_ >> 32);
     } else if (paddr >= XPS_INTC_ADDR_BASE &&
                paddr < (XPS_INTC_ADDR_BASE + XPS_INTC_MMIO_SIZE)) {
-      data = xps_intc_read_reg(paddr - XPS_INTC_ADDR_BASE);
+      data = xps_intc_read_reg(static_cast<uint32_t>(paddr - XPS_INTC_ADDR_BASE));
     } else {
-      const uint32_t shift = (paddr & 0x3u) * 8u;
+      const uint32_t shift = static_cast<uint32_t>(paddr & 0x3u) * 8u;
       data = io_read(paddr) >> shift;
     }
 
@@ -137,7 +137,7 @@ public:
     return data;
   }
 
-  void on_commit_store(uint32_t paddr, uint64_t data64, uint8_t func3) {
+  void on_commit_store(uint64_t paddr, uint64_t data64, uint8_t func3) {
     if (csr_interrupt_inject == nullptr || !is_modeled_mmio(paddr)) {
       return;
     }
@@ -180,8 +180,8 @@ public:
 
     if (paddr >= XPS_INTC_ADDR_BASE &&
         paddr < (XPS_INTC_ADDR_BASE + XPS_INTC_MMIO_SIZE)) {
-      const uint32_t reg_off = paddr - XPS_INTC_ADDR_BASE;
-      const uint32_t shift = (paddr & 0x3u) * 8u;
+      const uint32_t reg_off = static_cast<uint32_t>(paddr - XPS_INTC_ADDR_BASE);
+      const uint32_t shift = static_cast<uint32_t>(paddr & 0x3u) * 8u;
       const uint32_t store_data = mask_store_data(data, func3);
       const uint32_t mask = mask_store_mask(func3) << shift;
       const uint32_t wdata = store_data << shift;
@@ -191,7 +191,7 @@ public:
       return;
     }
 
-    const uint32_t shift = (paddr & 0x3u) * 8u;
+    const uint32_t shift = static_cast<uint32_t>(paddr & 0x3u) * 8u;
     const uint32_t store_data = mask_store_data(data, func3);
     const uint32_t mask = mask_store_mask(func3) << shift;
     const uint32_t wdata = store_data << shift;

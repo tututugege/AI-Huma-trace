@@ -114,7 +114,7 @@ struct ICacheRegs {
 
   // Replacement / translation state
   reg<8> replace_idx = 0;
-  reg<20> ppn_r = 0;
+  reg<PPN_BITS> ppn_r = 0;
   reg<1> miss_txid_valid_r = false;
   reg<4> miss_txid_r = 0;
   reg<1> miss_ready_seen_r = false;
@@ -168,7 +168,7 @@ struct ICacheModuleIn {
   wire<1> flush = false;          // fence.i flush signal from Top
 
   // Input from MMU (Memory Management Unit)
-  wire<20> ppn = 0;    // Physical Page Number
+  wire<PPN_BITS> ppn = 0;    // Physical Page Number
   wire<1> ppn_valid = false;  // PPN valid signal
   wire<1> page_fault = false; // page fault exception signal
 
@@ -193,7 +193,7 @@ struct ICacheModuleOut {
   wire<1> ifu_resp_valid = false; // Indicates if output data is valid
   wire<1> ifu_req_ready = false;  // Indicates if i-cache is allow to accept next PC
   wire<XLEN> ifu_resp_pc = 0;    // PC corresponding to ifu_resp
-  wire<32> ifu_resp_paddr = 0; // physical address of ifu_resp_pc (the words come from the core's memory)
+  wire<PA_BITS> ifu_resp_paddr = 0; // physical address of ifu_resp_pc (the words come from the core's memory)
   wire<1> ifu_page_fault = false;                 // page fault exception signal
   wire<1> ifu_resp_single_word = false; // Uncache response contains only req_pc
 
@@ -205,14 +205,14 @@ struct ICacheModuleOut {
 
   // Output to memory
   wire<1> mem_req_valid = false;    // Memory request signal
-  wire<32> mem_req_addr = 0;     // Address for memory access
+  wire<PA_BITS> mem_req_addr = 0;     // Address for memory access
   wire<8> mem_req_total_size = ICACHE_LINE_SIZE - 1;
   wire<1> mem_req_bypass = false;
   wire<4> mem_req_id = 0;        // Memory transaction ID
   wire<1> mem_resp_ready = false;
   // DCache coherent word probe generated on an icache miss.
   wire<1> dcache_req_valid = false;
-  wire<32> dcache_req_addr = 0;
+  wire<PA_BITS> dcache_req_addr = 0;
   // External single-way data query generated after internal tag compare.
   wire<1> lookup_data_req_valid = false;
   wire<ICACHE_INDEX_BITS> lookup_data_req_index = 0;

@@ -16,12 +16,12 @@ static constexpr uint64_t full_line_wstrb_mask() {
 }
 
 static uint32_t find_wb_entry(const WriteBufferEntry *entries, uint32_t head,
-                                 uint32_t count, uint32_t addr) {
+                                 uint32_t count, uint64_t addr) {
     if(count == 0){
         return DCACHE_WB_ENTRIES; // no valid entry
     }
     uint32_t best_match = DCACHE_WB_ENTRIES;
-    const uint32_t line_addr = (addr & ~(DCACHE_LINE_SIZE - 1));
+    const uint64_t line_addr = (addr & ~static_cast<uint64_t>(DCACHE_LINE_SIZE - 1));
     for (uint32_t i = head, cnt = 0; cnt < count;
          i = (i + 1) % DCACHE_WB_ENTRIES, cnt++) {
         if (entries[i].addr == line_addr) {

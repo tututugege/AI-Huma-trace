@@ -20,8 +20,8 @@ inline bool va_canonical(vaddr_t v) {
   const int64_t top = static_cast<int64_t>(v) >> 38;
   return top == 0 || top == -1;
 }
-// an untranslated address as a physical one; above the 32-bit physical space it maps to an address outside RAM
-inline uint32_t identity_pa(vaddr_t v) { return ((static_cast<uint64_t>(v) >> 32) != 0) ? 0x7fffffffu : static_cast<uint32_t>(v); }
+// an untranslated address as a physical one; above the PA_BITS physical space it maps to an address outside RAM
+inline uint64_t identity_pa(vaddr_t v) { return ((static_cast<uint64_t>(v) >> PA_BITS) != 0) ? 0x7fffffffull : static_cast<uint64_t>(v); }
 inline uint32_t vpn_at(vaddr_t v, int level) { return static_cast<uint32_t>((v >> (12 + kVpnBits * level)) & ((1u << kVpnBits) - 1)); }
 inline uint64_t page_of(vaddr_t v) { return static_cast<uint64_t>(v) >> 12; }
 }  // namespace
@@ -203,10 +203,10 @@ const TlbMmu::TlbEntry *TlbMmu::lookup(vaddr_t v_addr, uint16_t asid) const {
   return nullptr;
 }
 
-uint32_t TlbMmu::compose_paddr(vaddr_t v_addr, const TlbEntry &e) {
-  // the offset below a leaf of level L is 12 + kVpnBits * L bits; the physical space is 32 bits (a wider PPN faults in the walk)
+uint64_t TlbMmu::compose_paddr(vaddr_t v_addr, const TlbEntry &e) {
+  // the offset below a leaf of level L is 12 + kVpnBits * L bits; the physical space is PA_BITS bits (a wider PPN faults in the walk)
   const uint64_t mask = (1ull << (12 + kVpnBits * static_cast<int>(e.level))) - 1ull;
-  return static_cast<uint32_t>((((static_cast<uint64_t>(e.ppn) << 12) & ~mask) | (static_cast<uint64_t>(v_addr) & mask)) & 0xFFFFFFFFull);
+  return (((static_cast<uint64_t>(e.ppn) << 12) & ~mask) | (static_cast<uint64_t>(v_addr) & mask)) & PADDR_MASK;
 }
 
 bool TlbMmu::check_perm(uint8_t perm, uint32_t type, int eff_priv, bool sum, bool mxr) {
@@ -564,7 +564,7 @@ void TlbMmu::comb(bool flush, bool cancel, const Req *req, Resp *resp, int n) {
 }
 
 // FE_IPF: lookup and permission only (this cycle's refill first, then the table).
-bool TlbMmu::peek_translate(uint32_t &p_addr, vaddr_t v_addr, uint32_t type) const {
+bool TlbMmu::peek_translate(uint64_t &p_addr, vaddr_t v_addr, uint32_t type) const {
   const Ctx c = context(type);
   if (c.eff_priv == 3 || !sv_enabled(c.satp)) { p_addr = identity_pa(v_addr); return true; }
   if (!va_canonical(v_addr)) return false;

@@ -57,9 +57,9 @@ inline bool is_addr_misaligned(xlen_t va, uint32_t func3) {
 
 enum Rel { DISJOINT = 0, COVER = 1, PARTIAL = 2 };
 
-// fixed-width range relation of load [lo, lo+lw) against store [so, so+sw) on `bits` address bits (12: partial / 32: full)
-inline Rel range_rel(uint32_t lo, uint32_t lw, uint32_t so, uint32_t sw, int bits) {
-  const uint64_t m = bits >= 32 ? 0xFFFFFFFFull : ((1ull << bits) - 1);
+// fixed-width range relation of load [lo, lo+lw) against store [so, so+sw) on `bits` address bits (12: partial / PA_BITS: full)
+inline Rel range_rel(uint64_t lo, uint32_t lw, uint64_t so, uint32_t sw, int bits) {
+  const uint64_t m = bits >= 64 ? ~0ull : ((1ull << bits) - 1ull);
   const uint64_t l0 = lo & m, l1 = (lo & m) + lw, s0 = so & m, s1 = (so & m) + sw;
   if (s0 <= l0 && s1 >= l1) return COVER;
   if (l1 <= s0 || l0 >= s1) return DISJOINT;
@@ -114,7 +114,7 @@ inline CamRes stq_cam(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &stq, st
       }
       c = true;
     } else if (full && st.pa_v) {
-      c = range_rel(l.paddr, lw, st.paddr, ld_width(st.func3), 32) != DISJOINT;
+      c = range_rel(l.paddr, lw, st.paddr, ld_width(st.func3), PA_BITS) != DISJOINT;
     } else {
       c = range_rel(l.vaddr, lw, sv.vaddr, ld_width(sv.func3), 12) != DISJOINT;
     }
@@ -156,10 +156,13 @@ inline void stq_soa_update_slot(StqCamSoa &soa, size_t i, const PStq &ns) {
       soa.va_bidx[i] = static_cast<uint8_t>((uint32_t(ns.vaddr) >> 3) & 0xFFu);
       if (ns.pa_v) {
         const uint32_t sw = ld_width(ns.func3);
-        if (ns.paddr <= 0xFFFFFFFFu - sw) {
+        const uint64_t sp = static_cast<uint64_t>(ns.paddr) & ((1ULL << PA_BITS) - 1ULL);
+        const uint32_t lo32 = static_cast<uint32_t>(sp);
+        if (lo32 <= 0xFFFFFFFFu - sw) {
           soa.raw_pa |= bit;
-          soa.pa_lo_b[i] = ns.paddr ^ 0x80000000u;
-          soa.pa_hi_b[i] = (ns.paddr + sw) ^ 0x80000000u;
+          soa.pa_hi[i] = static_cast<uint32_t>(sp >> 32);
+          soa.pa_lo_b[i] = lo32 ^ 0x80000000u;
+          soa.pa_hi_b[i] = (lo32 + sw) ^ 0x80000000u;
         } else {
           soa.raw_pa_wrap |= bit;
         }
@@ -199,19 +202,23 @@ inline CamRes stq_cam_simd(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &st
   const uint32_t lw = ld_width(l.uop().func3);
   uint64_t conflict_pa = 0ULL;
   if (const uint64_t pa_m = older_m & soa.pa_mask) {
-    if (l.paddr <= 0xFFFFFFFFu - lw) {
-      const uint32_t l0_b = static_cast<uint32_t>(l.paddr) ^ 0x80000000u;
-      const uint32_t l1_b = static_cast<uint32_t>(l.paddr + lw) ^ 0x80000000u;
+    const uint64_t lp = static_cast<uint64_t>(l.paddr) & ((1ULL << PA_BITS) - 1ULL);
+    const uint32_t l_lo32 = static_cast<uint32_t>(lp);
+    if (l_lo32 <= 0xFFFFFFFFu - lw) {
+      const uint32_t l_hi32 = static_cast<uint32_t>(lp >> 32);
+      const uint32_t l0_b = l_lo32 ^ 0x80000000u;
+      const uint32_t l1_b = (l_lo32 + lw) ^ 0x80000000u;
       for (int c = 0; c < 8; ++c) {
         const uint32_t cm = static_cast<uint32_t>(pa_m >> (c * 8)) & 0xFFu;
         if (!cm) continue;
-        const uint32_t hm = simd::range_overlap_u32b_8(soa.pa_lo_b + c * 8, soa.pa_hi_b + c * 8, l0_b, l1_b) & cm;
+        const uint32_t hm = simd::eq_u32_8(soa.pa_hi + c * 8, l_hi32) &
+                            simd::range_overlap_u32b_8(soa.pa_lo_b + c * 8, soa.pa_hi_b + c * 8, l0_b, l1_b) & cm;
         conflict_pa |= static_cast<uint64_t>(hm) << (c * 8);
       }
     } else {
       for (uint64_t m = pa_m; m; m &= m - 1) {
         const int j = __builtin_ctzll(m);
-        if (range_rel(l.paddr, lw, stq.q(j).paddr, ld_width(stq.q(j).func3), 32) != DISJOINT)
+        if (range_rel(l.paddr, lw, stq.q(j).paddr, ld_width(stq.q(j).func3), PA_BITS) != DISJOINT)
           conflict_pa |= 1ULL << j;
       }
     }
@@ -219,7 +226,7 @@ inline CamRes stq_cam_simd(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &st
   if (uint64_t wm = older_m & soa.pa_wrap_mask) {
     for (; wm; wm &= wm - 1) {
       const int j = __builtin_ctzll(wm);
-      if (range_rel(l.paddr, lw, stq.q(j).paddr, ld_width(stq.q(j).func3), 32) != DISJOINT)
+      if (range_rel(l.paddr, lw, stq.q(j).paddr, ld_width(stq.q(j).func3), PA_BITS) != DISJOINT)
         conflict_pa |= 1ULL << j;
     }
   }
@@ -281,7 +288,7 @@ inline Conf stlf_confirm(const PLdq &e, const PStq &s, bool alive) {
     if (range_rel(e.vaddr, ld_width(e.uop().func3), s.vaddr, ld_width(s.func3), 12) == DISJOINT) return CF_REPLAY;
     return CF_NOADDR;
   }
-  const Rel r = range_rel(e.paddr, ld_width(e.uop().func3), s.paddr, ld_width(s.func3), 32);
+  const Rel r = range_rel(e.paddr, ld_width(e.uop().func3), s.paddr, ld_width(s.func3), PA_BITS);
   if (r == DISJOINT) return CF_REPLAY;
   if (r == PARTIAL) return CF_HOLD;
   if (!s.data_v) return CF_DATA;
@@ -303,9 +310,10 @@ inline void ms_capture_forward(MsLdq &ml, const PLdq &l, const PStq &s, const Ms
 // Memory image = the word before the oldest STQ store that writes it (the cache content), or the core RAM when no STQ store writes it, with the
 // visible older STQ stores applied in age order (the youngest wins, as STLF does).  Returns false when it cannot say (MMIO, no trace info).
 inline bool ms_load_value(const LsuPipeState &S, const PStq *stq_arr, const MsStq *ms, const PLdq &l, const MsLdq &ml, bool apply_skip, xlen_t &val) {
-  constexpr uint32_t XB = XLEN / 8;   // the unit of the model: one word (rv32) / one aligned dword (rv64)
+  constexpr uint64_t XB = XLEN / 8;   // the unit of the model: one word (rv32) / one aligned dword (rv64)
   if (!l.pa_v || !is_ram_addr(l.paddr & ~(XB - 1), XB)) return false;
-  const uint32_t W = l.paddr & ~(XB - 1), off = l.paddr & (XB - 1);
+  const uint64_t W = l.paddr & ~(XB - 1);
+  const uint32_t off = static_cast<uint32_t>(l.paddr & (XB - 1));
   // Match RTL extract_data (lsu_pkg.sv): unaligned loads shift the single aligned dword right by 8*off without crossing.
   const uint32_t head = S.stq_head;
   uint32_t older;
@@ -385,8 +393,8 @@ inline bool wcb_any_valid(const darr<PWcbE, LSU_WCB_ENTRIES> &wcb) {
   return false;
 }
 
-inline uint64_t wcb_byte_mask(uint32_t paddr, uint32_t width) {
-  const uint32_t off = paddr & 63u;
+inline uint64_t wcb_byte_mask(uint64_t paddr, uint32_t width) {
+  const uint32_t off = static_cast<uint32_t>(paddr & 63u);
   uint64_t m = 0;
   for (uint32_t b = 0; b < width && (off + b) < 64u; b++) {
     m |= (1ULL << (off + b));
@@ -403,10 +411,10 @@ inline uint8_t wcb_word_mask(uint64_t bmask) {
 }
 
 // Strict NO_DUP_LINE lookup: at most one entry holds a given 64B PA line.
-inline WcbHit wcb_lookup(const darr<PWcbE, LSU_WCB_ENTRIES> &wcb, uint32_t paddr, uint32_t width, int &hit_slot) {
+inline WcbHit wcb_lookup(const darr<PWcbE, LSU_WCB_ENTRIES> &wcb, uint64_t paddr, uint32_t width, int &hit_slot) {
   hit_slot = -1;
-  const uint32_t line = paddr >> 6;
-  const uint32_t off = paddr & 63u;
+  const uint32_t line = static_cast<uint32_t>(paddr >> 6);
+  const uint32_t off = static_cast<uint32_t>(paddr & 63u);
   const uint64_t ld_mask = wcb_byte_mask(paddr, width);
   if (off + width > 64u) {
     const uint64_t ld_mask_hi = (1ULL << (off + width - 64u)) - 1ULL;

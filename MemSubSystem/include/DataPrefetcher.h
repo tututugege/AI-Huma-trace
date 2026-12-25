@@ -38,7 +38,7 @@ class DataPrefetcher {
 
   // ---- combinational output (stage 1 of the L1D): head of the request FIFO ----
   bool head_valid() const { return enabled_ && !reqq.empty(); }
-  uint32_t head_addr() const { return reqq.front().line << 6; }
+  uint64_t head_addr() const { return static_cast<uint64_t>(reqq.front().line) << 6; }
   bool head_llc_only() const { return reqq.front().llc; }
   uint8_t head_vcolor() const { return static_cast<uint8_t>(reqq.front().vcolor & 3u); }
   bool head_taken = false;        // set by the L1D in stage 1: head sent to tag probe this cycle

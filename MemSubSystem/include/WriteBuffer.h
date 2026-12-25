@@ -9,7 +9,7 @@
 class SimContext;
 
 struct WriteBufferEntry {
-    reg<32> addr;
+    reg<PA_BITS> addr;
     bool lsu_origin;
 };
 

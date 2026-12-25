@@ -8,6 +8,7 @@
 //   - Stage 2: 26-entry score_q update / phase-end selection (step_q / round_q / best_q / on_q)
 //              in parallel with NCAND=1 deduplicated FIFO push (p1_cand_ok_q / p1_cand_ln_q).
 
+#include "config.h"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -20,16 +21,17 @@ class BopHw {
   static constexpr uint32_t BAD      = 1;
   static constexpr uint32_t RR_SZ    = 256;
   static constexpr uint32_t Q_N      = 8;
+  static constexpr uint32_t RR_MASK  = (PA_LINE_BITS >= 31) ? 0xFFFFFFFFu : ((1u << (PA_LINE_BITS + 1)) - 1u);
 
   static constexpr std::array<uint8_t, OFFS> OFF_ROM = {
       1,  2,  3,  4,  5,  6,  8,  9,  10, 12,
       15, 16, 18, 20, 24, 25, 27, 30, 32, 36,
       40, 45, 48, 50, 54, 60};
 
-  static bool is_ram_line_ok(uint32_t ln26) {
-    const bool bit25 = ((ln26 >> 25) & 1u) != 0u;
-    const uint32_t hi4 = (ln26 >> 22) & 0xFu;
-    return bit25 || (hi4 == 4u);
+  static bool is_ram_line_ok(uint32_t ln) {
+    const bool above_2g = (ln >> 25) != 0u;
+    const uint32_t hi_sdram = (ln >> 22);
+    return above_2g || (hi_sdram == 4u);
   }
 
   BopHw() { reset(); }
@@ -64,17 +66,17 @@ class BopHw {
             bool fill_v, bool fill_pf, uint32_t fill_line_in,
             bool trig_v, uint32_t trig_line_in) {
     if (!pop_head && !fill_v && !trig_v && !p1_v_q_ && !p1_cand_ok_q_) return;
-    const uint32_t fill_line = fill_line_in & 0x3FFFFFFu;
-    const uint32_t trig_line = trig_line_in & 0x3FFFFFFu;
+    const uint32_t fill_line = fill_line_in & PA_LINE_MASK;
+    const uint32_t trig_line = trig_line_in & PA_LINE_MASK;
 
     // -----------------------------------------------------------------------
     // Stage 1 (reads start-of-cycle *_q + inputs)
     // -----------------------------------------------------------------------
     const bool rr_we = fill_v && (fill_pf || !on_q_);
-    const uint32_t rr_wval = (fill_pf ? (fill_line - uint32_t(best_q_)) : fill_line) & 0x7FFFFFFu;
+    const uint32_t rr_wval = (fill_pf ? (fill_line - uint32_t(best_q_)) : fill_line) & RR_MASK;
     const uint32_t rr_widx = (rr_wval ^ (rr_wval >> 8)) & 0xFFu;
 
-    const uint32_t probe_val = (trig_line - uint32_t(s1_off_q_)) & 0x7FFFFFFu;
+    const uint32_t probe_val = (trig_line - uint32_t(s1_off_q_)) & RR_MASK;
     const uint32_t probe_idx = (probe_val ^ (probe_val >> 8)) & 0xFFu;
     const bool rr_hit_arr = rr_v_q_[probe_idx] && (rr_tag_q_[probe_idx] == probe_val);
     const bool rr_hit = (rr_we && (rr_widx == probe_idx)) ? (rr_wval == probe_val) : rr_hit_arr;

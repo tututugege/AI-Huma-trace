@@ -27,7 +27,7 @@ struct MSHRFindResp{
 
 struct MSHRReq{
     wire<1> valid = 0;
-    wire<32> addr = 0;
+    wire<PA_BITS> addr = 0;
     wire<1> is_store = 0;
     wire<1> lsu_origin = 0;
     wire<1> is_prefetch = 0; // allocated by the L1D prefetcher (lowest priority towards AXI)
@@ -44,7 +44,7 @@ struct MSHRFillReq{
     wire<1> lsu_origin;
     wire<1> is_prefetch;
     wire<DCACHE_WAY_BITS> way_idx;
-    wire<32> addr;
+    wire<PA_BITS> addr;
     uint8_t vcolor = 0;   // VIPT fill set = {vcolor, addr[11:6]}
 };
 struct MSHRFillResp{
@@ -56,13 +56,13 @@ struct MSHRFillResp{
     bool probe_done = false;
     bool probe_syn_dirty = false;
     bool dirty_evict_valid = false;
-    uint32_t dirty_evict_addr = 0;
+    uint64_t dirty_evict_addr = 0;
     uint32_t wb_has_mask = 0; // bit e: line_q[e] is currently present in WriteBuffer (or being pushed this cycle)
 };
 struct MSHRProbeReq {
     bool valid = false;
     uint8_t id = 0;
-    uint32_t addr = 0;    // 64B-aligned PA[31:6] << 6
+    uint64_t addr = 0;    // 64B-aligned PA[PA_BITS-1:6] << 6
     uint8_t vcolor = 0;   // target virtual color VA[13:12]
 };
 struct MSHRDcacheIO {
@@ -73,7 +73,7 @@ struct MSHRDcacheIO {
     MSHRProbeReq probe_req;
     uint32_t mshr_valid_mask = 0;
     uint32_t mshr_probe_need_mask = 0;
-    uint32_t mshr_line_addr[DCACHE_MSHR_ENTRIES] = {};
+    uint64_t mshr_line_addr[DCACHE_MSHR_ENTRIES] = {};
     uint8_t mshr_vcolor[DCACHE_MSHR_ENTRIES] = {};
     void clear() {
         *this = {};
@@ -92,7 +92,7 @@ struct DcacheMSHRIO {
 
 struct BypassReq {
     wire<1> valid;
-    wire<32> addr;
+    wire<PA_BITS> addr;
 };
 
 struct BypassResp {
@@ -101,7 +101,7 @@ struct BypassResp {
 
 struct MergeReq {
     wire<1> valid;
-    wire<32> addr;
+    wire<PA_BITS> addr;
 };
 
 struct MergeResp {
@@ -112,7 +112,7 @@ struct MergeResp {
 struct DirtyInfo {
     wire<1> valid;
     wire<1> lsu_origin;
-    wire<32> addr;
+    wire<PA_BITS> addr;
 };
 
 struct DcacheWBIO{
@@ -131,7 +131,7 @@ struct WBDcacheIO{
     BypassResp bypass_resp[LSU_LDU_COUNT];
     MergeResp merge_resp[DCACHE_STORE_PORTS];
     uint8_t wb_valid_mask = 0;
-    uint32_t wb_line_addr[DCACHE_WB_ENTRIES] = {};
+    uint64_t wb_line_addr[DCACHE_WB_ENTRIES] = {};
 
     void clear() {
         *this = {};
@@ -142,7 +142,7 @@ struct PendingWrite {
     wire<DCACHE_SET_BITS> set_idx  = 0;
     wire<DCACHE_WAY_BITS> way_idx  = 0;
     wire<8>     wmask    = 0;
-    uint32_t    dbg_addr = 0;
+    uint64_t    dbg_addr = 0;
     uint64_t    dbg_bmask = 0;
 };
 struct FillWrite {
@@ -218,15 +218,15 @@ struct AddrFields {
     wire<DCACHE_OFFSET_BITS> word_off; // which 32-bit word within the cacheline [4:2]
 };
 
-AddrFields decode(uint32_t addr);
-AddrFields decode_vipt(uint32_t paddr, uint8_t vcolor);
+AddrFields decode(uint64_t addr);
+AddrFields decode_vipt(uint64_t paddr, uint8_t vcolor);
 uint32_t dcache_runtime_bank_mask();
 bool dcache_runtime_1rw();
 bool dcache_runtime_word_bank();
 int dcache_runtime_swb_entries();
-uint32_t get_addr(uint32_t set_idx, uint32_t tag, uint32_t word_off);
+uint64_t get_addr(uint32_t set_idx, uint32_t tag, uint32_t word_off);
 uint32_t choose_plru_tree_victim(const bool plru_tree[DCACHE_PLRU_TREE_BITS], const bool valid[DCACHE_WAYS_NUM]);
-bool cache_line_match(uint32_t addr1, uint32_t addr2);
+bool cache_line_match(uint64_t addr1, uint64_t addr2);
 
 // The D-cache's tag / valid / dirty / prefetched arrays and its tree-PLRU state (a register file, owned by RealDcache:
 // read in stage 2 and written at its end, Dcache_Read / Dcache_Write), with a per-cycle data-bank conflict check (a
@@ -242,7 +242,7 @@ public:
     void init();
     void write_dcache_line(uint32_t set_idx, uint32_t way, uint32_t tag);
     void plru_touch_way(uint32_t set_idx, uint32_t way);
-    bool warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line, uint64_t vaddr = 0);   // fast-warmup replay (EXP-011)
+    bool warm_access(uint64_t paddr, bool is_store, uint64_t *wb_line, uint64_t vaddr = 0);   // fast-warmup replay (EXP-011)
     void begin_data_bank_cycle();
     void check_data_bank_access(uint32_t set_idx, uint32_t word_off, const char *op, const char *source, bool all_banks = false);
 
@@ -259,4 +259,4 @@ private:
 void Dcache_Read(DcacheArrays &a, const DcacheLineReadReq read_req[LSU_LDU_COUNT+DCACHE_STORE_PORTS],DcacheLineReadResp resp[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const FillOut &fillout,FillIn &fillin);
 void Dcache_Write(DcacheArrays &a, const PendingWrite pws[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const LruUpdate lru_updates[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const FillWrite &fillwrite);
 
-bool CheckAddr(uint32_t addr1, uint8_t strb1, uint32_t addr2, uint8_t strb2);
+bool CheckAddr(uint64_t addr1, uint8_t strb1, uint64_t addr2, uint8_t strb2);

@@ -28,9 +28,9 @@ long long sim_time = 0;
 
 // Minimal committed-memory stub required by MemRouteBlock.cpp
 namespace tbhook {
-static std::unordered_map<uint32_t, uint32_t> g_stub_mem;
-uint32_t mem_read_committed(uint32_t addr) {
-    auto it = g_stub_mem.find(addr & ~3u);
+static std::unordered_map<uint64_t, uint32_t> g_stub_mem;
+uint32_t mem_read_committed(uint64_t addr) {
+    auto it = g_stub_mem.find(addr & ~3ULL);
     return (it != g_stub_mem.end()) ? it->second : 0u;
 }
 } // namespace tbhook

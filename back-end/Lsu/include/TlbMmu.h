@@ -25,7 +25,7 @@ public:
   struct Resp {
     bool valid = false;   // the request was served this cycle (not on a flush / cancel cycle)
     Result result = Result::RETRY;
-    uint32_t paddr = 0;   // (OK only)
+    uint64_t paddr = 0;   // (OK only)
   };
   struct TlbEntry {
     reg<1> valid = false;
@@ -48,7 +48,7 @@ public:
   void seq();
   void reset();   // empty table, no walk (init; the walk port is not touched)
   // FE_IPF: translation without any side effect (no walk, no TLB update); false when the TLB cannot translate it now
-  bool peek_translate(uint32_t &p_addr, vaddr_t v_addr, uint32_t type) const;
+  bool peek_translate(uint64_t &p_addr, vaddr_t v_addr, uint32_t type) const;
   bool walk_busy() const {
     if (kind_ == Kind::DTLB) {
       for (int i = 0; i < DTLB_WALK_SLOTS; ++i)
@@ -163,7 +163,7 @@ private:
 
   static Ctx context(uint32_t type);
   static bool entry_matches(const TlbEntry &e, vaddr_t v_addr, uint16_t asid);
-  static uint32_t compose_paddr(vaddr_t v_addr, const TlbEntry &e);
+  static uint64_t compose_paddr(vaddr_t v_addr, const TlbEntry &e);
   static bool check_perm(uint8_t perm, uint32_t type, int eff_priv, bool sum, bool mxr);
   const TlbEntry *lookup(vaddr_t v_addr, uint16_t asid) const;   // the table only
   Refill make_refill(vaddr_t v_addr, uint16_t asid, const PtwWalkResp &wr) const;

@@ -22,7 +22,7 @@ struct S1S2Reg {
     // Load slots
     struct LoadSlot {
         reg<1>     valid    = false;
-        reg<32>    addr     = 0;
+        reg<PA_BITS> addr   = 0;
         reg<32>     req_id   = 0;
         reg<1>    replayed  = false; // whether this load has been replayed due to MSHR full or conflict, used to avoid accepting new requests for the same load and causing starvation when there are multiple back-to-back misses
         reg<1>    bank_conflict = false;
@@ -37,7 +37,7 @@ struct S1S2Reg {
     // Store slots (64B line writes from Micro-WCB; pruned to DCACHE_STORE_PORTS = 1)
     struct StoreSlot {
         reg<1>     valid    = false;
-        reg<32>    addr     = 0;
+        reg<PA_BITS> addr   = 0;
         reg<32>    req_id   = 0;
         reg<1>     replayed  = false;
         reg<1>     bank_conflict = false;
@@ -82,14 +82,14 @@ private:
     };
     struct BankRetryLoad {
         reg<1> valid = false;
-        reg<32> addr = 0;
+        reg<PA_BITS> addr = 0;
         reg<32> req_id = 0;
         reg<32> pc = 0;
         reg<64> va = 0;
     };
     struct BankRetryStore {
         reg<1> valid = false;
-        reg<32> addr = 0;
+        reg<PA_BITS> addr = 0;
         reg<32> req_id = 0;
         reg<2> vcolor = 0;
         reg<8> wmask = 0;
@@ -117,7 +117,7 @@ private:
     struct ProbeP0Reg {
         bool valid = false;
         uint8_t mshr_id = 0;
-        uint32_t pa_line = 0;      // 64B-aligned PA[31:6] << 6
+        uint64_t pa_line = 0;      // 64B-aligned PA[PA_BITS-1:6] << 6
         uint8_t target_vcolor = 0; // 0..3
         uint8_t tried_mask = 0;    // 4-bit bitmask of colors already launched/skipped
         bool skip_sram = false;
@@ -128,13 +128,13 @@ private:
         bool is_final = false;     // true on the last burst beat for this MSHR
         bool skip_sram = false;
         uint8_t mshr_id = 0;
-        uint32_t pa_line = 0;
+        uint64_t pa_line = 0;
     };
     // Separate pure-FF Synonym Evict FSM (triggered by P2 hit; takes effect next cycle!)
     struct SynEvictReg {
         SynState state = SynState::IDLE;
         uint8_t mshr_id = 0;
-        uint32_t pa_line = 0;
+        uint64_t pa_line = 0;
         uint16_t syn_set = 0;      // {old_color, PA[11:6]}
         uint8_t syn_way = 0;       // 0..3
     };
@@ -179,7 +179,7 @@ private:
     uint16_t probe_evict_swb_set_ = 0;
     uint8_t probe_evict_swb_way_ = 0;
     bool dirty_push_v_ = false;
-    uint32_t dirty_push_addr_ = 0;
+    uint64_t dirty_push_addr_ = 0;
     bool probe_resp_valid_w_ = false;
     uint8_t probe_resp_id_w_ = 0;
     uint32_t fill_victim_ = 0;
@@ -194,7 +194,7 @@ private:
     struct RespMeta {
         bool valid = false;
         bool is_store = false;
-        uint32_t addr = 0;
+        uint64_t addr = 0;
     };
     DcacheLsuIO resp_raw_{};                                        // stage 2's response, before drive_response
     DcacheLineReadReq line_read_req_[LSU_LDU_COUNT + DCACHE_STORE_PORTS]{};

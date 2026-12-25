@@ -95,25 +95,25 @@ inline int alloc_free_txid(const ICacheRegs &regs) {
   return -1;
 }
 
-inline uint32_t icache_line_base_addr(uint32_t ppn, uint32_t index) {
-  return (ppn << 12) | ((index & 0x3Fu) << ICACHE_OFFSET_BITS);
+inline uint64_t icache_line_base_addr(uint32_t ppn, uint32_t index) {
+  return (static_cast<uint64_t>(ppn & PPN_MASK) << 12) | ((index & 0x3Fu) << ICACHE_OFFSET_BITS);
 }
 
-inline uint32_t icache_word_addr(uint32_t ppn, uint32_t pc) {
-  return (ppn << 12) | (pc & 0xfffu);
+inline uint64_t icache_word_addr(uint32_t ppn, uint64_t pc) {
+  return (static_cast<uint64_t>(ppn & PPN_MASK) << 12) | (pc & 0xfffULL);
 }
 
-#define CONFIG_ICACHE_MMIO_UNCACHE_LIMIT 0x40000000u
+#define CONFIG_ICACHE_MMIO_UNCACHE_LIMIT 0x40000000ULL
 
-inline bool icache_paddr_is_uncache(uint32_t paddr) {
-  return paddr < static_cast<uint32_t>(CONFIG_ICACHE_MMIO_UNCACHE_LIMIT);
+inline bool icache_paddr_is_uncache(uint64_t paddr) {
+  return paddr < static_cast<uint64_t>(CONFIG_ICACHE_MMIO_UNCACHE_LIMIT);
 }
 
 inline bool icache_req_is_uncache(const ICacheRegs &regs) {
   return icache_paddr_is_uncache(icache_word_addr(regs.ppn_r, regs.req_pc_r));
 }
 
-inline uint32_t icache_req_mem_addr(const ICacheRegs &regs) {
+inline uint64_t icache_req_mem_addr(const ICacheRegs &regs) {
   return icache_req_is_uncache(regs)
              ? icache_word_addr(regs.ppn_r, regs.req_pc_r)
              : icache_line_base_addr(regs.ppn_r, regs.req_index_r);
@@ -529,7 +529,7 @@ void ICache::eval_state_machine() {
     if (icache_req_is_uncache(io.regs)) {
       replace_idx_next = io.regs.replace_idx;
     } else {
-      capture_lookup_meta_result(io.regs.ppn_r & 0xFFFFF,
+      capture_lookup_meta_result(io.regs.ppn_r & PPN_MASK,
                                  /*compare_valid=*/false);
       if (lookup_has_invalid_way_w) {
         replace_idx_next = lookup_first_invalid_way_w;
@@ -569,7 +569,7 @@ void ICache::eval_state_machine() {
     if (!io.in.refetch && !io.in.flush) {
       io.out.ifu_resp_valid = true;
       io.out.ifu_resp_single_word = single_word;
-      io.out.ifu_resp_paddr = ((io.regs.ppn_r & 0xFFFFFu) << 12) | (io.out.ifu_resp_pc & 0xFFFu);
+      io.out.ifu_resp_paddr = (static_cast<uint64_t>(io.regs.ppn_r & PPN_MASK) << 12) | (io.out.ifu_resp_pc & 0xFFFULL);
     }
     req_ready_w = true;
   };
@@ -597,7 +597,7 @@ void ICache::eval_state_machine() {
       }
 
       uint32_t index = (io.in.pc >> offset_bits) & (set_num - 1u);
-      capture_lookup_meta_result(io.in.ppn & 0xFFFFF, /*compare_valid=*/true);
+      capture_lookup_meta_result(io.in.ppn & PPN_MASK, /*compare_valid=*/true);
       capture_lookup_data_result();
       if (lookup_hit_valid_w && icache_repl_mode() != 0) {
         io.table_write.touch_we = true;
@@ -606,7 +606,7 @@ void ICache::eval_state_machine() {
         io.table_write.touch_way = lookup_hit_way_w;
       }
       if (lookup_hit_valid_w && lookup_data_ready_w) {
-        io.out.ifu_resp_paddr = ((io.in.ppn & 0xFFFFFu) << 12) | (io.out.ifu_resp_pc & 0xFFFu);
+        io.out.ifu_resp_paddr = (static_cast<uint64_t>(io.in.ppn & PPN_MASK) << 12) | (io.out.ifu_resp_pc & 0xFFFULL);
         io.out.ifu_resp_valid = true;
         io.out.ifu_page_fault = false;
         req_ready_w = true;
@@ -634,7 +634,7 @@ void ICache::eval_state_machine() {
       }
 
 
-      capture_lookup_meta_result(io.in.ppn & 0xFFFFF, /*compare_valid=*/true);
+      capture_lookup_meta_result(io.in.ppn & PPN_MASK, /*compare_valid=*/true);
       capture_lookup_data_result();
       if (lookup_hit_valid_w && icache_repl_mode() != 0) {
         io.table_write.touch_we = true;
@@ -645,7 +645,7 @@ void ICache::eval_state_machine() {
       io.out.ifu_resp_valid = lookup_hit_valid_w && lookup_data_ready_w;
       req_ready_w = lookup_hit_valid_w && lookup_data_ready_w;
       if (lookup_hit_valid_w && lookup_data_ready_w) {
-        io.out.ifu_resp_paddr = ((io.in.ppn & 0xFFFFFu) << 12) | (io.out.ifu_resp_pc & 0xFFFu);
+        io.out.ifu_resp_paddr = (static_cast<uint64_t>(io.in.ppn & PPN_MASK) << 12) | (io.out.ifu_resp_pc & 0xFFFULL);
         state_next = IDLE;
       } else if (lookup_hit_valid_w) {
         io.out.lookup_data_req_valid = true;

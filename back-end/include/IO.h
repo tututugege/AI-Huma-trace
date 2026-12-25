@@ -357,7 +357,7 @@ struct MemRespMeta {
 // commit slot; LSU drives it from the ROB's commit and its registered STQ.
 struct CommitStore {
   bool valid = false;
-  uint32_t paddr = 0;
+  uint64_t paddr = 0;
   uint64_t data = 0;
   uint8_t func3 = 0;
 };
@@ -368,7 +368,7 @@ struct CommitStoreIO {
 struct PeripheralReqIO {
   wire<1> is_mmio = {};
   wire<1> wen = {};
-  wire<32> mmio_addr = {};
+  wire<PA_BITS> mmio_addr = {};
   wire<32> mmio_wdata = {};
   wire<3> mmio_fun3 = {};
 };
@@ -414,7 +414,7 @@ struct StqEntry {
   wire<XLEN> vaddr = 0;
 
   wire<1> paddr_valid = false;
-  wire<32> paddr = 0;
+  wire<PA_BITS> paddr = 0;
   wire<1> page_fault = false;
   
   wire<1> suppress_write = 0; // For MMIO: bits to suppress in the write (e.g., for LR/SC)
@@ -429,7 +429,7 @@ struct StqEntry {
 
 struct LoadReq {
   wire<1> valid;
-  wire<32> addr;
+  wire<PA_BITS> addr;
   wire<32> req_id;
   wire<1> replay;
   wire<32> pc = 0;   // EXP-048: the load's PC (L1D prefetcher training, Berti)
@@ -439,7 +439,7 @@ struct LoadReq {
 
 struct StoreReq {
   wire<1> valid;
-  wire<32> addr;           // 64B-aligned cache line PA (PA[31:6] << 6)
+  wire<PA_BITS> addr;      // 64B-aligned cache line PA (PA[PA_BITS-1:6] << 6)
   wire<32> req_id;         // Micro-WCB slot index (0..LSU_WCB_ENTRIES-1)
   wire<1> replay;
   wire<2> vcolor = 0;      // VIPT VA[13:12] carried from Micro-WCB
@@ -510,7 +510,7 @@ struct LsuDcacheIO {
 struct DcacheLsuIO {
   DCacheRespPorts resp_ports;
   wire<1> mshr_fill;
-  wire<32> mshr_fill_addr;
+  wire<PA_BITS> mshr_fill_addr;
   // per load port: a hidden bank-conflict retry is latched in the DCache (registered bit). The LSU must leave the port idle,
   // otherwise a new request wins the port every cycle and the retry starves (LSU_PIPE_RBLK).
   wire<1> load_retry_busy[LSU_LDU_COUNT] = {};
@@ -518,9 +518,9 @@ struct DcacheLsuIO {
   // Dirty eviction snoop & WB occupancy exported to MemRouteBlock so parallel MASTER_PTW_R / ICache L2 reads
   // cannot return stale data if a normal fill evicts a dirty PTE / code line during a 4-color P3 scan.
   bool dirty_evict_valid = false;
-  uint32_t dirty_evict_addr = 0;
+  uint64_t dirty_evict_addr = 0;
   uint32_t wb_valid_mask = 0;
-  uint32_t wb_line_addr[DCACHE_WB_ENTRIES] = {};
+  uint64_t wb_line_addr[DCACHE_WB_ENTRIES] = {};
 
   // no response this cycle: the response valids and the stand-alone signals (mshr_fill, the retry-busy bits)
   void clear_valid() {

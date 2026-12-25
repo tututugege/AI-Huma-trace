@@ -172,7 +172,7 @@ struct ReadMasterReq_t {
   wire<1> ready;       // ← Output from interleaver
   wire<1> accepted;    // ← One-cycle pulse when request is truly accepted
   wire<4> accepted_id; // ← ID of the request accepted in this pulse
-  wire<32> addr;       // Byte address
+  wire<PA_BITS> addr;  // Byte address
   wire<8> total_size;  // 0=1B ... 255=256B
   wire<4> id;          // Transaction ID (for out-of-order)
   wire<1> bypass;      // Skip LLC / cacheable path and force memory/MMIO routing
@@ -202,7 +202,7 @@ struct WriteMasterReq_t {
   wire<1> valid;
   wire<1> ready;         // ← Output from interleaver
   wire<1> accepted;      // ← One-cycle pulse when request is truly accepted
-  wire<32> addr;         // Byte address
+  wire<PA_BITS> addr;    // Byte address
   WideWriteData_t wdata; // Wide write data
   WideWriteStrb_t wstrb; // Byte strobe (1 bit per byte, up to 64B)
   wire<8> total_size;    // 0=1B ... 63=64B (default cap)

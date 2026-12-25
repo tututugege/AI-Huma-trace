@@ -52,9 +52,9 @@ void MMIO_Bus_AXI4::add_device(uint32_t base, uint32_t size, MMIO_Device *dev) {
   regions.push_back({base, size, dev});
 }
 
-MMIO_Device *MMIO_Bus_AXI4::find_device(uint32_t addr, uint32_t &base) const {
+MMIO_Device *MMIO_Bus_AXI4::find_device(uint64_t addr, uint32_t &base) const {
   for (const auto &r : regions) {
-    if (addr >= r.base && addr < (r.base + r.size)) {
+    if (addr >= r.base && addr < (static_cast<uint64_t>(r.base) + r.size)) {
       base = r.base;
       return r.dev;
     }
@@ -71,12 +71,12 @@ uint8_t MMIO_Bus_AXI4::beat_bytes(uint8_t size) {
   return static_cast<uint8_t>(std::min<uint32_t>(bytes, sim_ddr::AXI_DATA_BYTES));
 }
 
-uint32_t MMIO_Bus_AXI4::beat_addr(uint32_t base_addr, uint8_t burst,
+uint64_t MMIO_Bus_AXI4::beat_addr(uint64_t base_addr, uint8_t burst,
                                   uint8_t size, uint8_t beat_idx) {
   if (burst == sim_ddr::AXI_BURST_FIXED) {
     return base_addr;
   }
-  return base_addr + (static_cast<uint32_t>(beat_idx) << size);
+  return base_addr + (static_cast<uint64_t>(beat_idx) << size);
 }
 
 sim_ddr::axi_data_t MMIO_Bus_AXI4::load_beat(const uint8_t *p, uint8_t nbytes) {
@@ -98,7 +98,7 @@ void MMIO_Bus_AXI4::build_read_beat() {
     return;
   }
 
-  uint32_t addr = beat_addr(r_pending.addr, r_pending.burst, r_pending.size,
+  uint64_t addr = beat_addr(r_pending.addr, r_pending.burst, r_pending.size,
                             r_pending.beat_idx);
   uint32_t base = 0;
   MMIO_Device *dev = find_device(addr, base);
@@ -106,7 +106,7 @@ void MMIO_Bus_AXI4::build_read_beat() {
   uint8_t bytes[sim_ddr::AXI_DATA_BYTES] = {0};
   uint8_t nbytes = beat_bytes(r_pending.size);
   if (dev) {
-    dev->read(addr, bytes, nbytes);
+    dev->read(static_cast<uint32_t>(addr), bytes, nbytes);
     r_pending.beat_resp = sim_ddr::AXI_RESP_OKAY;
   } else {
     r_pending.beat_resp = sim_ddr::AXI_RESP_DECERR;
@@ -223,7 +223,7 @@ void MMIO_Bus_AXI4::seq() {
 
   // Accept W beat
   if (io.w.wvalid && io.w.wready && w_pending.active) {
-    uint32_t addr = beat_addr(w_pending.addr, w_pending.burst, w_pending.size,
+    uint64_t addr = beat_addr(w_pending.addr, w_pending.burst, w_pending.size,
                               w_pending.beat_idx);
     uint32_t base = 0;
     MMIO_Device *dev = find_device(addr, base);
@@ -239,7 +239,7 @@ void MMIO_Bus_AXI4::seq() {
     }
 
     if (dev != nullptr) {
-      dev->write(addr, in_bytes, nbytes, local_wstrb);
+      dev->write(static_cast<uint32_t>(addr), in_bytes, nbytes, local_wstrb);
     } else {
       w_pending.resp = sim_ddr::AXI_RESP_DECERR;
     }

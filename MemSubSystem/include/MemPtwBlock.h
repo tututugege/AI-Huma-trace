@@ -53,7 +53,7 @@ public:
     bool valid = false;   // a read of the page-table walker
     uint64_t data = 0;    // a PTE: one word (Sv32) or two (Sv39)
     uint8_t replay = 0;
-    uint32_t req_addr = 0;
+    uint64_t req_addr = 0;
     size_t req_id = 0;
   };
 
@@ -72,7 +72,7 @@ public:
     std::array<WalkClientOut, static_cast<size_t>(Client::NUM_CLIENTS)>
         walk_clients{};
     bool issue_walk_read = false;
-    uint32_t walk_read_addr = 0;
+    uint64_t walk_read_addr = 0;
   };
 
   MemPtwBlock() { init(); }
@@ -118,9 +118,9 @@ private:
   struct StlbEntry {
     bool valid = false;
     bool global = false;
-    uint32_t root = 0;   // satp.ppn[19:0]
+    uint32_t root = 0;   // satp.ppn[PPN_BITS-1:0]
     uint32_t vpn = 0;    // vaddr[38:12] (27b)
-    uint32_t ppn = 0;    // pte[29:10] (20b)
+    uint32_t ppn = 0;    // pte[10+PPN_BITS-1:10]
     uint8_t perm = 0;    // pte[7:0]
   };
 
@@ -128,20 +128,20 @@ private:
     bool valid = false;
     bool global = false;
     uint8_t level = 0;   // 1 (2MB) or 2 (1GB)
-    uint32_t root = 0;   // 20b
+    uint32_t root = 0;   // PPN_BITS
     uint16_t vpn2 = 0;   // 9b
     uint16_t vpn1 = 0;   // 9b
-    uint32_t ppn = 0;    // 20b
+    uint32_t ppn = 0;    // PPN_BITS
     uint8_t perm = 0;    // 8b
   };
 
   struct PwcEntry {
     bool valid = false;
     bool is_l1 = false;  // false = L2 (top level), true = L1 (mid level)
-    uint32_t root = 0;   // 20b
+    uint32_t root = 0;   // PPN_BITS
     uint16_t vpn2 = 0;   // 9b
     uint16_t vpn1 = 0;   // 9b (0 for L2)
-    uint32_t ppn = 0;    // 20b
+    uint32_t ppn = 0;    // PPN_BITS
   };
 
   struct L2TlbOp {
@@ -227,7 +227,7 @@ private:
   void apply_dtlb_stlb_and_resp();
   void apply_l2tlb_seq(const L2TlbOp &op);
 
-  // registers: q (read in comb only by comb_begin, written only by seq / init) and d (comb writes it)
+  // registers: q (read in comb only by comb_begin, written only by seq / init) and d (comb writes it; comb_begin starts it from q)
   using Regs = State;
   Regs q_{};
   Regs d{};

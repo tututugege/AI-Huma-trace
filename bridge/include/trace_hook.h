@@ -11,13 +11,13 @@ const tb::Fact *fact_by_rob(uint32_t rob_idx);
 // F/D: does the instruction with this bridge uid turn mstatus.FS to Dirty when it commits? (call before on_commit)
 bool fs_dirty_at_commit(uint64_t uid);
 // Functional memory read (instruction words, page-table entries): the core's memory in trace mode.
-uint32_t mem_read(uint32_t paddr);
+uint32_t mem_read(uint64_t paddr);
 // Architectural (committed) memory read for PTW: excludes uncommitted stores still in the ROB.
-uint32_t mem_read_committed(uint32_t paddr);
+uint32_t mem_read_committed(uint64_t paddr);
 xlen_t arch_gpr(int idx);   // the function model's integer register (the program's exit code: a0 at EBREAK)
 // the 32-bit window that starts at a 2-byte aligned address (RVC=1 fetch); committed memory only (uncommitted stores never reach ICache)
-inline uint32_t fetch_window_at(uint32_t paddr) {
-  return (paddr & 2u) ? ((mem_read_committed(paddr & ~3u) >> 16) | (mem_read_committed((paddr & ~3u) + 4u) << 16))
+inline uint32_t fetch_window_at(uint64_t paddr) {
+  return (paddr & 2u) ? ((mem_read_committed(paddr & ~3ULL) >> 16) | (mem_read_committed((paddr & ~3ULL) + 4u) << 16))
                       : mem_read_committed(paddr);
 }
 void on_dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t rob_idx, uint32_t len = 4);

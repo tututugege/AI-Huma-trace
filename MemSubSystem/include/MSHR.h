@@ -16,7 +16,7 @@ class SimContext;
 struct MSHREntry {
     reg<1> valid;
     reg<1> issued;
-    reg<32> addr;
+    reg<PA_BITS> addr;
     reg<1> merged_store_dirty;
     bool lsu_origin;
     bool is_prefetch;

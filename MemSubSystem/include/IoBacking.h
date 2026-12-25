@@ -5,6 +5,6 @@
 // is the function model's (refcore).
 #include <cstdint>
 
-uint32_t io_read(uint32_t paddr);              // a register that was never written reads 0
-void io_write(uint32_t paddr, uint32_t data);
+uint32_t io_read(uint64_t paddr);              // a register that was never written reads 0
+void io_write(uint64_t paddr, uint32_t data);
 void io_clear();

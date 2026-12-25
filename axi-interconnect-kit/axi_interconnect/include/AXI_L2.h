@@ -112,7 +112,7 @@ public:
   void dump_debug() const;
 
   void init();
-  void set_ext_pf_in(bool valid, uint32_t line_addr) {
+  void set_ext_pf_in(bool valid, uint64_t line_addr) {
     ext_pf_in_v_ = valid;
     ext_pf_in_addr_ = line_addr;
   }
@@ -122,18 +122,19 @@ public:
   // Clock-edge update: sample upstream requests/resp_ready & downstream slave handshakes
   void seq();
 
-  // FastWarm support: warm-install a cache line (returns dirty/clean victim addr or 0xffffffff)
-  uint32_t warm_access(uint32_t addr, bool is_write, bool *victim_dirty = nullptr, bool *was_miss = nullptr);
+  // FastWarm support: warm-install a cache line (returns dirty/clean victim addr or ~0ULL)
+  uint64_t warm_access(uint64_t addr, bool is_write, bool *victim_dirty = nullptr, bool *was_miss = nullptr);
 
-  static bool is_mmio_addr(uint32_t addr) {
+  static bool is_mmio_addr(uint64_t addr) {
     for (const auto &r : kAxiMmioRanges) {
-      if (addr >= r.base && addr < r.base + r.size) return true;
+      if (addr >= r.base && addr < static_cast<uint64_t>(r.base) + r.size) return true;
     }
     return false;
   }
 
-  static bool is_ram_line_ok(uint32_t addr) {
-    return (addr >= 0x40000000u && addr < 0x50000000u) || (addr >= 0x80000000u);
+  static bool is_ram_line_ok(uint64_t addr) {
+    return (addr >= 0x40000000ull && addr < 0x50000000ull) ||
+           (addr >= 0x80000000ull && addr < PADDR_LIMIT);
   }
 
 private:
@@ -156,7 +157,7 @@ private:
 
   struct UpRdSlot {
     bool valid = false;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t total_size = 0;
     uint8_t id = 0;
     bool bypass = false;
@@ -164,7 +165,7 @@ private:
   };
   struct UpWrSlot {
     bool valid = false;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t total_size = 0;
     uint8_t id = 0;
     bool bypass = false;
@@ -185,7 +186,7 @@ private:
 
   struct BankRdReq {
     uint8_t master = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t total_size = 0;
     uint8_t id = 0;
     bool is_bypass = false;
@@ -194,7 +195,7 @@ private:
 
   struct BankWrReq {
     uint8_t master = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t total_size = 0;
     uint8_t id = 0;
     bool is_bypass = false;
@@ -203,14 +204,14 @@ private:
   };
 
   struct BankPfReq {
-    uint32_t line_addr = 0;
+    uint64_t line_addr = 0;
     bool from_bingo = false;
   };
 
   struct PipeEnt {
     OpKind kind = OpKind::NONE;
     uint8_t master = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t total_size = 0;
     uint8_t id = 0;
     uint16_t pc_hash = 0;
@@ -232,12 +233,12 @@ private:
   struct MshrWaiter {
     uint8_t master = 0;
     uint8_t id = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
   };
 
   struct MshrEnt {
     MshrState state = MshrState::FREE;
-    uint32_t addr = 0;        // line-aligned for cacheable, raw for bypass
+    uint64_t addr = 0;        // line-aligned for cacheable, raw for bypass
     uint8_t len = 1;          // AXI ARLEN (1 = 64B, 0 = <=32B)
     bool is_pf = false;
     bool pf_from_bingo = false;
@@ -255,7 +256,7 @@ private:
 
   struct VqdEnt {
     VqdState state = VqdState::FREE;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t len = 1;
     uint8_t master = 0;
     uint8_t up_id = 0;
@@ -295,7 +296,7 @@ private:
 
     // Start-of-cycle snapshots for decoupled Step 2/3/4/5/6 (Wave 1c)
     struct SnapTpEnt {
-      uint32_t addr = 0;
+      uint64_t addr = 0;
       OpKind kind = OpKind::NONE;
       uint8_t mshr_slot = 0;
     };
@@ -310,8 +311,8 @@ private:
     uint32_t snap_ptw_cnt = 0;
     uint32_t snap_rd_cnt = 0;
     uint32_t snap_pf_cnt = 0;
-    std::vector<uint32_t> snap_pf_lines;
-    std::vector<uint32_t> snap_wr_lines;
+    std::vector<uint64_t> snap_pf_lines;
+    std::vector<uint64_t> snap_wr_lines;
     bool snap_tag_wr_busy = false;
     bool snap_s2_stalled = false;
     bool snap_any_wait_ar = false;
@@ -329,21 +330,21 @@ private:
     uint32_t free_vqd_count() const;
     int find_free_mshr() const;
     int find_free_vqd() const;
-    int find_mshr_by_line(uint32_t line, bool include_stale = false) const;
-    bool line_in_tag_pipe(uint32_t line) const;
-    bool line_in_vqd(uint32_t line) const;
-    bool line_in_wr_q(uint32_t line) const;
+    int find_mshr_by_line(uint64_t line, bool include_stale = false) const;
+    bool line_in_tag_pipe(uint64_t line) const;
+    bool line_in_vqd(uint64_t line) const;
+    bool line_in_wr_q(uint64_t line) const;
     // Snapshot-based queries (reading *_q registered state only)
     uint32_t snap_free_mshr_count() const;
     uint32_t snap_inflight_pf_count() const;
     uint32_t snap_free_vqd_count() const;
     int snap_find_free_mshr() const;
     int snap_find_free_vqd() const;
-    int snap_find_mshr_by_line(uint32_t line, bool include_stale = false) const;
-    bool snap_line_in_tag_pipe(uint32_t line) const;
+    int snap_find_mshr_by_line(uint64_t line, bool include_stale = false) const;
+    bool snap_line_in_tag_pipe(uint64_t line) const;
     bool snap_evict_set_haz(uint32_t set, uint32_t set_shift, uint32_t set_mask) const;
-    bool snap_line_in_vqd(uint32_t line) const;
-    bool snap_line_in_wr_q(uint32_t line) const;
+    bool snap_line_in_vqd(uint64_t line) const;
+    bool snap_line_in_wr_q(uint64_t line) const;
   };
 
   // Downstream active AXI4 DDR AR / AW+W state (Moore outputs)
@@ -352,7 +353,7 @@ private:
     uint8_t bank = 0;
     uint8_t slot = 0;
     uint8_t id = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t len = 1;
     bool is_bypass = false;
   };
@@ -363,7 +364,7 @@ private:
     uint8_t bank = 0;
     uint8_t slot = 0;
     uint8_t id = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t len = 1;
     uint8_t beat = 0;
     bool is_bypass = false;
@@ -377,7 +378,7 @@ private:
     bool ar_done = false;
     uint8_t master = 0;
     uint8_t up_id = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t size_code = 2;
   };
   struct MmioWrCur {
@@ -386,7 +387,7 @@ private:
     bool w_done = false;
     uint8_t master = 0;
     uint8_t up_id = 0;
-    uint32_t addr = 0;
+    uint64_t addr = 0;
     uint8_t size_code = 2;
     uint32_t wdata0 = 0;
     uint8_t wstrb4 = 0xf;
@@ -432,9 +433,9 @@ private:
   // Embedded L2 prefetchers (BOP + Bingo 4KB)
   BopHw bop_;
   BingoHw bingo_;
-  std::deque<uint32_t> ext_pf_q_;
+  std::deque<uint64_t> ext_pf_q_;
   bool ext_pf_in_v_ = false;
-  uint32_t ext_pf_in_addr_ = 0;
+  uint64_t ext_pf_in_addr_ = 0;
   // Per-cycle prefetcher event accumulators (captured into 1-cycle *_q_ FFs before BOP/Bingo)
   bool pf_ev_trig_v_ = false;
   bool pf_ev_trig_pf_ = false;
@@ -458,13 +459,15 @@ private:
   uint32_t pf_ev_fill_line_q_ = 0;
   bool pf_ev_bingo_sent_q_ = false;
 
-  uint32_t bank_of(uint32_t addr) const { return (addr >> 6) & bank_mask_; }
-  uint32_t set_of(uint32_t addr) const { return (addr >> set_shift_) & set_mask_; }
-  uint32_t tag_of(uint32_t addr) const { return addr >> tag_shift_; }
-  uint32_t addr_of(uint32_t bank_id, uint32_t set, uint32_t tag) const {
-    return (tag << tag_shift_) | (set << set_shift_) | (bank_id << 6);
+  uint32_t bank_of(uint64_t addr) const { return static_cast<uint32_t>((addr >> 6) & bank_mask_); }
+  uint32_t set_of(uint64_t addr) const { return static_cast<uint32_t>((addr >> set_shift_) & set_mask_); }
+  uint32_t tag_of(uint64_t addr) const { return static_cast<uint32_t>(addr >> tag_shift_); }
+  uint64_t addr_of(uint32_t bank_id, uint32_t set, uint32_t tag) const {
+    return (static_cast<uint64_t>(tag) << tag_shift_) |
+           (static_cast<uint64_t>(set) << set_shift_) |
+           (static_cast<uint64_t>(bank_id) << 6);
   }
-  static uint32_t line_of(uint32_t addr) { return addr & ~63u; }
+  static uint64_t line_of(uint64_t addr) { return addr & ~63ULL; }
   static uint8_t size_code_of(uint8_t total_size) {
     if (total_size == 0) return 0;      // 1B
     if (total_size == 1) return 1;      // 2B
@@ -477,7 +480,7 @@ private:
   static uint32_t srrip_pick_victim(const Bank &bk, uint32_t set);
   static void srrip_insert(Bank &bk, uint32_t set, uint32_t way);
 
-  void on_dcache_pf_trigger(uint32_t line_addr, uint16_t pc_hash, bool was_pf, bool from_bingo);
+  void on_dcache_pf_trigger(uint64_t line_addr, uint16_t pc_hash, bool was_pf, bool from_bingo);
   void resolve_bank_op(Bank &bk, PipeEnt &op, bool &next_tag_wr_busy, bool &next_data_rd_hold,
                        EvState &next_ev_st, uint8_t &next_ev_vqd_slot);
   void step_bank_pipes(Bank &bk);

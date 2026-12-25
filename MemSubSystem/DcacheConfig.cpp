@@ -94,31 +94,33 @@ void DcacheArrays::init()
     begin_data_bank_cycle();
 }
 
-AddrFields decode(uint32_t addr)
+AddrFields decode(uint64_t addr)
 {
     AddrFields f;
-    f.tag = addr >> 12;
-    f.set_idx = (addr >> DCACHE_OFFSET_BITS) & (DCACHE_SETS_NUM - 1);
-    f.word_off = (addr >> 2) & (DCACHE_WORD_NUM - 1);
+    f.tag = static_cast<uint32_t>((addr >> 12) & PPN_MASK);
+    f.set_idx = static_cast<uint32_t>((addr >> DCACHE_OFFSET_BITS) & (DCACHE_SETS_NUM - 1));
+    f.word_off = static_cast<uint32_t>((addr >> 2) & (DCACHE_WORD_NUM - 1));
     f.bank = dcache_runtime_word_bank() ? ((f.word_off >> 1) & 0x7u)
                                         : (f.set_idx & dcache_runtime_bank_mask());
     return f;
 }
 
-AddrFields decode_vipt(uint32_t paddr, uint8_t vcolor)
+AddrFields decode_vipt(uint64_t paddr, uint8_t vcolor)
 {
     AddrFields f;
-    f.tag = paddr >> 12; // 20-bit full physical PPN PA[31:12]
-    f.set_idx = ((static_cast<uint32_t>(vcolor) & 3u) << 6) | ((paddr >> DCACHE_OFFSET_BITS) & 0x3Fu);
-    f.word_off = (paddr >> 2) & (DCACHE_WORD_NUM - 1);
+    f.tag = static_cast<uint32_t>((paddr >> 12) & PPN_MASK); // full physical PPN PA[PA_BITS-1:12]
+    f.set_idx = ((static_cast<uint32_t>(vcolor) & 3u) << 6) | static_cast<uint32_t>((paddr >> DCACHE_OFFSET_BITS) & 0x3Fu);
+    f.word_off = static_cast<uint32_t>((paddr >> 2) & (DCACHE_WORD_NUM - 1));
     f.bank = dcache_runtime_word_bank() ? ((f.word_off >> 1) & 0x7u)
                                         : (f.set_idx & dcache_runtime_bank_mask());
     return f;
 }
 
-uint32_t get_addr(uint32_t set_idx, uint32_t tag, uint32_t word_off)
+uint64_t get_addr(uint32_t set_idx, uint32_t tag, uint32_t word_off)
 {
-    return (tag << 12) | ((set_idx & 0x3Fu) << DCACHE_OFFSET_BITS) | (word_off << 2);
+    return (static_cast<uint64_t>(tag & PPN_MASK) << 12) |
+           (static_cast<uint64_t>(set_idx & 0x3Fu) << DCACHE_OFFSET_BITS) |
+           (static_cast<uint64_t>(word_off) << 2);
 }
 
 uint32_t choose_plru_tree_victim(const bool plru_tree[DCACHE_PLRU_TREE_BITS], const bool valid[DCACHE_WAYS_NUM])
@@ -166,7 +168,7 @@ void DcacheArrays::write_dcache_line(uint32_t set_idx, uint32_t way, uint32_t ta
     plru_touch_way(set_idx, target_way);
 }
 
-bool cache_line_match(uint32_t addr1, uint32_t addr2){
+bool cache_line_match(uint64_t addr1, uint64_t addr2){
     return (addr1 >> DCACHE_OFFSET_BITS) == (addr2 >> DCACHE_OFFSET_BITS);
 }
 void Dcache_Read(DcacheArrays &a, const DcacheLineReadReq read_req[LSU_LDU_COUNT+DCACHE_STORE_PORTS],DcacheLineReadResp resp[LSU_LDU_COUNT+DCACHE_STORE_PORTS], const FillOut &fillout,FillIn &fillin)
@@ -231,11 +233,11 @@ void Dcache_Write(DcacheArrays &a, const PendingWrite pws[LSU_LDU_COUNT+DCACHE_S
 
 // Fast-warmup replay (EXP-011): one L1D access applied to the tag/valid/dirty/PLRU arrays as the cache would (hit: touch,
 // store marks dirty; miss: PLRU victim, install, store installs dirty). Returns true on a miss; *wb_line is the dirty
-// victim's line address, or 0xffffffff if there is none.
-bool DcacheArrays::warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line, uint64_t vaddr) {
+// victim's line address, or ~0ULL if there is none.
+bool DcacheArrays::warm_access(uint64_t paddr, bool is_store, uint64_t *wb_line, uint64_t vaddr) {
     const uint8_t vcolor = static_cast<uint8_t>((vaddr >> 12) & 3u);
     const AddrFields f = decode_vipt(paddr, vcolor);
-    *wb_line = 0xffffffffu;
+    *wb_line = ~0ULL;
     for (uint32_t w = 0; w < DCACHE_WAYS_NUM; w++) {
         if (valid_array[f.set_idx][w] && tag_array[f.set_idx][w] == f.tag) {
             if (is_store) dirty_array[f.set_idx][w] = true;
@@ -267,13 +269,13 @@ bool DcacheArrays::warm_access(uint32_t paddr, bool is_store, uint32_t *wb_line,
     return true;
 }
 
-bool CheckAddr(uint32_t addr1, uint8_t strb1, uint32_t addr2, uint8_t strb2) {
-    uint32_t base1 = addr1 & ~0x3u;
-    uint32_t base2 = addr2 & ~0x3u;
-    uint32_t min_base = base1 < base2 ? base1 : base2;
+bool CheckAddr(uint64_t addr1, uint8_t strb1, uint64_t addr2, uint8_t strb2) {
+    uint64_t base1 = addr1 & ~0x3ULL;
+    uint64_t base2 = addr2 & ~0x3ULL;
+    uint64_t min_base = base1 < base2 ? base1 : base2;
 
-    uint32_t diff1 = base1 - min_base;
-    uint32_t diff2 = base2 - min_base;
+    uint64_t diff1 = base1 - min_base;
+    uint64_t diff2 = base2 - min_base;
     if (diff1 >= 8 || diff2 >= 8) return false;
 
     uint64_t mask1 = static_cast<uint64_t>(strb1) << diff1;

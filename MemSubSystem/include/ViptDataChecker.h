@@ -49,8 +49,8 @@ struct ViptDataChecker {
     bool enabled = false;
     bool initialized = false;
 
-    std::unordered_map<uint32_t, ViptLineBytes> oracle;
-    std::unordered_map<uint32_t, ViptLineBytes> l2_mem;
+    std::unordered_map<uint64_t, ViptLineBytes> oracle;
+    std::unordered_map<uint64_t, ViptLineBytes> l2_mem;
 
     ViptLineBytes l1_sram[DCACHE_SETS_NUM][DCACHE_WAYS_NUM];
     ViptLineBytes swb[kMaxSwb];
@@ -59,7 +59,7 @@ struct ViptDataChecker {
     uint8_t swb_way[kMaxSwb] = {};
 
     ViptLineBytes wb[DCACHE_WB_ENTRIES];
-    uint32_t wb_addr[DCACHE_WB_ENTRIES] = {};
+    uint64_t wb_addr[DCACHE_WB_ENTRIES] = {};
     bool wb_valid[DCACHE_WB_ENTRIES] = {};
 
     ViptLineBytes mshr_pipe[kMaxPorts];
@@ -121,15 +121,15 @@ struct ViptDataChecker {
         fill_merge_s1s2_valid = false;
     }
 
-    static uint32_t line_of(uint32_t addr) {
-        return addr & ~(static_cast<uint32_t>(DCACHE_LINE_SIZE) - 1u);
+    static uint64_t line_of(uint64_t addr) {
+        return addr & ~static_cast<uint64_t>(DCACHE_LINE_SIZE - 1u);
     }
 
-    void fail(const char *tag, uint32_t pa_line, const ViptLineBytes &got, const ViptLineBytes &exp) {
+    void fail(const char *tag, uint64_t pa_line, const ViptLineBytes &got, const ViptLineBytes &exp) {
         mismatches++;
         std::fprintf(stderr,
-                     "[VIPT-DATA-CHECK][FAIL] %s pa_line=0x%08x got_mask=0x%016llx exp_mask=0x%016llx\n",
-                     tag, pa_line,
+                     "[VIPT-DATA-CHECK][FAIL] %s pa_line=0x%09llx got_mask=0x%016llx exp_mask=0x%016llx\n",
+                     tag, static_cast<unsigned long long>(pa_line),
                      static_cast<unsigned long long>(got.mask),
                      static_cast<unsigned long long>(exp.mask));
         for (int b = 0; b < 64; ++b) {
@@ -144,7 +144,7 @@ struct ViptDataChecker {
         std::abort();
     }
 
-    void check_matches(const char *tag, uint32_t pa_line, const ViptLineBytes &got, const ViptLineBytes &exp) {
+    void check_matches(const char *tag, uint64_t pa_line, const ViptLineBytes &got, const ViptLineBytes &exp) {
         if ((got.mask & exp.mask) != exp.mask) {
             fail(tag, pa_line, got, exp);
         }
@@ -169,17 +169,17 @@ struct ViptDataChecker {
     }
 
     // Record accepted store in oracle
-    void on_store_oracle(uint32_t addr, uint64_t dbg_bmask, const uint8_t *dbg_data) {
+    void on_store_oracle(uint64_t addr, uint64_t dbg_bmask, const uint8_t *dbg_data) {
         if (!enabled) return;
         stores_checked++;
         oracle[line_of(addr)].apply_line_store(dbg_bmask, dbg_data);
     }
 
     // Check Load/ICache/PTW L1D hit against oracle
-    void on_load_l1_hit(uint32_t addr, uint16_t set_idx, uint8_t way_idx) {
+    void on_load_l1_hit(uint64_t addr, uint16_t set_idx, uint8_t way_idx) {
         if (!enabled) return;
         loads_checked++;
-        const uint32_t pl = line_of(addr);
+        const uint64_t pl = line_of(addr);
         auto it = oracle.find(pl);
         if (it == oracle.end() || it->second.mask == 0) return;
         ViptLineBytes got = read_l1_plus_swb(set_idx, way_idx);
@@ -187,10 +187,10 @@ struct ViptDataChecker {
     }
 
     // Check Load/ICache/PTW WB bypass against oracle
-    void on_load_wb_bypass(uint32_t addr) {
+    void on_load_wb_bypass(uint64_t addr) {
         if (!enabled) return;
         wb_bypasses_checked++;
-        const uint32_t pl = line_of(addr);
+        const uint64_t pl = line_of(addr);
         auto it = oracle.find(pl);
         if (it == oracle.end() || it->second.mask == 0) return;
         int found = -1;
@@ -202,10 +202,10 @@ struct ViptDataChecker {
     }
 
     // Store merged into WB entry
-    void on_store_wb_merge(uint32_t addr, uint64_t dbg_bmask, const uint8_t *dbg_data) {
+    void on_store_wb_merge(uint64_t addr, uint64_t dbg_bmask, const uint8_t *dbg_data) {
         if (!enabled) return;
         wb_merges_checked++;
-        const uint32_t pl = line_of(addr);
+        const uint64_t pl = line_of(addr);
         int found = -1;
         for (int k = 0; k < DCACHE_WB_ENTRIES; ++k) {
             if (wb_valid[k] && wb_addr[k] == pl) { found = k; break; }
@@ -252,7 +252,7 @@ struct ViptDataChecker {
     }
 
     // Clean eviction / clean synonym invalidation: verify no dirty bytes lost vs L2
-    void on_clean_evict_or_inval(uint32_t pa_line, uint16_t set_idx, uint8_t way_idx, bool is_syn) {
+    void on_clean_evict_or_inval(uint64_t pa_line, uint16_t set_idx, uint8_t way_idx, bool is_syn) {
         if (!enabled) return;
         if (is_syn) syn_clean_checked++;
         ViptLineBytes cur = read_l1_plus_swb(set_idx, way_idx);
@@ -273,10 +273,10 @@ struct ViptDataChecker {
 
     // Dirty eviction (fill victim or dirty synonym): merge SWB + SRAM, stage for WB push, clear L1+SWB
     ViptLineBytes staged_dirty_push;
-    uint32_t staged_dirty_addr = 0;
+    uint64_t staged_dirty_addr = 0;
     bool staged_dirty_valid = false;
 
-    void on_dirty_evict(uint32_t pa_line, uint16_t set_idx, uint8_t way_idx, bool is_syn) {
+    void on_dirty_evict(uint64_t pa_line, uint16_t set_idx, uint8_t way_idx, bool is_syn) {
         if (!enabled) return;
         if (is_syn) syn_dirty_checked++;
         ViptLineBytes ev = l1_sram[set_idx][way_idx];
@@ -294,7 +294,7 @@ struct ViptDataChecker {
         staged_dirty_valid = true;
     }
 
-    void on_wb_push(int wb_idx, uint32_t pa_line) {
+    void on_wb_push(int wb_idx, uint64_t pa_line) {
         if (!enabled) return;
         if (staged_dirty_valid && staged_dirty_addr == pa_line) {
             wb[wb_idx] = staged_dirty_push;
@@ -342,7 +342,7 @@ struct ViptDataChecker {
     }
 
     // Snapshot L2 on non-discarded AXI R beat
-    void on_mshr_axi_r_accept(int id, uint32_t pa_line) {
+    void on_mshr_axi_r_accept(int id, uint64_t pa_line) {
         if (!enabled) return;
         auto it = l2_mem.find(pa_line);
         if (it != l2_mem.end()) mshr_l2[id] = it->second;
@@ -361,7 +361,7 @@ struct ViptDataChecker {
     }
 
     // Install MSHR fill into L1D (set, way) and verify against oracle!
-    void on_fill_install(int mshr_id, uint32_t pa_line, uint16_t set_idx, uint8_t way_idx) {
+    void on_fill_install(int mshr_id, uint64_t pa_line, uint16_t set_idx, uint8_t way_idx) {
         if (!enabled) return;
         fills_checked++;
         ViptLineBytes filled = mshr_l2[mshr_id];

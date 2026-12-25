@@ -53,7 +53,7 @@ public:
   bool peek_hit(uint32_t index, uint32_t ptag);
   int peek_way(uint32_t index, uint32_t ptag);
   bool fetch_second(pc_t a_vpc, pc_t a_paddr, pc_t b_vpc, int nwords, uint32_t *words, int &actual_n);
-  bool peek_translate(pc_t v_addr, uint32_t &p_addr);
+  bool peek_translate(pc_t v_addr, uint64_t &p_addr);
   void enqueue_fdip(const pc_t *cand, int n, bool clear_all);
   void warm_install(const uint32_t tag[ICACHE_SET_NUM][ICACHE_WAY_NUM], const bool valid[ICACHE_SET_NUM][ICACHE_WAY_NUM]);
   void warm_install_itlb(const void *entries, int count, int repl_ptr);
@@ -65,7 +65,8 @@ private:
   static constexpr int kFdipQ = 8;
   struct FdipSlot {
     bool active = false, issued = false, canceled = false;
-    uint32_t paddr = 0, index = 0, ptag = 0;
+    uint64_t paddr = 0;
+    uint32_t index = 0, ptag = 0;
     uint32_t line[ICACHE_WORD_NUM] = {};
   };
   struct FdipState {
@@ -74,15 +75,15 @@ private:
     pc_t q[kFdipQ]{};
     int qh = 0, qn = 0;
     bool probe_v = false, probe_retry = false, probe_cancel = false;
-    uint32_t probe_pa = 0;
+    uint64_t probe_pa = 0;
     uint32_t probe_idx = 0;
     // 1-cycle peek translation stage (icache_fdip.sv pk_v_q/pk_pa_q/pk_idx_q)
     bool pk_v = false;
-    uint32_t pk_pa = 0;
+    uint64_t pk_pa = 0;
     uint32_t pk_idx = 0;
     // 1-cycle tag-array pre-filter stage (icache_fdip.sv pk_chk_v_q/pk_chk_pa_q/pk_chk_idx_q)
     bool pk_chk_v = false;
-    uint32_t pk_chk_pa = 0;
+    uint64_t pk_chk_pa = 0;
     uint32_t pk_chk_idx = 0;
     bool fb_v = false;
     uint32_t fb_idx = 0, fb_ptag = 0;
@@ -100,10 +101,10 @@ private:
   bool fdip_pair_miss_en_q_ = false;
   pc_t fdip_pair_miss_va_q_ = 0;
   bool fdip_dc_req_v_ = false;
-  uint32_t fdip_dc_req_addr_ = 0;
+  uint64_t fdip_dc_req_addr_ = 0;
   // 1-cycle registered icache -> mem_route DCache probe channel (icache.sv dc_req_v_q/dc_req_addr_q/dc_chan_busy_q)
   bool dc_req_v_q_ = false, dc_req_v_d_ = false;
-  uint32_t dc_req_addr_q_ = 0, dc_req_addr_d_ = 0;
+  uint64_t dc_req_addr_q_ = 0, dc_req_addr_d_ = 0;
   bool dc_chan_busy_q_ = false, dc_chan_busy_d_ = false;
   // 1-cycle boundary register on ITLB PTW response (icache_itlb.sv ptw_r_v_q/ptw_r_q)
   PtwWalkPortCombOut itlb_walk_resp_buf_{};

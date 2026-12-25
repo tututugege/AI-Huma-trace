@@ -27,7 +27,7 @@ struct PeripheralAxiState {
   bool write = false;
   bool req_accepted = false;
   bool resp_valid = false;
-  uint32_t addr = 0;
+  uint64_t addr = 0;
   uint32_t wdata = 0;
   uint8_t func3 = 0;
   uint64_t rdata = 0;
