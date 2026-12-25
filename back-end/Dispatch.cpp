@@ -1,4 +1,5 @@
 #include "Dispatch.h"
+#include "Csr.h"
 #include "Rob.h"
 #include "BackPorts.h"
 #include "config.h"
@@ -15,6 +16,29 @@ inline bool is_int_steer_inst(const Uop &inst) {
   return t == ADD || t == MUL || t == NOP || t == FENCE || t == ECALL ||
          t == MRET || t == SRET || t == SFENCE_VMA || t == FENCE_I ||
          t == EBREAK || t == WFI;
+}
+// Lossless 1-to-1 inverse of RVC expansion for the only valid RVC instructions that can trap illegal_inst
+// (c.fld / c.fsd / c.fldsp / c.fsdsp when mstatus.FS == 0): rs1 == x2 distinguishes SP-relative forms.
+inline uint32_t recompress_fp_rvc(uint32_t inst) {
+  const uint32_t opc = inst & 0x7fu;
+  const uint32_t rs1 = (inst >> 15) & 0x1fu;
+  if (opc == 0x07u) {  // fld -> c.fldsp (rs1==x2) or c.fld (rs1 in x8..x15)
+    if (rs1 == 2u) {
+      return (1u << 13) | (((inst >> 25) & 1u) << 12) | (((inst >> 7) & 0x1fu) << 7) |
+             (((inst >> 23) & 3u) << 5) | (((inst >> 26) & 7u) << 2) | 2u;
+    }
+    return (1u << 13) | (((inst >> 23) & 7u) << 10) | (((inst >> 15) & 7u) << 7) |
+           (((inst >> 26) & 3u) << 5) | (((inst >> 7) & 7u) << 2) | 0u;
+  }
+  if (opc == 0x27u) {  // fsd -> c.fsdsp (rs1==x2) or c.fsd (rs1 in x8..x15)
+    if (rs1 == 2u) {
+      return (5u << 13) | (((inst >> 25) & 1u) << 12) | (((inst >> 10) & 3u) << 10) |
+             (((inst >> 26) & 7u) << 7) | (((inst >> 20) & 0x1fu) << 2) | 2u;
+    }
+    return (5u << 13) | (((inst >> 25) & 1u) << 12) | (((inst >> 10) & 3u) << 10) |
+           (((inst >> 15) & 7u) << 7) | (((inst >> 26) & 3u) << 5) | (((inst >> 20) & 7u) << 2) | 0u;
+  }
+  return inst;
 }
 }  // namespace
 
@@ -330,10 +354,27 @@ void Dispatch::seq() {
     d.disbuf_head = (d.disbuf_head + fired_cnt) & (DISBUF_SIZE - 1);
     int rem = d.disbuf_cnt - fired_cnt;
     if (out.dis2ren.ready) {
+      const bool fs_off = (((csr_state().status.mstatus >> 13) & 3u) == 0);
       for (int i = 0; i < DECODE_WIDTH; i++) {
         if (in.ren2dis->valid[i]) {
           Assert(rem < DISBUF_SIZE && "DisBuf: overflow on enqueue");
-          d.disbuf[d.disbuf_tail] = in.ren2dis->uop[i];
+          Uop u = in.ren2dis->uop[i];
+          const InstType t0 = decode_inst_type(u->type);
+          // When mstatus.FS == 0, FP loads/stores trap illegal_inst BEFORE DTLB/MMIO/misalign (zero LSU allocation).
+          if (fs_off && ((t0 == LOAD && u->dest_fp) || (t0 == STORE && u->src2_fp))) {
+            UopS &us = uop_pool[u.id];
+            us.type = NOP;
+            us.src1_en = us.src2_en = 0;
+            us.dest_fp = us.src2_fp = 0;
+            us.tma.mem_commit_is_load = false;
+            us.tma.mem_commit_is_store = false;
+            u.dest_en = 0;
+            u.illegal_inst = 1;
+            if (us.is_rvc) {
+              u.diag_val = recompress_fp_rvc(static_cast<uint32_t>(u.diag_val));
+            }
+          }
+          d.disbuf[d.disbuf_tail] = u;
           d.disbuf_tail = (d.disbuf_tail + 1) & (DISBUF_SIZE - 1);
           rem++;
         }

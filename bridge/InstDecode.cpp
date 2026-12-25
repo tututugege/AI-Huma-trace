@@ -64,45 +64,78 @@ DecodedInst decode_inst(uint32_t inst) {
     r.imm = immJ(inst);
     break;
   case number_3_opcode_jalr:
+    if (f3 != 0) { set(false, false, false, NOP); r.illegal = true; break; }
     set(true, true, false, JALR);
     r.src1_is_pc = true;
     r.f3 = 0;
     r.imm = immI(inst);
     break;
   case number_4_opcode_beq:  // beq, bne, blt, bge, bltu, bgeu
+    if (f3 == 2 || f3 == 3) { set(false, false, false, NOP); r.illegal = true; break; }
     set(false, true, true, BR);
     r.imm = immB(inst);
     break;
-  case number_5_opcode_lb:  // lb, lh, lw, lbu, lhu
+  case number_5_opcode_lb:  // lb, lh, lw, ld, lbu, lhu, lwu
+    if (f3 == 7) { set(false, false, false, NOP); r.illegal = true; break; }
     set(true, true, false, LOAD);
     r.imm = immI(inst);
     break;
-  case number_6_opcode_sb:  // sb, sh, sw
+  case number_6_opcode_sb:  // sb, sh, sw, sd
+    if (f3 > 3) { set(false, false, false, NOP); r.illegal = true; break; }
     set(false, true, true, STORE);
     r.imm = immS(inst);
     break;
-  case number_7_opcode_addi:  // register-immediate ALU ops, including the Zbb/Zbs immediate forms
+  case number_7_opcode_addi: {  // register-immediate ALU ops, including the Zbb/Zbs immediate forms
+    const uint32_t f7s = f7 & ~1u;
+    const bool opimm_ok =
+      (f3 == 0 || f3 == 2 || f3 == 3 || f3 == 4 || f3 == 6 || f3 == 7) ||
+      (f3 == 1 && (f7s == 0x00 || f7s == 0x14 || f7s == 0x24 || f7s == 0x34 ||
+                   (f7 == 0x30 && (rb == 0 || rb == 1 || rb == 2 || rb == 4 || rb == 5)))) ||
+      (f3 == 5 && (f7s == 0x00 || f7s == 0x20 || f7s == 0x30 || f7s == 0x24 ||
+                   (f7 == 0x35 && rb == 24) || (f7 == 0x14 && rb == 7)));
+    if (!opimm_ok) { set(false, false, false, NOP); r.illegal = true; break; }
     set(true, true, false, ADD);
     r.imm = immI(inst);
     break;
-  case number_8_opcode_add: {  // register-register ALU ops (Zba/Zbb/Zbs); funct7 == 1 is M: mul/div; Zbc clmul* -> MUL
+  }
+  case number_8_opcode_add: {  // register-register ALU ops (Zba/Zbb/Zbs/Zbkb/Zicond); funct7 == 1 is M; Zbc clmul* -> MUL
+    const bool is_m = (f7 == 1);
     const bool is_clmul = (f7 == 0x05) && (f3 >= 1 && f3 <= 3);
-    set(true, true, true, (f7 == 1) ? ((f3 & 0b100) ? DIV : MUL) : (is_clmul ? MUL : ADD));
+    const bool alu_ok =
+      (f7 == 0x00) ||
+      (f7 == 0x20 && (f3 == 0 || (f3 & 4) != 0)) ||
+      (f7 == 0x10 && (f3 == 2 || f3 == 4 || f3 == 6)) ||
+      (f7 == 0x05 && (f3 & 4) != 0) ||
+      (f7 == 0x04 && (f3 == 4 || f3 == 7)) ||
+      (f7 == 0x07 && (f3 == 5 || f3 == 7)) ||
+      (f7 == 0x30 && (f3 == 1 || f3 == 5)) ||
+      (f7 == 0x14 && f3 == 1) ||
+      (f7 == 0x24 && (f3 == 1 || f3 == 5)) ||
+      (f7 == 0x34 && f3 == 1);
+    if (!is_m && !is_clmul && !alu_ok) { set(false, false, false, NOP); r.illegal = true; break; }
+    set(true, true, true, is_m ? ((f3 & 0b100) ? DIV : MUL) : (is_clmul ? MUL : ADD));
     r.src2_is_imm = false;
     break;
   }
-  case 0b0011011:  // OP-IMM-32: addiw, slliw, srliw, sraiw, slli.uw, clzw, ctzw, cpopw, roriw (rv64)
+  case 0b0011011: {  // OP-IMM-32: addiw, slliw, srliw, sraiw, slli.uw, clzw, ctzw, cpopw, roriw (rv64)
+    const uint32_t f7s = f7 & ~1u;
+    const bool opimm32_ok =
+      (f3 == 0) ||
+      (f3 == 1 && (f7 == 0x00 || f7s == 0x04 || (f7 == 0x30 && rb <= 2))) ||
+      (f3 == 5 && (f7 == 0x00 || f7 == 0x20 || f7 == 0x30));
+    if (!opimm32_ok) { set(false, false, false, NOP); r.illegal = true; break; }
     set(true, true, false, ADD);
     r.imm = immI(inst);
     r.is_word = true;
     break;
-  case 0b0111011: {  // OP-32: addw, subw, sllw, srlw, sraw, add.uw, shNadd.uw, rolw, rorw, zext.h; funct7 == 1 is mulw/divw/divuw/remw/remuw
+  }
+  case 0b0111011: {  // OP-32: addw, subw, sllw, srlw, sraw, add.uw, shNadd.uw, rolw, rorw, packw (zext.h); funct7 == 1 is M
     const bool m_mul = (f7 == 1) && (f3 == 0);
     const bool m_div = (f7 == 1) && ((f3 & 0b100) != 0);
     const bool alu_ok =
       (f7 == 0x00 && (f3 == 0 || f3 == 1 || f3 == 5)) ||
       (f7 == 0x20 && (f3 == 0 || f3 == 5)) ||
-      (f7 == 0x04 && (f3 == 0 || (f3 == 4 && r.rs2 == 0))) ||
+      (f7 == 0x04 && (f3 == 0 || f3 == 4)) ||
       (f7 == 0x10 && (f3 == 2 || f3 == 4 || f3 == 6)) ||
       (f7 == 0x30 && (f3 == 1 || f3 == 5));
     if (!m_mul && !m_div && !alu_ok) { set(false, false, false, NOP); r.illegal = true; break; }
@@ -111,7 +144,8 @@ DecodedInst decode_inst(uint32_t inst) {
     r.is_word = true;
     break;
   }
-  case number_9_opcode_fence:  // funct3 001 is fence.i
+  case number_9_opcode_fence:  // funct3 000 = fence, 001 = fence.i, rest reserved
+    if (f3 != 0b000 && f3 != 0b001) { set(false, false, false, NOP); r.illegal = true; break; }
     set(false, false, false, f3 == 0b001 ? FENCE_I : FENCE);
     break;
   case number_10_opcode_ecall: {  // csrr*, ecall, ebreak, mret, sret, wfi, sfence.vma
@@ -130,14 +164,20 @@ DecodedInst decode_inst(uint32_t inst) {
     else if (inst == INST_WFI) set(false, false, false, WFI);
     else if (inst == INST_SRET) set(false, false, false, SRET);
     else if (f7 == 0b0001001 && f3 == 0 && rd == 0) set(false, true, true, SFENCE_VMA);
-    else set(false, false, false, NOP);
+    else { set(false, false, false, NOP); r.illegal = true; }
     break;
   }
-  case number_11_opcode_lrw:  // atomics; LR has no second source
-    set(true, true, (f7 >> 2) != AmoOp::LR, AMO);
+  case number_11_opcode_lrw: {  // atomics: funct3 in {2,3}, valid amo_op, LR requires rs2 == 0
+    const uint32_t amo_op = f7 >> 2;
+    const bool amo_ok = (f3 == 2 || f3 == 3) &&
+      ((amo_op & 3u) == 0u || amo_op == AmoOp::SWAP || amo_op == AmoOp::SC ||
+       (amo_op == AmoOp::LR && rb == 0));
+    if (!amo_ok) { set(false, false, false, NOP); r.illegal = true; break; }
+    set(true, true, amo_op != AmoOp::LR, AMO);
     r.imm = 0;
     r.is_atomic = true;
     break;
+  }
   // F/D (rv64): the function model decides what traps (reserved rounding modes, mstatus.FS = Off): an executed FP instruction whose fact
   // says "trapped with illegal instruction" becomes the exception in Fu::compute.  Statically reserved encodings trap here.
   case 0x07:  // flw / fld
@@ -194,15 +234,15 @@ DecodedInst decode_inst(uint32_t inst) {
   }
 
 
-  // the function model's view (the trace bridge's undo log and memory facts)
+  // the function model's view (the trace bridge's undo log and memory facts; decode-illegal ops touch neither regs nor mem)
   const uint32_t f5 = inst >> 27;
-  r.writes_fpr = opcode == 0x07 || opcode == 0x43 || opcode == 0x47 || opcode == 0x4b || opcode == 0x4f ||
-                 (opcode == 0x53 && f5 != 0x14 && f5 != 0x18 && f5 != 0x1c);
-  r.touches_fcsr = opcode == 0x53 || opcode == 0x43 || opcode == 0x47 || opcode == 0x4b || opcode == 0x4f || opcode == 0x73;
-  r.writes_xreg = opcode != 0x63 && opcode != 0x23 && opcode != 0x27 && opcode != 0x0f && !r.writes_fpr;
-  const bool is_amo = opcode == 0x2f;
+  r.writes_fpr = !r.illegal && (opcode == 0x07 || opcode == 0x43 || opcode == 0x47 || opcode == 0x4b || opcode == 0x4f ||
+                 (opcode == 0x53 && f5 != 0x14 && f5 != 0x18 && f5 != 0x1c));
+  r.touches_fcsr = !r.illegal && (opcode == 0x53 || opcode == 0x43 || opcode == 0x47 || opcode == 0x4b || opcode == 0x4f || opcode == 0x73);
+  r.writes_xreg = !r.illegal && opcode != 0x63 && opcode != 0x23 && opcode != 0x27 && opcode != 0x0f && !r.writes_fpr;
+  const bool is_amo = !r.illegal && opcode == 0x2f;
   r.is_lr = is_amo && BITS(inst, 31, 27) == 2;
-  r.mem_load = opcode == 0x03 || opcode == 0x07 || r.is_lr;
-  r.mem_store = !r.mem_load && (opcode == 0x23 || opcode == 0x27 || is_amo);
+  r.mem_load = !r.illegal && (opcode == 0x03 || opcode == 0x07 || r.is_lr);
+  r.mem_store = !r.illegal && !r.mem_load && (opcode == 0x23 || opcode == 0x27 || is_amo);
   return r;
 }

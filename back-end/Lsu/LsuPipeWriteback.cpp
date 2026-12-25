@@ -394,14 +394,16 @@ void RealLsu::lp_emit_load_wb(int port, int idx, bool from_l3, bool spec_woken, 
   wb.id = l.id;
   wb.op = UOP_LOAD;
   wb.diag_val = l.vaddr;
-  wb.result = l.pf ? l.vaddr : l.result;
+  const bool fault = l.pf || l.ma;
+  wb.result = fault ? l.vaddr : l.result;
   wb.page_fault_load = l.pf;
+  wb.misalign_load = l.ma;
   wb.illegal_inst = l.illegal;
-  wb.dest_en = !l.pf && l.uop().dest_preg != 0;  // loads to x0 still complete without a destination
+  wb.dest_en = !fault && l.uop().dest_preg != 0;  // loads to x0 still complete without a destination
   wb.is_mmio = l.mmio;
-  const bool ms_spec = l.spec && !l.pf && !l.mmio && !l.lrsc;
+  const bool ms_spec = l.spec && !fault && !l.mmio && !l.lrsc;
   bool early = spec_woken;
-  if (!early && !l.pf && l.uop().dest_preg != 0 && !in.rob_bcast->flush &&
+  if (!early && !fault && l.uop().dest_preg != 0 && !in.rob_bcast->flush &&
       !(in.dec_bcast->mispred && is_younger_rob(l.uop().rob_idx, l.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {  // a2 + WBP V2: wake at write-back request
     const int wk_ch = from_l3 ? (LD + port) : (3 * LD + wbp_slot);
     out.lsu_awake.wake[wk_ch].valid = true;
@@ -411,7 +413,7 @@ void RealLsu::lp_emit_load_wb(int port, int idx, bool from_l3, bool spec_woken, 
   wb.early_woken = early;
   out.lsu2exe.wb_req[port].valid = true;
   out.lsu2exe.wb_req[port].uop = wb;
-  if (l.lrsc && !l.pf) {
+  if (l.lrsc && !fault) {
     LrScUnit &r = nxt.lrsc_unit;
     r.reserve_valid = true;
     r.reserve_addr = l.paddr;
@@ -438,7 +440,7 @@ void RealLsu::lsu2exe() {
       const uint32_t r = stq_rank(j, pcur.stq_head);
       if (r >= pcur.stq_count) continue;
       const PStq &s = pq_.stq.q(j);
-      if (s.rob_idx != sc.rob_idx || s.rob_flag != sc.rob_flag || !s.pa_v || s.suppress || s.pf) continue;
+      if (s.rob_idx != sc.rob_idx || s.rob_flag != sc.rob_flag || !s.pa_v || s.suppress || s.pf || s.ma) continue;
       sc_v[k] = true;
       sc_rank[k] = r;
     }
@@ -518,10 +520,12 @@ void RealLsu::lsu2exe() {
     wb.id = s.id;
     wb.op = UOP_LOAD;
     wb.diag_val = s.vaddr;
+    const bool fault = s.pf || s.ma;
     wb.page_fault_store = s.pf;
+    wb.misalign_store = s.ma;
     wb.dest_en = false;
     wb.is_mmio = s.mmio;
-    if (s.pf) {
+    if (fault) {
       wb.result = s.vaddr;
     } else {
       const bool pass = cur.lrsc_unit.reserve_valid && cur.lrsc_unit.reserve_addr == s.paddr;
@@ -561,6 +565,7 @@ void RealLsu::lsu2exe() {
     wb.op = UOP_STA;
     wb.diag_val = s.vaddr;
     wb.page_fault_store = s.pf;
+    wb.misalign_store = s.ma;
     wb.dest_en = false;
     wb.is_mmio = s.mmio;
     wb.result = s.vaddr;
@@ -588,7 +593,7 @@ void RealLsu::lsu2exe() {
         first_unk = pcur.stq_count;
         for (uint32_t k = 0; k < pcur.stq_count; k++) {
           const PStq &s = pq_.stq.q((pcur.stq_head + k) % STQ_SIZE);
-          if (!s.pa_v && !s.pf && !s.suppress) {
+          if (!s.pa_v && !s.pf && !s.ma && !s.suppress) {
             first_unk = k;
             break;
           }
@@ -655,7 +660,7 @@ void RealLsu::ms_load_written_back(int idx, bool defer) {
   const PLdq &l = pq_.ldq.d(idx);
   const MsLdq &ml = ms_ldq_[idx];
   const auto dst = l.uop().dest_preg;
-  if (l.pf || l.mmio || l.lrsc) {
+  if (l.pf || l.ma || l.mmio || l.lrsc) {
     if (dst != 0) msd::clear_one(dst);
     return;
   }

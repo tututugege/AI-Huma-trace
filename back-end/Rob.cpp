@@ -22,6 +22,7 @@ namespace {
 inline bool rob_is_store(const Uop &u) { return u->tma.mem_commit_is_store; }
 inline bool rob_is_load(const Uop &u) { return u->tma.mem_commit_is_load; }
 inline bool rob_is_page_fault(const Uop &u) { return u.page_fault_inst || u.page_fault_load || u.page_fault_store; }
+inline bool rob_is_mem_fault(const Uop &u) { return rob_is_page_fault(u) || u.misalign_load || u.misalign_store; }
 // RISC-V semihosting marker: slli x0,x0,0x1f ; ebreak ; srai x0,x0,7. OpenSBI's generic platform probes it and expects a breakpoint
 // trap into M mode; every other ebreak still ends the simulation (the bare-metal tests' exit). Same rule as the function model.
 inline bool is_semihost_marker(xlen_t pc) {
@@ -29,7 +30,7 @@ inline bool is_semihost_marker(xlen_t pc) {
 }
 inline bool rob_is_complete(const Uop &u) { return u.cplt_mask == u->expect_mask; }
 inline InstType rob_type(const Uop &u) { return decode_inst_type(u->type); }
-inline bool rob_is_exception(const Uop &u) { return rob_is_page_fault(u) || u.illegal_inst || rob_type(u) == ECALL; }
+inline bool rob_is_exception(const Uop &u) { return rob_is_mem_fault(u) || u.illegal_inst || rob_type(u) == ECALL; }
 // D01/D02/D05/D07: ROB-head commit-time privilege/RO/TVM/TSR check against committed CSR status (mirrors RTL rob_pkg::rob_is_priv_illegal).
 inline bool rob_is_priv_illegal(const Uop &u, uint8_t priv, xlen_t mstatus) {
   const InstType t = rob_type(u);
@@ -66,7 +67,7 @@ inline bool rob_is_flush_inst(const Uop &u) {
 #define ROBTR_ON() trace_win::robtr_ok(ctx->perf.cycle)
 // A completed load's address must be naturally aligned (only checked when the load did not fault).
 inline void check_load_alignment(const Uop &u, const char *msg) {
-  if (!rob_is_load(u) || !rob_is_complete(u) || rob_is_page_fault(u)) return;
+  if (!rob_is_load(u) || !rob_is_complete(u) || rob_is_exception(u)) return;
   const uint32_t mask = (u->func3 & 3u) == 0 ? 0u : (u->func3 & 3u) == 1 ? 1u : 3u;
   Assert((u.diag_val & mask) == 0 && msg);
 }
@@ -147,7 +148,7 @@ void Rob::commit() {
   bc.flush = bc.exception = bc.mret = bc.sret = bc.ecall = bc.breakpoint = bc.fence = bc.fence_i = false;
   bc.interrupt = false;
   bc.flush_self = false;
-  bc.page_fault_inst = bc.page_fault_load = bc.page_fault_store = bc.illegal_inst = false;
+  bc.page_fault_inst = bc.page_fault_load = bc.page_fault_store = bc.misalign_load = bc.misalign_store = bc.illegal_inst = false;
   out.rob2csr.commit = false;
   out.rob2csr.interrupt_resp = false;
   // BPU commit credits: the control-flow instructions of the prefix may not exceed the free BPU update-queue entries and the
@@ -248,10 +249,12 @@ void Rob::single_actions(const Uop &u, bool priv_illegal) {
     } else if (t == ECALL) { bc.ecall = true; bc.pc = pc; }
     else if (t == MRET && !priv_illegal) bc.mret = true;
     else if (t == SRET && !priv_illegal) bc.sret = true;
-    else if (u.page_fault_store) { bc.page_fault_store = true; bc.trap_val = u.diag_val; }
-    else if (u.page_fault_load) { bc.page_fault_load = true; bc.trap_val = u.diag_val; }
     else if (u.page_fault_inst) { bc.page_fault_inst = true; bc.trap_val = pc + (u.pf_inst_hi ? 2u : 0u); }
     else if (u.illegal_inst || priv_illegal) { bc.illegal_inst = true; bc.trap_val = u.diag_val; }
+    else if (u.misalign_store) { bc.misalign_store = true; bc.trap_val = u.diag_val; }
+    else if (u.misalign_load) { bc.misalign_load = true; bc.trap_val = u.diag_val; }
+    else if (u.page_fault_store) { bc.page_fault_store = true; bc.trap_val = u.diag_val; }
+    else if (u.page_fault_load) { bc.page_fault_load = true; bc.trap_val = u.diag_val; }
     else if (t == EBREAK && is_semihost_marker(pc)) { bc.breakpoint = true; bc.trap_val = pc; }  // breakpoint exception, cause 3, tval = pc
     else if (t == EBREAK) ctx->exit_reason = ExitReason::EBREAK;
     else if (wfi) { /* retires without leaving the simulator */ }
@@ -291,9 +294,13 @@ void Rob::complete() {
     Assert((u.cplt_mask & ~u->expect_mask) == 0 && "ROB: completion bit outside expected mask");
     Assert(rob_cplt_popcount(u.cplt_mask) <= rob_cplt_popcount(u->expect_mask) && "ROB: completion overflow");
 
-    const bool fault = rob_is_page_fault(wb);
+    const bool fault = rob_is_mem_fault(wb);
     const bool load_port = i >= ROB_WB_LD_BASE && i < ROB_WB_LD_BASE + LSU_LDU_COUNT;
     const bool sta_port = i >= ROB_WB_STA_BASE && i < ROB_WB_STA_BASE + LSU_STA_COUNT;
+    if (load_port && (wb.page_fault_load || wb.misalign_load)) {
+      // Faulting AMO RMW load never wakes dest_preg, so its dependent STD (G2) cannot issue; mark G2 complete.
+      u.cplt_mask |= (ROB_CPLT_G2 & u->expect_mask);
+    }
     if (load_port || sta_port) {
       u.diag_val = wb.diag_val;  // resolved address, used by commit-time checks
       if (fault) {
@@ -301,7 +308,12 @@ void Rob::complete() {
         u.page_fault_load |= wb.page_fault_load;
         u.page_fault_store |= wb.page_fault_store;
         u.page_fault_inst |= wb.page_fault_inst;
-        if (sta_port && u.page_fault_store) u.page_fault_load = false;
+        u.misalign_load |= wb.misalign_load;
+        u.misalign_store |= wb.misalign_store;
+        if (sta_port && (u.page_fault_store || u.misalign_store)) {
+          u.page_fault_load = false;
+          u.misalign_load = false;
+        }
       }
     }
     // an instruction can write back several uops (STA/STD): these flags only accumulate

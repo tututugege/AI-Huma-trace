@@ -466,11 +466,12 @@ void InstPort::comb_write() {
     entry.page_fault_inst[i] = gpf[i];
     entry.inst_valid[i] = gv[i];
     if (gv[i]) {
-      if constexpr (kRvc) {   // the window at this slot is a 16-bit instruction when its low bits are not 11: expand it (an illegal encoding becomes 0)
+      if constexpr (kRvc) {   // the window at this slot is a 16-bit instruction when its low bits are not 11: expand it (an illegal encoding keeps its original 16-bit bits for mtval/stval)
         if ((grp[i] & 3u) != 3u) {
           uint32_t ex = 0;
+          const uint16_t h16 = static_cast<uint16_t>(grp[i] & 0xffffu);
           entry.is_rvc[i] = true;
-          grp[i] = rvc::expand(grp[i] & 0xffffu, ex) ? ex : 0u;
+          grp[i] = rvc::expand(h16, ex) ? ex : uint32_t(h16);
           entry.instructions[i] = grp[i];
         }
       }

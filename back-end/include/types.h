@@ -144,6 +144,8 @@ struct Uop {
   uint32_t pf_inst_hi : 1 = 0;
   uint32_t page_fault_load : 1 = 0;
   uint32_t page_fault_store : 1 = 0;
+  uint32_t misalign_load : 1 = 0;
+  uint32_t misalign_store : 1 = 0;
   uint32_t illegal_inst : 1 = 0;
   uint32_t flush_pipe : 1 = 0;
   uint32_t flush_self : 1 = 0;  // LSU_RAWQ: memory-order violator refetches from its own pc without committing

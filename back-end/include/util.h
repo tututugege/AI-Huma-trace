@@ -152,6 +152,7 @@ inline bool cmp_inst_age(InstInfo inst1, InstInfo inst2) {
 
 inline bool is_exception(InstInfo uop) {
   return uop.page_fault_inst || uop.page_fault_load || uop.page_fault_store ||
+         uop.misalign_load || uop.misalign_store ||
          uop.illegal_inst || uop->type == ECALL;
 }
 

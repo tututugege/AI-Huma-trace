@@ -48,6 +48,12 @@ inline uint64_t stq_ring_mask(uint32_t head, uint32_t count) {
   return (lo << sh) | ((1ULL << wrap) - 1ULL);
 }
 inline uint32_t ld_width(uint32_t func3) { return get_mem_width(func3); }
+inline bool is_addr_misaligned(xlen_t va, uint32_t func3) {
+  const uint32_t sz = func3 & 3u;
+  return (sz == 1u && (va & 1u) != 0) ||
+         (sz == 2u && (va & 3u) != 0) ||
+         (sz == 3u && (va & 7u) != 0);
+}
 
 enum Rel { DISJOINT = 0, COVER = 1, PARTIAL = 2 };
 

@@ -110,12 +110,13 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
   const xlen_t mtvec = q.CSR_RegFile[csr_mtvec], stvec = q.CSR_RegFile[csr_stvec];
 
   const bool bp = rb.breakpoint, ecall = rb.ecall, pf_inst = rb.page_fault_inst, pf_load = rb.page_fault_load,
-             pf_store = rb.page_fault_store, illegal = rb.illegal_inst;
-  const bool pf = pf_inst || pf_load || pf_store;
+             pf_store = rb.page_fault_store, ma_load = rb.misalign_load, ma_store = rb.misalign_store,
+             illegal = rb.illegal_inst;
+  const bool pf = pf_inst || pf_load || pf_store || ma_load || ma_store;
   // D19: synchronous exceptions taken in M-mode are NEVER delegated to S-mode
   auto deleg = [&](int bit) { return q.privilege != RISCV_MODE_M && (((medeleg >> bit) & 1) != 0); };
   const bool d_uecall = deleg(8), d_secall = deleg(9), d_pf_inst = deleg(12), d_pf_load = deleg(13),
-             d_pf_store = deleg(15), d_illegal = deleg(2), d_bp = deleg(3);
+             d_pf_store = deleg(15), d_ma_load = deleg(4), d_ma_store = deleg(6), d_illegal = deleg(2), d_bp = deleg(3);
 
   const IrqState irq = eval_interrupts(mstatus, q.CSR_RegFile[csr_mie], eff_mip(q), q.CSR_RegFile[csr_mideleg], q.privilege);
   const bool resp = in.rob2csr->interrupt_resp;
@@ -123,9 +124,11 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
 
   const bool u_ecall = ecall && q.privilege == 0, s_ecall = ecall && q.privilege == 1, m_ecall = ecall && q.privilege == 3;
   const bool m_trap = m_irq || (u_ecall && !d_uecall) || (s_ecall && !d_secall) || m_ecall ||
-                      (pf_inst && !d_pf_inst) || (pf_load && !d_pf_load) || (pf_store && !d_pf_store) ||
+                      (pf_inst && !d_pf_inst) || (ma_load && !d_ma_load) || (ma_store && !d_ma_store) ||
+                      (pf_load && !d_pf_load) || (pf_store && !d_pf_store) ||
                       (illegal && !d_illegal) || (bp && !d_bp);
   const bool s_trap = s_irq || (u_ecall && d_uecall) || (s_ecall && d_secall) || (pf_inst && d_pf_inst) ||
+                      (ma_load && d_ma_load) || (ma_store && d_ma_store) ||
                       (pf_load && d_pf_load) || (pf_store && d_pf_store) || (illegal && d_illegal) || (bp && d_bp);
 
   // D15: Vectored mode interrupts jump to (tvec & ~3) + 4 * cause; non-vectored / sync traps jump to (tvec & ~3).
@@ -151,6 +154,8 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
              : (u_ecall && !d_uecall) ? 8
              : (s_ecall && !d_secall) ? 9
              : (pf_inst && !d_pf_inst) ? 12
+             : (ma_load && !d_ma_load) ? 4
+             : (ma_store && !d_ma_store) ? 6
              : (pf_load && !d_pf_load) ? 13
              : (pf_store && !d_pf_store) ? 15
              : (bp && !d_bp) ? 3
@@ -178,6 +183,8 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
              : (s_ecall && d_secall) ? 9
              : (u_ecall && d_uecall) ? 8
              : (pf_inst && d_pf_inst) ? 12
+             : (ma_load && d_ma_load) ? 4
+             : (ma_store && d_ma_store) ? 6
              : (pf_load && d_pf_load) ? 13
              : (pf_store && d_pf_store) ? 15
              : (bp && d_bp) ? 3

@@ -76,6 +76,7 @@ struct PLdq {
   wire<32> paddr = 0;
   wire<1> mmio = 0;
   wire<1> pf = 0;
+  wire<1> ma = 0;             // load / LR address misaligned (cause 4), checked at AGU before DTLB
   wire<1> illegal = 0;        // F/D: the load is illegal (mstatus.FS = Off), reported through the write-back
   wire<1> lrsc = 0;           // LR (reservation is set at write-back)
   wire<1> miss = 0;           // saw a DCache miss (TMA statistics only)
@@ -114,7 +115,7 @@ struct PStq {
   wire<1> data_v = 0;
   wire<XLEN> data = 0;
   wire<3> func3 = 0;
-  wire<1> pf = 0, mmio = 0, lrsc = 0, sc_pass = 0, suppress = 0;
+  wire<1> pf = 0, ma = 0, mmio = 0, lrsc = 0, sc_pass = 0, suppress = 0;
   wire<1> trp = 0;            // STA DTLB retry pending
   wire<1> wbp = 0;            // STA completion (to the ROB) pending
   wire<1> wbd = 0;            // STA completion sent: store may commit

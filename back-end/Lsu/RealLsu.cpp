@@ -46,7 +46,7 @@ void RealLsu::comb_commit_store() {
     if (!in.rob_commit->commit_entry[i].valid || interrupt) continue;
     const auto &ce = in.rob_commit->commit_entry[i];
     const InstInfo &inst = ce.uop;
-    if (!inst->tma.mem_commit_is_store || inst.page_fault_store) continue;
+    if (!inst->tma.mem_commit_is_store || inst.page_fault_store || inst.misalign_store) continue;
     const StqEntry e = get_stq_entry(inst->stq_idx, inst->stq_flag);
     const bool suppressed = static_cast<bool>(e.suppress_write) && e.rob_idx == inst->rob_idx && e.rob_flag == inst->rob_flag;
     if (suppressed || !e.paddr_valid || !e.data_valid) continue;

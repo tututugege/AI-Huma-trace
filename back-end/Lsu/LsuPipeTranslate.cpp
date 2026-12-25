@@ -54,6 +54,7 @@ void RealLsu::exe2lsu() {
     e.pa_v = 0;
     e.paddr = 0;
     e.func3 = inst->func3;
+    e.ma = is_addr_misaligned(e.vaddr, e.func3) ? 1 : 0;
     e.dest_preg = inst->dest_preg;
     e.id = inst.id;
     e.lrsc = inst->is_atomic && ((inst->func7 >> 2) == AmoOp::SC);
@@ -99,6 +100,7 @@ void RealLsu::exe2lsu() {
     }
     e.pa_v = 0;
     e.paddr = 0;
+    e.ma = is_addr_misaligned(e.vaddr, inst->func3) ? 1 : 0;
     e.illegal = inst.illegal_inst;
     e.st = L_PIPE;
     e.snap_idx = inst->stq_idx;
@@ -204,7 +206,7 @@ void RealLsu::tlb_out() {
     }
   }
   for (int k = 0; k < LD; k++) {
-    if (!pw.l1[k].v || !pw.l1[k].need_tlb) continue;
+    if (!pw.l1[k].v || !pw.l1[k].need_tlb || pq_.ldq.d(pw.l1[k].ldq).ma) continue;
     tlb_req_[pw.l1[k].phys] = {true, pq_.ldq.d(pw.l1[k].ldq).vaddr, 1};
   }
 
@@ -219,7 +221,7 @@ void RealLsu::tlb_out() {
   if (take_srp) {  // STA replay register takes a free STA port
     const uint32_t j = pcur.srp.ldq;
     pnxt.srp.v = 0;
-    if (stq_rank(j, pnxt.stq_head) < pnxt.stq_count && pq_.stq.d(j).va_v && !pq_.stq.d(j).pa_v && !pq_.stq.d(j).pf) {
+    if (stq_rank(j, pnxt.stq_head) < pnxt.stq_count && pq_.stq.d(j).va_v && !pq_.stq.d(j).pa_v && !pq_.stq.d(j).pf && !pq_.stq.d(j).ma) {
       pw.s1[ns].v = true;
       pw.s1[ns].phys = sph;
       pw.s1[ns].replay = true;
@@ -228,7 +230,7 @@ void RealLsu::tlb_out() {
     }
   }
   for (int k = 0; k < STA; k++) {
-    if (!pw.s1[k].v) continue;
+    if (!pw.s1[k].v || pq_.stq.d(pw.s1[k].stq).ma) continue;
     tlb_req_[pw.s1[k].phys] = {true, pq_.stq.d(pw.s1[k].stq).vaddr, 2};
   }
   // EXP-048: a prefetch translation (PF_BERTI_WALK) on a load port nobody uses this cycle, while no walk is in flight; its
@@ -259,6 +261,13 @@ void RealLsu::tlb_in_ldq() {
   for (int k = 0; k < LD; k++) {
     PL1 &l = pw.l1[k];
     if (!l.v) continue;
+    if (pq_.ldq.d(l.ldq).ma) {  // misaligned load / LR: traps cause=4 before DTLB translation
+      PLdq &e = pq_.ldq.w(l.ldq);
+      e.result = e.vaddr;
+      nxt.lrsc_unit.reserve_valid = false;
+      l.tlb = 2;
+      continue;
+    }
     if (!l.need_tlb) {  // replay with a known physical address
       const PLdq &er = pq_.ldq.d(l.ldq);
       l.hit = true;
@@ -294,6 +303,12 @@ void RealLsu::tlb_in_stq() {
     PSta &s1 = pw.s1[k];
     if (!s1.v) continue;
     PStq &s = pq_.stq.w(s1.stq);
+    if (s.ma) {  // misaligned store / SC / AMO: traps cause=6 before DTLB translation
+      nxt.lrsc_unit.reserve_valid = false;
+      if (!s.wbp && !s.wbd) s.wbp = 1;
+      pw.ev_sta |= (stq_mask_t)1 << s1.stq;
+      continue;
+    }
     const TlbMmu::Resp &resp = tlb_resp_[s1.phys];
     if (!resp.valid || resp.result == TlbMmu::Result::RETRY) {
       s.trp = 1;  // retry through the STA replay register

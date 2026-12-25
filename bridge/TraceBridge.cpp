@@ -259,6 +259,7 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
 
   Blocked blk = Blocked::None;
   bool fp_mem_fs_off = false;   // an FP load / store with mstatus.FS = Off: it is not blocked, it traps in the function model (see below)
+  bool mem_misalign = false;    // a misaligned load / store / AMO: it is not blocked, it traps cause=4/6 in the function model before translation/RAM check
   // Virtual -> physical for the checks below (identity when translation is off). A page fault
   // is not "blocked": the core executes the access and raises the exception itself.
   uint32_t pc_pa = static_cast<uint32_t>(pc);
@@ -275,7 +276,7 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
       const uint16_t h0 = (pc_pa & 2u) ? static_cast<uint16_t>(w0 >> 16) : static_cast<uint16_t>(w0 & 0xffffu);
       if ((h0 & 3u) != 3u) {
         uint32_t ex = 0;
-        const uint32_t ram_inst = rvc::expand(h0, ex) ? ex : 0u;
+        const uint32_t ram_inst = rvc::expand(h0, ex) ? ex : uint32_t(h0);
         if (len != 2 || ram_inst != inst) stale_icache = true;
       } else if ((pc_pa & 0xfffu) <= 0xffcu) {
         uint32_t ram32 = w0;
@@ -297,8 +298,8 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
     // An FP load / store with mstatus.FS = Off is an illegal instruction before its address is looked at (the RTL flags it at completion, which stalls the
     // dispatch while it sits in the ROB window): it must reach the function model to trap, not be "blocked" for a misaligned / out-of-RAM address.
     { const uint32_t opc = inst & 0x7f; fp_mem_fs_off = (opc == 0x07 || opc == 0x27) && ((mstatus_before >> 13) & 3) == 0; }   // (csr index 7 = mstatus)
-    if (fp_mem_fs_off) { /* executed: traps */ }
-    else if ((sz == 2 && (a & 1)) || (sz == 4 && (a & 3)) || (sz == 8 && (a & 7))) blk = Blocked::MemMisalign;
+    mem_misalign = (sz == 2 && (a & 1)) || (sz == 4 && (a & 3)) || (sz == 8 && (a & 7));
+    if (fp_mem_fs_off || mem_misalign) { /* executed: traps cause=2 (FS==0) or cause=4/6 (misaligned) */ }
     else if (data_xlate_ok && !in_ram(data_pa, sz)) blk = Blocked::MemOutOfRam;
   }
   // StaleIcache on a plain integer ALU instruction (OP-IMM / OP / LUI / AUIPC / OP-IMM-32 / OP-32): the RTL executes the word it fetched (its speculative
@@ -370,9 +371,8 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
     return e->f;
   }
 
-  // (an FP store that traps because FS = Off writes nothing: nothing to undo, and its address may be anywhere - a wrong path with a stale base register -
-  // so the old word must not be read through the function model, which exits on an address that is not in RAM or MMIO)
-  if (e->f.is_store && data_xlate_ok && !fp_mem_fs_off) {
+  // (an FP store that traps because FS = Off or a misaligned store writes nothing: nothing to undo, and its address may be anywhere)
+  if (e->f.is_store && data_xlate_ok && !fp_mem_fs_off && !mem_misalign) {
     const uint32_t wa = data_pa & ~3u;
     e->has_undo = true;
     e->undo_addr = wa;

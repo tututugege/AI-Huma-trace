@@ -218,6 +218,8 @@ struct RobBroadcastIO {
   wire<1> page_fault_inst = {};
   wire<1> page_fault_load = {};
   wire<1> page_fault_store = {};
+  wire<1> misalign_load = {};
+  wire<1> misalign_store = {};
   wire<1> illegal_inst = {};
   wire<1> interrupt = {};
   wire<1> flush_self = {};  // LSU_RAWQ: head load violated RAW, flushes without committing and refetches from its own pc
