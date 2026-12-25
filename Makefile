@@ -209,17 +209,23 @@ $(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test: tests/vipt_ptw_dirty_evict_rac
 	@mkdir -p $(dir $@)
 	@$(CXX) $(CXXFLAGS) -UNDEBUG $(INCLUDES) $< $(VIPT_OBJS) $(BUILD_DIR)/./MemSubSystem/MemRouteBlock.o -o $@
 
+$(BUILD_DIR)/unit/perf_primitives_test: tests/perf_primitives_test.cpp include/simd_ops.h include/DirtyArray.h include/ZeroCopy.h
+	@mkdir -p $(dir $@)
+	@$(CXX) $(CXXFLAGS) -UNDEBUG -Iinclude $< -o $@
+
 check-comb:
 	@python3 scripts/comb/comb_graph.py --check
 
 check-env:
 	@python3 scripts/check_env_vars.py
 
-unit-test: $(BUILD_DIR)/unit/vipt_dirty_evict_race_test $(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test
+unit-test: $(BUILD_DIR)/unit/vipt_dirty_evict_race_test $(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test $(BUILD_DIR)/unit/perf_primitives_test
 	@echo "Running vipt_dirty_evict_race_test..."
 	@$(BUILD_DIR)/unit/vipt_dirty_evict_race_test
 	@echo "Running vipt_ptw_dirty_evict_race_test..."
 	@$(BUILD_DIR)/unit/vipt_ptw_dirty_evict_race_test
+	@echo "Running perf_primitives_test..."
+	@$(BUILD_DIR)/unit/perf_primitives_test
 
 check: check-comb check-env unit-test
 
