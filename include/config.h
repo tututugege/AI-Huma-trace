@@ -863,6 +863,10 @@ constexpr int BPU_AFTB_WRB_N = 8;       // 8-entry tag-only WRBypass CAM
 
 // ---- BPU Unified S3 Late-Override (Skew-TAGE + BackTAGE 4t + Compact SC + LoopPredHw) ----
 constexpr int BPU_HR_BITS = 1024;       // Unified circular GHR ring (ExTAGE L<=178, SC L<=40, BackTAGE L<=700)
+constexpr int BPU_EX_TAGE_SLOTS = 2;    // S1a Folded 2-Slot Skew-TAGE (logical 0..3 -> phys (k&1)^pb + tag[10]^(k>=2))
+constexpr int BPU_EX_TAGE_BANKS = 2;    // S1a 2-Bank per-way Write-Wins 1RW (1024x32b -> 24 x sm12_hssram_1024x32_wm)
+static_assert(BPU_EX_TAGE_SLOTS == 2 && BPU_EX_TAGE_BANKS == 2,
+              "S1a u_ah_ex_tage uses Folded 2-Slot + 2-Bank Write-Wins (24 x 1024x32_wm)");
 constexpr int BPU_BT_TN = 4;            // BackTAGE tagged tables (L={80,180,360,700})
 constexpr int BPU_BT_SETS = 512;        // BackTAGE sets/table (512 x 2w -> 8 x sm12_hsrf_512x72_wm)
 constexpr int BPU_BT_WAYS = 2;          // BackTAGE ways/table

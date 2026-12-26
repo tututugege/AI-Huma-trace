@@ -3,7 +3,7 @@
 // (u_ah_ex_tage; rtl/docs/modules/bpu.md), and the shared 1RW bank geometry.
 //   - u_ftb1: 4-bank 1RW Main FTB (2048x4 BTB-X); u_ah_ex_tage / u_aitt: multi-bank 1RW, zero T0 read (meta + WRBypass)
 //   - Way-1 skewed indexing (0 extra macros, 0 extra u_rec bits: idx1 is a pure bijection of (wk, train_idx[t]))
-//   - Per-way 1RW bank_busy arbitration (each 512x128b bank = 2 x 512x72_wm macros, 1 per way)
+//   - Per-way 1RW bank_busy arbitration (S1a: Folded 2-Slot + 2-Bank 1024x32b = 24 x 1024x32_wm macros, 1 per way/bank)
 //   - Unified single folded-history engine ex_fh[3][6] (lengths {5, 11, 22, 44, 89, 178}).
 #include "config.h"
 #include <algorithm>
@@ -125,20 +125,21 @@ struct TageWrBypass {
   }
 };
 
-// 6-table long-history skewed 2-way Block-TAGE for 2-Ahead prediction
+// 6-table long-history skewed 2-way Block-TAGE for 2-Ahead prediction (S1a: Folded 2-Slot + 2-Bank Write-Wins)
 struct ExBlockTage {
   static constexpr int SLOTS = 4;
+  static constexpr int PHYS_SLOTS = BPU_EX_TAGE_SLOTS;  // 2 physical folded slots (32b/row)
   static constexpr int MAXW = 2;
   int N = EX_TAGE_N;
   int W = 1;
   int S = EX_TAGE_N;
-  int nbanks = BPU_S2_TAGE_BANKS;
+  int nbanks = BPU_EX_TAGE_BANKS;
   uint8_t active_mask = 0x3fu;
   uint32_t mask = EX_TAGE_N - 1;
-  std::vector<uint8_t> base[SLOTS];
-  std::vector<uint16_t> tag[EX_TN][SLOTS][MAXW];
-  std::vector<uint8_t> cnt[EX_TN][SLOTS][MAXW];
-  std::vector<uint8_t> useful[EX_TN][SLOTS][MAXW];
+  std::vector<uint8_t> base[PHYS_SLOTS];
+  std::vector<uint16_t> tag[EX_TN][PHYS_SLOTS][MAXW];
+  std::vector<uint8_t> cnt[EX_TN][PHYS_SLOTS][MAXW];
+  std::vector<uint8_t> useful[EX_TN][PHYS_SLOTS][MAXW];
   uint8_t use_alt[16] = {};
   uint8_t lsfr = 8;
   uint32_t reset_cnt = 0;
@@ -155,7 +156,7 @@ struct ExBlockTage {
     uint8_t useful[EX_TN][MAXW] = {};
   };
   struct Raw {
-    RawSlot s[SLOTS];
+    RawSlot s[PHYS_SLOTS];
   };
   struct Pred {
     bool pred = false;
@@ -206,7 +207,7 @@ struct ExBlockTage {
     nbanks = banks;
     active_mask = amask;
     mask = static_cast<uint32_t>(S - 1);
-    for (int sl = 0; sl < SLOTS; sl++) {
+    for (int sl = 0; sl < PHYS_SLOTS; sl++) {
       base[sl].assign(EX_TAGE_BASE_N, 1);
       for (int t = 0; t < EX_TN; t++) {
         for (int w = 0; w < MAXW; w++) {
@@ -237,7 +238,7 @@ struct ExBlockTage {
         static_cast<uint8_t>(sup_mask0 | inact),
         static_cast<uint8_t>(sup_mask1 | inact),
     };
-    for (int sl = 0; sl < SLOTS; sl++) {
+    for (int sl = 0; sl < PHYS_SLOTS; sl++) {
       r.s[sl].base_cnt = base[sl][ix.base_idx];
       r.s[sl].sup_mask_w[0] = eff_w[0];
       r.s[sl].sup_mask_w[1] = eff_w[1];
@@ -302,26 +303,31 @@ struct ExBlockTage {
   // Used only by FastWarm
   void update_slot(const ExTageIdx &ix, int sl, bool real_dir, Pred *pred_out = nullptr, int base_override = -1) {
     if (sl < 0 || sl >= SLOTS) return;
+    const int phys_sl = sl & (PHYS_SLOTS - 1);
+    ExTageIdx fix = ix;
+    if (sl >= PHYS_SLOTS) {
+      for (int t = 0; t < EX_TN; t++) fix.tag[t] ^= 0x400u;
+    }
     Pred p;
     RawSlot r;
     const uint8_t inact = static_cast<uint8_t>(~active_mask & 0x3fu);
     r.sup_mask_w[0] = inact;
     r.sup_mask_w[1] = inact;
-    r.base_cnt = base[sl][ix.base_idx];
+    r.base_cnt = base[phys_sl][fix.base_idx];
     for (int t = 0; t < EX_TN; t++) {
       for (int w = 0; w < W; w++) {
-        const uint32_t ti = ix.idx_of(t, w) & mask;
-        r.tag[t][w] = tag[t][sl][w][ti];
-        r.cnt[t][w] = cnt[t][sl][w][ti];
-        r.useful[t][w] = useful[t][sl][w][ti];
+        const uint32_t ti = fix.idx_of(t, w) & mask;
+        r.tag[t][w] = tag[t][phys_sl][w][ti];
+        r.cnt[t][w] = cnt[t][phys_sl][w][ti];
+        r.useful[t][w] = useful[t][phys_sl][w][ti];
       }
     }
     SlotMeta m;
-    select_slot(ix, r, p, &m, base_override);
+    select_slot(fix, r, p, &m, base_override);
     if (pred_out) *pred_out = p;
     WritePlan wp;
     Pred p_tmp;
-    compute_plan_from_meta(ix, sl, real_dir, true, m, wp, p_tmp, base_override);
+    compute_plan_from_meta(fix, phys_sl, real_dir, true, m, wp, p_tmp, base_override);
     apply_plan(wp);
   }
 
@@ -335,7 +341,7 @@ struct ExBlockTage {
                               int base_override = -1, bool allow_alloc = true) const {
     wp = WritePlan{};
     p_out = Pred{};
-    if (sl < 0 || sl >= SLOTS) return;
+    if (sl < 0 || sl >= PHYS_SLOTS) return;
     wp.valid = true;
     wp.sl = sl;
     wp.w = ix.w;

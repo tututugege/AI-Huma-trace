@@ -11,8 +11,7 @@ void BpuFtb::reset() {
   aftb_.init();
   far_hi_.init();
   constexpr int ah_w = 2;
-  constexpr int ah_s = EX_TAGE_N / ah_w;
-  constexpr int ah_b = (ah_s >= 4096) ? 8 : (ah_s >= 2048 ? 4 : 2);
+  constexpr int ah_b = BPU_EX_TAGE_BANKS;
   ah_ex_tage_.init(EX_TAGE_N, ah_b, 0x3fu, ah_w);
   aitt_.init();
   back_tage_.init();
@@ -91,13 +90,16 @@ void BpuFtb::ahead_dir_itt_select(pc_t cur_base, const uint16_t cur_ex_fh[EX_FH_
   if (meta_out) meta_out->path_bit = path_bit;
   const uint8_t ua = ah_ex_tage_.use_alt[(ex_ix.w >> 2) & 15u];
   for (int k = 0; k < FTB_SLOTS; k++) {
-    const ExBlockTage::RawSlot &r = ah.raw.ex_tage_raw.s[k ^ unsigned(path_bit)];
+    const int phys_sl = (k & (ExBlockTage::PHYS_SLOTS - 1)) ^ int(path_bit);
+    const uint16_t tag_xor = (k >= ExBlockTage::PHYS_SLOTS) ? 0x400u : 0u;
+    const ExBlockTage::RawSlot &r = ah.raw.ex_tage_raw.s[phys_sl];
     int pcpn = EX_TN, altpcpn = EX_TN;
     int prov_w = 0, alt_w = 0;
     for (int t = 0; t < EX_TN; t++) {
+      const uint16_t tgt_tag = static_cast<uint16_t>(ex_ix.tag[t] ^ tag_xor);
       for (int w = 0; w < ah_ex_tage_.W; w++) {
         if (((r.sup_mask_w[w] >> t) & 1u) != 0) continue;
-        if (r.tag[t][w] == ex_ix.tag[t]) {
+        if (r.tag[t][w] == tgt_tag) {
           altpcpn = pcpn;
           alt_w = prov_w;
           pcpn = t;
@@ -480,11 +482,12 @@ void BpuFtb::compute_commit_plan(const FtbBlkRec &rc, const FtbTrkBr &b, CommitP
           const uint32_t recon1 = ex_tage_skew_idx1(wk, rc.train_idx[t], t, ah_ex_tage_.mask);
           if (recon1 != aex.idx1[t]) std::abort();
           aex.idx1[t] = recon1;
+          if (sl >= ExBlockTage::PHYS_SLOTS) aex.tag[t] ^= 0x400u;
         }
       }
       p.tage_upd.valid = true;
       p.tage_upd.ix = aex;
-      p.tage_upd.slot = sl ^ int(rc.path_bit);
+      p.tage_upd.slot = (sl & (ExBlockTage::PHYS_SLOTS - 1)) ^ int(rc.path_bit);
       p.tage_upd.dir = b.actual_dir;
       p.tage_upd.base_ctr = int(en.s[sl].ctr);
       p.tage_upd.meta_valid = slot_meta_ok;

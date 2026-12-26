@@ -518,7 +518,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
   if (n.itt_upd_q.valid) ftb_.compute_itt_plan(n.itt_upd_q, t.t2_itt_wp);
   if (n.bt_upd_q.valid) ftb_.back_tage_.compute_plan(n.bt_upd_q, t.t2_bt_wp);
 
-  // Per-way 1RW bank_busy for Skew-TAGE (each 512x128b bank = 2 x 512x72_wm macros, 1 per way) + ITT
+  // Per-way 1RW bank_busy for Skew-TAGE (S1a: Folded 2-Slot + 2-Bank 1024x32b = 24 x 1024x32_wm, 1 per way/bank) + ITT
   const uint32_t ah_ex_bmask = uint32_t(ftb_.ah_ex_tage_.nbanks - 1);
   uint8_t ah1_ex_tage_busy[EX_TN] = {};
   uint8_t ah1_ex_tage_busy_w[2][EX_TN] = {};
