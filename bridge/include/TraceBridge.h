@@ -92,7 +92,10 @@ private:
   // uid -> entry, direct mapped (uid & mask); a slot holds the entry most recently pushed with that index, cleared when it is freed
   static constexpr uint64_t kSlotMask = 4095;
   Entry *slot_[kSlotMask + 1] = {};
+  bool hpm_active_ = false;  // true iff any hpm_event[0..7] has sel != 0 (zero overhead when all 0)
   void push(Entry *e);
+  bool refresh_hpm_active();
+  void refresh_hpm_active_from(const xlen_t *hpm_event);
   // BRIDGE_CHECK=1: the function model's registers before every dispatch must equal the committed registers plus the writes of the entries in the
   // chain (self check of the undo log); a violation prints the register, the two values and the last writer.
   bool check_on_ = false, check_init_ = false;

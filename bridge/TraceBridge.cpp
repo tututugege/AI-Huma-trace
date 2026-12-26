@@ -39,6 +39,9 @@ struct Bridge::Entry {
   bool full_csr = false;
   std::vector<xlen_t> csr_full;  // only for SYSTEM instructions
   xlen_t ext_csr_full[8] = {};   // extended CSRs [21..28] for SYSTEM instructions
+  bool hpm_saved = false;        // non-SYSTEM instruction while any HPM event selector is active
+  xlen_t mip_before = 0;         // csr_mip before step (LCOFIP may be set on HPM overflow)
+  xlen_t sip_before = 0;         // csr_sip before step (delegated LCOFIP view)
   xlen_t hpm_csr_full[16] = {};  // HPM CSRs [29..44] (hpm_event[0..7], hpm_counter[0..7])
   bool has_undo = false;
   uint64_t undo_addr = 0;
@@ -64,6 +67,9 @@ struct Bridge::Entry {
       full_csr = false;
       csr_full.clear();
     }
+    hpm_saved = false;
+    mip_before = 0;
+    sip_before = 0;
     has_undo = false;
     undo_addr = 0;
     undo_old = 0;
@@ -93,6 +99,7 @@ inline xlen_t immS(uint32_t i) { return xs(sext((bits(i, 31, 25) << 5) | bits(i,
 // Undo one entry on a state copy (CSR/regs/pc/priv/reservation). Memory is the caller's job.
 void undo_into(RefCpuState &st, const xlen_t *trap_csr, bool full_csr,
                const xlen_t *csr_full, const xlen_t *ext_csr_full, const xlen_t *hpm_csr_full,
+               bool hpm_saved, xlen_t mip_before, xlen_t sip_before,
                xlen_t minstret_before,
                xlen_t pc_before, uint8_t priv_before, bool rv,
                uint64_t ra, uint8_t rd, xlen_t rd_old) {
@@ -104,6 +111,13 @@ void undo_into(RefCpuState &st, const xlen_t *trap_csr, bool full_csr,
   } else {
     for (int i = 0; i < 8; i++) st.csr[kTrapCsr[i]] = trap_csr[i];
     st.ext_csr[7] = minstret_before;
+    if (hpm_saved) {
+      constexpr xlen_t kMipLcofip = xlen_t(1) << 13;
+      st.csr[4] = (st.csr[4] & ~kMipLcofip) | (mip_before & kMipLcofip);
+      st.csr[17] = (st.csr[17] & ~kMipLcofip) | (sip_before & kMipLcofip);
+      std::memcpy(st.hpm_event, hpm_csr_full, sizeof st.hpm_event);
+      std::memcpy(st.hpm_counter, hpm_csr_full + 8, sizeof st.hpm_counter);
+    }
   }
   if (rd) st.gpr[rd] = rd_old;
   st.pc = pc_before;
@@ -137,7 +151,26 @@ static bool eval_control(xlen_t pc, uint32_t inst, const xlen_t *gpr, bool &take
 }
 
 Bridge::Bridge(RefCpuContext *ctx, uint64_t ram_base, uint64_t ram_bytes)
-    : ctx_(ctx), ram_base_(ram_base), ram_bytes_(ram_bytes) {}
+    : ctx_(ctx), ram_base_(ram_base), ram_bytes_(ram_bytes) {
+  refresh_hpm_active();
+}
+
+bool Bridge::refresh_hpm_active() {
+  bool active = false;
+  for (int i = 0; i < 8; i++) {
+    if ((refcpu_csr(ctx_, 29 + i) & 0xFFu) != 0) { active = true; break; }
+  }
+  hpm_active_ = active;
+  return active;
+}
+
+void Bridge::refresh_hpm_active_from(const xlen_t *hpm_event) {
+  bool active = false;
+  for (int i = 0; i < 8; i++) {
+    if ((hpm_event[i] & 0xFFu) != 0) { active = true; break; }
+  }
+  hpm_active_ = active;
+}
 
 bool Bridge::in_ram(uint64_t addr, uint32_t size) const {
   return addr >= ram_base_ && addr <= ram_base_ + ram_bytes_ && size <= (ram_base_ + ram_bytes_) - addr;
@@ -243,6 +276,11 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
     for (int i = 0; i < 8; i++) e->ext_csr_full[i] = refcpu_csr(ctx_, 21 + i);
     for (int i = 0; i < 16; i++) e->hpm_csr_full[i] = refcpu_csr(ctx_, 29 + i);
     e->f.csr_wdata = (funct3 & 4) ? rs1 : gpr[rs1];  // csrr*i: zimm in the rs1 field
+  } else if (hpm_active_) {  // Any active HPM counter may tick/overflow (OF + mip/sip.LCOFIP) on non-SYSTEM insts
+    e->hpm_saved = true;
+    e->mip_before = refcpu_csr(ctx_, 4);
+    e->sip_before = refcpu_csr(ctx_, 17);
+    for (int i = 0; i < 16; i++) e->hpm_csr_full[i] = refcpu_csr(ctx_, 29 + i);
   }
   // Destination register undo (x0 never changes)
   const bool fp_dest = di.writes_fpr;
@@ -428,17 +466,21 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
     if (e->has_undo) { refcpu_store_word(ctx_, e->undo_addr, e->undo_old); if (e->undo_words == 2) refcpu_store_word(ctx_, e->undo_addr + 4, e->undo_old_hi); }
     e->has_undo = false;
     // A trap writes only pc, privilege and the trap CSRs; rd is untouched.
-    undo_into(after, e->trap_csr, e->full_csr, e->csr_full.data(), e->ext_csr_full, e->hpm_csr_full, e->minstret_before,
+    undo_into(after, e->trap_csr, e->full_csr, e->csr_full.data(), e->ext_csr_full, e->hpm_csr_full,
+              e->hpm_saved, e->mip_before, e->sip_before, e->minstret_before,
               e->pc_before, e->priv_before, e->resv_valid_before, e->resv_addr_before, 0, 0);
     after.pc = pc + len;
     { bool tk; xlen_t nx;
       if (eval_control(pc, inst, after.gpr, tk, nx, len)) { e->f.br_taken = tk; e->f.control_valid = true; after.pc = nx; } }
     refcpu_set_state(ctx_, &after);
+    if (e->full_csr) refresh_hpm_active_from(after.hpm_event);
     e->rd = 0;
     e->f.next_pc = after.pc;
     push(e);
     return e->f;
   }
+
+  if (e->full_csr) refresh_hpm_active();
 
   bool did_store = false;
   uint64_t store_addr = 0;
@@ -504,13 +546,15 @@ void Bridge::rewind_after(int64_t uid) {
     Entry *e = chain_.back();
     chain_.pop_back();
     if (e->has_undo) { refcpu_store_word(ctx_, e->undo_addr, e->undo_old); if (e->undo_words == 2) refcpu_store_word(ctx_, e->undo_addr + 4, e->undo_old_hi); }
-    undo_into(st, e->trap_csr, e->full_csr, e->csr_full.data(), e->ext_csr_full, e->hpm_csr_full, e->minstret_before,
+    undo_into(st, e->trap_csr, e->full_csr, e->csr_full.data(), e->ext_csr_full, e->hpm_csr_full,
+              e->hpm_saved, e->mip_before, e->sip_before, e->minstret_before,
               e->pc_before, e->priv_before, e->resv_valid_before, e->resv_addr_before, e->rd, e->rd_old);
     if (e->fp_rd) st.fpr[e->frd] = e->frd_old;
     if (e->fcsr_saved) st.fcsr = e->fcsr_old;
     free_entry(e);
   }
   refcpu_set_state(ctx_, &st);
+  refresh_hpm_active_from(st.hpm_event);
 }
 
 void Bridge::retire_entry(Entry *e) {   // the committed register shadow follows the retiring entry
@@ -575,7 +619,10 @@ void Bridge::commit_flush(uint64_t uid) {
   rewind_after((int64_t)uid);
   if (chain_.empty() || chain_.back()->f.uid != uid) return;
   Entry *x = chain_.back();
-  if (x->trap_after) refcpu_set_state(ctx_, x->trap_after.get());
+  if (x->trap_after) {
+    refcpu_set_state(ctx_, x->trap_after.get());
+    refresh_hpm_active_from(x->trap_after->hpm_event);
+  }
   // X retires: every older entry has already retired, so it is the only one left.
   while (!chain_.empty()) { retire_entry(chain_.front()); free_entry(chain_.front()); chain_.pop_front(); }
 }

@@ -406,4 +406,154 @@ fn_hpm_wide16_exact:
     ret
     .option pop
 
+/* =========================================================================
+ * T07: Speculative wrong-path HPM rewind (counter drift & phantom overflow)
+ * ========================================================================= */
+
+/* 7a) Unpredictable 32-iter LFSR branch loop with asymmetric arm lengths (2 vs 9 insts)
+ *     under active EV_INSTRET. Wrong-path dispatches execute 8x addi before rewind.
+ *     Exact arch instret = 32*(12+2) + taken_cnt*2 + (32-taken_cnt)*9 + 1 = 737 - 7*taken_cnt.
+ *     Writes out[0]=mhpmcounter3, out[1]=taken_cnt, out[2]=acc.
+ */
+    .align 2
+    .globl fn_hpm_spec_rewind_lfsr
+fn_hpm_spec_rewind_lfsr:
+    .option push
+    .option norvc
+    li   t0, 0xace1          /* 16-bit LFSR */
+    li   t1, 32              /* iteration counter */
+    li   t2, 0               /* taken_cnt */
+    li   t6, 0               /* acc */
+    li   a1, 2               /* EV_INSTRET */
+    li   a2, 8               /* 1 << 3 */
+    csrw 0x320, zero         /* mcountinhibit = 0 */
+    csrw 0x323, a1           /* mhpmevent3 = EV_INSTRET */
+    csrw 0xb03, zero         /* mhpmcounter3 = 0 (wr_cnt wins -> 0) */
+.L_lfsr_loop:
+    srli t3, t0, 2           /* 1 */
+    xor  t3, t3, t0          /* 2 */
+    srli t4, t0, 3           /* 3 */
+    xor  t3, t3, t4          /* 4 */
+    srli t4, t0, 5           /* 5 */
+    xor  t3, t3, t4          /* 6 */
+    andi t3, t3, 1           /* 7 */
+    srli t0, t0, 1           /* 8 */
+    slli t4, t3, 15          /* 9 */
+    or   t0, t0, t4          /* 10 */
+    andi t5, t0, 1           /* 11 */
+    bnez t5, .L_lfsr_taken   /* 12: unpredictable branch */
+    /* Not-taken arm: 9 insts (8x addi + j) */
+    addi t6, t6, 1           /* 13 */
+    addi t6, t6, 2           /* 14 */
+    addi t6, t6, 3           /* 15 */
+    addi t6, t6, 4           /* 16 */
+    addi t6, t6, 5           /* 17 */
+    addi t6, t6, 6           /* 18 */
+    addi t6, t6, 7           /* 19 */
+    addi t6, t6, 8           /* 20 */
+    j    .L_lfsr_join        /* 21 */
+.L_lfsr_taken:
+    /* Taken arm: 2 insts */
+    addi t2, t2, 1           /* 13 */
+    addi t6, t6, -1          /* 14 */
+.L_lfsr_join:
+    addi t1, t1, -1          /* +1 */
+    bnez t1, .L_lfsr_loop    /* +2 */
+    csrw 0x320, a2           /* +1 (old inh=0 -> counts self, then inhibited) */
+    csrr a3, 0xb03
+    csrw 0x320, zero
+    csrw 0x323, zero
+    sd   a3, 0(a0)
+    sd   t2, 8(a0)
+    sd   t6, 16(a0)
+    ret
+    .option pop
+
+/* 7b/7c) Speculative overflow boundary rewind (mhpmcounter3 reaches 0xFFFF_FFFF_FFFF_FFFE at branch):
+ *   a0 = out[10], a1 = is_test (0 = BPU warmup NOT-TAKEN, 1 = test mispredict TAKEN).
+ *   Caller sets mideleg = IRQ_LCOFIP so phantom overflow would also pollute sip.LCOFIP.
+ *   During warmup (a1=0): mhpmevent3=0, bnez is NOT-TAKEN -> trains BPU strongly NOT-TAKEN.
+ *   During test (a1=1): mhpmevent3=EV_INSTRET, mhpmcounter3=-6 (~0ULL - 5):
+ *     #1 divu t0, t2, t3      -> cnt = -5 (multi-cycle latency forces deep wrong-path speculation!)
+ *     #2 addi t0, t0, -142    -> cnt = -4
+ *     #3 add  t0, t0, a1      -> cnt = -3 (t0 = 1)
+ *     #4 bnez t0, .L_ovf_r    -> cnt = -2 (0xFFFF_FFFF_FFFF_FFFE; TAKEN, mispredicted NOT-TAKEN!)
+ *     [Wrong path fall-through: 16x addi wraps -2 -> -1 -> 0 -> 14, firing phantom OF & mip/sip.LCOFIP!]
+ *     .L_ovf_r:
+ *     #5 csrw mcountinhibit, 1<<3 -> old inh=0 counts self -> cnt = -1 (0xFFFF_FFFF_FFFF_FFFF), NO overflow!
+ *     Read out[0..4] = (cnt=-1, ev=EV_INSTRET [OF=0], scountovf=0, mip [LCOFIP=0], sip [LCOFIP=0]).
+ *     Then uninhibit (old inh=1 -> no self-count), execute 1 nop -> legitimate wrap -1 -> 0 (OF=1, LCOFIP=1),
+ *     inhibit (old inh=0 -> cnt=1), read out[5..9] = (cnt=1, ev=OF|EV_INSTRET, scountovf=1<<3, mip, sip).
+ */
+    .align 2
+    .globl fn_hpm_spec_rewind_ovf
+fn_hpm_spec_rewind_ovf:
+    .option push
+    .option norvc
+    slli t1, a1, 1           /* 0 for warmup, 2 (EV_INSTRET) for test (branchless) */
+    li   t2, 1000
+    li   t3, 7
+    li   t4, -6              /* 0xFFFF_FFFF_FFFF_FFFA */
+    li   t5, 8               /* 1 << 3 */
+    li   t6, 0
+    csrw 0x320, zero         /* mcountinhibit = 0 */
+    csrw mip, zero
+    csrw 0x323, t1           /* mhpmevent3 = 0 (warmup) or EV_INSTRET (test) */
+    csrw 0xb03, t4           /* mhpmcounter3 = -6 (wr_cnt wins -> -6) */
+    /* 4 right-path instructions up to mispredicted branch -> cnt = -2 (0xFFFF_FFFF_FFFF_FFFE) */
+    divu t0, t2, t3          /* #1 -> -5 (slow divide opens deep speculative window) */
+    addi t0, t0, -142        /* #2 -> -4 (0) */
+    add  t0, t0, a1          /* #3 -> -3 (0 in warmup, 1 in test) */
+    bnez t0, .L_ovf_right    /* #4 -> -2 (0xFFFF_FFFF_FFFF_FFFE) */
+    /* Wrong path when a1==1 (executed architecturally only when a1==0 during warmup) */
+    addi t6, t6, 1           /* spec -> -1 */
+    addi t6, t6, 1           /* spec -> 0 (phantom overflow: OF=1, mip/sip.LCOFIP=1!) */
+    addi t6, t6, 1           /* spec -> 1 */
+    addi t6, t6, 1           /* spec -> 2 */
+    addi t6, t6, 1           /* spec -> 3 */
+    addi t6, t6, 1           /* spec -> 4 */
+    addi t6, t6, 1           /* spec -> 5 */
+    addi t6, t6, 1           /* spec -> 6 */
+    addi t6, t6, 1           /* spec -> 7 */
+    addi t6, t6, 1           /* spec -> 8 */
+    addi t6, t6, 1           /* spec -> 9 */
+    addi t6, t6, 1           /* spec -> 10 */
+    addi t6, t6, 1           /* spec -> 11 */
+    addi t6, t6, 1           /* spec -> 12 */
+    addi t6, t6, 1           /* spec -> 13 */
+    addi t6, t6, 1           /* spec -> 14 */
+    beqz a1, .L_ovf_done
+.L_ovf_right:
+    csrw 0x320, t5           /* #5 old inh=0 -> counts self -> cnt = -1 (0xFFFF_FFFF_FFFF_FFFF), NO overflow */
+    csrr t1, 0xb03           /* mhpmcounter3 == -1 */
+    csrr t2, 0x323           /* mhpmevent3 == EV_INSTRET (OF=0) */
+    csrr t3, 0xda0           /* scountovf == 0 */
+    csrr t4, mip             /* mip.LCOFIP == 0 */
+    csrr t6, sip             /* sip.LCOFIP == 0 */
+    sd   t1, 0(a0)
+    sd   t2, 8(a0)
+    sd   t3, 16(a0)
+    sd   t4, 24(a0)
+    sd   t6, 32(a0)
+    /* 7c: Legitimate architectural wrap on the very next instruction after uninhibit */
+    csrw 0x320, zero         /* old inh=1 -> does NOT count self (cnt stays -1) */
+    nop                      /* wraps -1 -> 0, sets OF=1, scountovf[3]=1, mip/sip.LCOFIP=1 */
+    csrw 0x320, t5           /* old inh=0 -> counts self -> cnt = 1, now inhibited */
+    csrr t1, 0xb03           /* mhpmcounter3 == 1 */
+    csrr t2, 0x323           /* mhpmevent3 == HPM_OF | EV_INSTRET */
+    csrr t3, 0xda0           /* scountovf == 1<<3 */
+    csrr t4, mip             /* mip.LCOFIP == 1 */
+    csrr t6, sip             /* sip.LCOFIP == 1 */
+    sd   t1, 40(a0)
+    sd   t2, 48(a0)
+    sd   t3, 56(a0)
+    sd   t4, 64(a0)
+    sd   t6, 72(a0)
+    csrw 0x320, zero
+    csrw 0x323, zero
+    csrw mip, zero
+.L_ovf_done:
+    ret
+    .option pop
+
     .option pop

@@ -30,6 +30,8 @@ extern void fn_hpm_ovf_exact(uint64_t *out);
 extern void fn_hpm_wr_cnt_no_ovf(uint64_t *out);
 extern void fn_hpm_wr_ev_no_ovf(uint64_t *out);
 extern uint64_t fn_hpm_wide16_exact(void);
+extern void fn_hpm_spec_rewind_lfsr(uint64_t *out);
+extern void fn_hpm_spec_rewind_ovf(uint64_t *out, uint64_t is_test);
 
 #define HPM_OF   (1ULL << 63)
 #define HPM_MINH (1ULL << 62)
@@ -406,6 +408,43 @@ static void test_exact_cycle_semantics(void) {
     else    report_fail("T06_HPM_EXACT", "Exact HPM same-cycle semantics mismatch");
 }
 
+/* ---- T07: Speculative branch-mispredict rewind must not leak phantom HPM counts or OF/LCOFIP ---- */
+static void test_spec_rewind_hpm(void) {
+    int ok = 1;
+    uint64_t out[10];
+    reset_hpm();
+
+    /* 7a: Unpredictable LFSR branch loop under active EV_INSTRET -> bit-exact architectural count */
+    fn_hpm_spec_rewind_lfsr(out);
+    uint64_t exp_inst = 737ULL - 7ULL * out[1];
+    if (out[0] != exp_inst || out[1] == 0 || out[1] == 32) ok = 0;
+
+    /* 7b/7c: Train branch strongly NOT-TAKEN (16x warmup), then take branch at mhpmcounter3=-2
+     * while wrong path speculatively executes 16x addi across ~0ULL->0 (phantom OF & mip/sip.LCOFIP).
+     * Right path must observe exact cnt=~0ULL, OF=0, scountovf=0, mip.LCOFIP=0, sip.LCOFIP=0,
+     * followed by clean legitimate wrap on the next architectural instruction. */
+    reset_hpm();
+    CSRW(mideleg, IRQ_LCOFIP);
+    for (int i = 0; i < 16; i++) {
+        fn_hpm_spec_rewind_ovf(out, 0ULL);
+    }
+    fn_hpm_spec_rewind_ovf(out, 1ULL);
+    if (out[0] != ~0ULL ||
+        out[1] != EV_INSTRET ||
+        out[2] != 0ULL ||
+        (out[3] & IRQ_LCOFIP) != 0 ||
+        (out[4] & IRQ_LCOFIP) != 0) ok = 0;
+    if (out[5] != 1ULL ||
+        out[6] != (HPM_OF | EV_INSTRET) ||
+        out[7] != (1ULL << 3) ||
+        (out[8] & IRQ_LCOFIP) == 0 ||
+        (out[9] & IRQ_LCOFIP) == 0) ok = 0;
+
+    reset_hpm();
+    if (ok) report_pass("T07_SPEC_REWIND", "Speculative mispredict rewind preserves exact HPM/OF/scountovf/LCOFIP");
+    else    report_fail("T07_SPEC_REWIND", "Speculative rewind leaked phantom HPM count or OF/LCOFIP");
+}
+
 int main(void) {
     puts_uart("=== Zihpm + Sscofpmf Directed Test Suite ===\n");
     test_warl_and_ro();
@@ -414,6 +453,7 @@ int main(void) {
     test_microarch_events();
     test_sscofpmf_overflow_and_lcofi();
     test_exact_cycle_semantics();
+    test_spec_rewind_hpm();
 
     puts_uart("SUMMARY: PASS="); put_dec(g_pass_cnt);
     puts_uart(" FAIL="); put_dec(g_fail_cnt);

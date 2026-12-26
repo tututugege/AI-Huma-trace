@@ -70,7 +70,17 @@ int main(int argc, char **argv) {
       b1.rewind_after(window.empty() ? (int64_t)next_uid - (int64_t)k - 1 : (int64_t)window.back());
       { RefCpuState now; refcpu_get_state(c1, &now);
         for (int q = 0; q < 32; q++) if (now.gpr[q] != snap.gpr[q]) { printf("UNDO BUG before right inst %zu: x%d %llx -> %llx (k=%u)\n", i, q, (unsigned long long)snap.gpr[q], (unsigned long long)now.gpr[q], k); break; }
-        if (now.pc != snap.pc) printf("UNDO BUG pc %llx -> %llx\n", (unsigned long long)snap.pc, (unsigned long long)now.pc); }
+        if (now.pc != snap.pc) printf("UNDO BUG pc %llx -> %llx\n", (unsigned long long)snap.pc, (unsigned long long)now.pc);
+        if (std::memcmp(now.hpm_event, snap.hpm_event, sizeof now.hpm_event) != 0 ||
+            std::memcmp(now.hpm_counter, snap.hpm_counter, sizeof now.hpm_counter) != 0 ||
+            now.csr[4] != snap.csr[4]) {
+          printf("UNDO BUG HPM/mip before right inst %zu (k=%u): mip %llx -> %llx, ev3 %llx -> %llx, cnt3 %llx -> %llx\n",
+                 i, k, (unsigned long long)snap.csr[4], (unsigned long long)now.csr[4],
+                 (unsigned long long)snap.hpm_event[0], (unsigned long long)now.hpm_event[0],
+                 (unsigned long long)snap.hpm_counter[0], (unsigned long long)now.hpm_counter[0]);
+          mism++;
+        }
+      }
     }
     RefCpuState s; refcpu_get_state(c1, &s);
     if (s.pc != ref[i].pc) { printf("pc mismatch at %zu: bridge pc=0x%llx ref pc=0x%llx\n", i, (unsigned long long)s.pc, (unsigned long long)ref[i].pc); mism++; break; }
@@ -90,7 +100,10 @@ int main(int argc, char **argv) {
   }
   while (!window.empty()) { b1.commit(window.front()); window.erase(window.begin()); }
   RefCpuState s1; refcpu_get_state(c1, &s1);
-  bool regs = std::memcmp(s0.gpr, s1.gpr, sizeof s0.gpr) == 0 && s0.pc == s1.pc && std::memcmp(s0.csr, s1.csr, sizeof s0.csr) == 0;
+  bool regs = std::memcmp(s0.gpr, s1.gpr, sizeof s0.gpr) == 0 && s0.pc == s1.pc &&
+              std::memcmp(s0.csr, s1.csr, sizeof s0.csr) == 0 &&
+              std::memcmp(s0.hpm_event, s1.hpm_event, sizeof s0.hpm_event) == 0 &&
+              std::memcmp(s0.hpm_counter, s1.hpm_counter, sizeof s0.hpm_counter) == 0;
   bool mem = mem_hash(c0) == mem_hash(c1);
   printf("insts=%zu mismatches=%llu regs_equal=%d csr/pc_equal=%d mem_equal=%d\n", ref.size(), (unsigned long long)mism, (int)regs, (int)regs, (int)mem);
   return (mism == 0 && regs && mem) ? 0 : 1;
