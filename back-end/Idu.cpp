@@ -123,8 +123,6 @@ void Idu::decode(Uop &uop, uint32_t inst) {
     uop->src2_is_imm = true;
     uop->imm = 0;
   }
-  // an AMO that discards its result still writes through a dedicated register (it keeps the load's destination)
-  if (type == AMO && uop->dest_areg == 0 && amo != AmoOp::LR && amo != AmoOp::SC) uop->dest_areg = 32;
   if (uop->dest_areg == 0 && !uop->dest_fp) uop.dest_en = false;   // x0 is not written (f0 is a register)
 }
 

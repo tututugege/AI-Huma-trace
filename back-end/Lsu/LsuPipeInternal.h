@@ -70,6 +70,25 @@ inline uint32_t replay_wait(ReplayType r) {
   return r == ReplayType::MSHR_HIT || r == ReplayType::MSHR_FULL ? LSU_REPLAY_WAIT_CYCLES : 0;
 }
 
+// 64-bit AMO read-modify-write ALU (matches RTL lp_amo.sv 1:1).
+inline uint64_t amo_alu(uint32_t op, bool is_w, uint64_t old_val, uint64_t rs2) {
+  const bool lt_s = is_w ? (static_cast<int32_t>(old_val) < static_cast<int32_t>(rs2))
+                         : (static_cast<int64_t>(old_val) < static_cast<int64_t>(rs2));
+  const bool lt_u = is_w ? (static_cast<uint32_t>(old_val) < static_cast<uint32_t>(rs2))
+                         : (old_val < rs2);
+  switch (op) {
+  case AmoOp::ADD:  return old_val + rs2;
+  case AmoOp::XOR:  return old_val ^ rs2;
+  case AmoOp::AND:  return old_val & rs2;
+  case AmoOp::OR:   return old_val | rs2;
+  case AmoOp::MIN:  return lt_s ? old_val : rs2;
+  case AmoOp::MAX:  return lt_s ? rs2 : old_val;
+  case AmoOp::MINU: return lt_u ? old_val : rs2;
+  case AmoOp::MAXU: return lt_u ? rs2 : old_val;
+  default:          return rs2;  // SWAP and unlisted encodings
+  }
+}
+
 // Store Sets + L2 STQ CAM (EXP-077): youngest older store that may conflict.
 // Unknown-address stores are passed when spec_ok unless both load and store belong to the same Store Set (ss_v && ssid match).
 struct CamRes {

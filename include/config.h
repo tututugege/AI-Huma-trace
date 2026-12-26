@@ -552,7 +552,7 @@ constexpr int find_first_port_with_mask(uint64_t mask) {
 constexpr int MAX_IQ_DISPATCH_WIDTH = DECODE_WIDTH;
 constexpr int MAX_STQ_DISPATCH_WIDTH = DECODE_WIDTH;
 constexpr int MAX_LDQ_DISPATCH_WIDTH = DECODE_WIDTH;
-constexpr int MAX_UOPS_PER_INST = 3;
+constexpr int MAX_UOPS_PER_INST = 2;
 
 // ============================================================
 // Backend Functional Units / Queue Capacity
@@ -793,7 +793,7 @@ static_assert(ITLB_ENTRIES > 0, "ITLB_ENTRIES must be positive");
 // Bit Width Definitions
 // ============================================================
 
-constexpr int AREG_IDX_WIDTH = 6;
+constexpr int AREG_IDX_WIDTH = 5;
 constexpr int PRF_IDX_WIDTH = clog2(TAG_NUM);
 constexpr int ROB_IDX_WIDTH = clog2(ROB_NUM);
 constexpr int STQ_IDX_WIDTH = clog2(STQ_SIZE);

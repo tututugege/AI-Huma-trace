@@ -64,6 +64,16 @@ enum PRc : uint8_t {
   RC_SBUF = 5,    // Micro-WCB partial/cross-line overlap wait until WCB drain hit
 };
 
+// 1-entry Post-STQ AMO.RMW FSM state (3 bits, matches RTL lp_amo.sv)
+enum PAmoSt : uint8_t {
+  AMO_IDLE    = 0,
+  AMO_WAIT    = 1,
+  AMO_RD      = 2,
+  AMO_RD_WAIT = 3,
+  AMO_COMP    = 4,
+  AMO_WB      = 5,
+};
+
 struct PLdq {
   uint16_t id = 0;            // the load's uop (the instruction's from dispatch, the load uop's from the AGU on; its write-back carries it)
   // the load's static fields (ROB entry, destination, funct3, pc) are in its uop's pool entry: a load leaves the LDQ before it
@@ -256,6 +266,26 @@ struct LsuPipeState {
   PL1Train l1_train[LD];                    // 1-cycle delayed training payload into l1_hit_pred
   wire<1> sc_req_v = 0;                     // V2: 1-cycle pre-registered pending SC request
   wire<STQ_IDX_WIDTH> sc_req_idx = 0;       // V2: STQ index of pre-registered SC request
+  // 1-entry Post-STQ AMO.RMW engine state (matches RTL lp_amo.sv 1:1)
+  wire<3> amo_st = AMO_IDLE;
+  wire<STQ_IDX_WIDTH> amo_stq = 0;
+  wire<ROB_IDX_WIDTH> amo_rob = 0;
+  wire<1> amo_rob_flag = 0;
+  wire<5> amo_op = 0;
+  uint16_t amo_id = 0;
+  wire<1> amo_rs2_v = 0;
+  wire<XLEN> amo_rs2 = 0;
+  wire<PA_BITS> amo_paddr = 0;
+  wire<XLEN> amo_vaddr = 0;
+  wire<1> amo_mmio = 0;
+  wire<1> amo_is_w = 0;
+  wire<1> amo_pf = 0;
+  wire<1> amo_ma = 0;
+  wire<PRF_IDX_WIDTH> amo_dest = 0;
+  wire<EPOCH_W> amo_ep = 0;
+  wire<RWAIT_W> amo_rwait = 0;
+  wire<2> amo_rtype = 0;
+  wire<XLEN> amo_old = 0;
   PStaChk sta_chk[STA];                     // EXP-077: 1-cycle registered post-DTLB 32-bit PA violation check
   LsuVioReq vio_s1[STA] = {};               // W10A: stage-1 registered RawQueue violation (matches lp_rawq s3_q)
   wire<1> vio_pending = 0;                  // W10A: stage-2 pure-FF violation pending (matches lp_rawq |vio_req_q)

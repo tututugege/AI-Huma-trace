@@ -317,10 +317,6 @@ void Rob::complete() {
     const bool fault = rob_is_mem_fault(wb);
     const bool load_port = i >= ROB_WB_LD_BASE && i < ROB_WB_LD_BASE + LSU_LDU_COUNT;
     const bool sta_port = i >= ROB_WB_STA_BASE && i < ROB_WB_STA_BASE + LSU_STA_COUNT;
-    if (load_port && (wb.page_fault_load || wb.misalign_load)) {
-      // Faulting AMO RMW load never wakes dest_preg, so its dependent STD (G2) cannot issue; mark G2 complete.
-      u.cplt_mask |= (ROB_CPLT_G2 & u->expect_mask);
-    }
     if (load_port || sta_port) {
       u.diag_val = wb.diag_val;  // resolved address, used by commit-time checks
       if (fault) {
@@ -330,10 +326,6 @@ void Rob::complete() {
         u.page_fault_inst |= wb.page_fault_inst;
         u.misalign_load |= wb.misalign_load;
         u.misalign_store |= wb.misalign_store;
-        if (sta_port && (u.page_fault_store || u.misalign_store)) {
-          u.page_fault_load = false;
-          u.misalign_load = false;
-        }
       }
     }
     // an instruction can write back several uops (STA/STD): these flags only accumulate

@@ -586,6 +586,8 @@ struct LsuExeIO {
 struct DisLsuIO {
   wire<1> alloc_req[MAX_STQ_DISPATCH_WIDTH] = {};
   uint16_t id[MAX_STQ_DISPATCH_WIDTH] = {};
+  wire<1> amo_rmw = 0;   // lane-0 store allocation is a serialized AMO.RMW handled by post-STQ lp_amo
+  wire<5> amo_op = 0;    // funct7[6:2] of the lane-0 AMO.RMW
   wire<1> ldq_alloc_req[MAX_LDQ_DISPATCH_WIDTH] = {};
   uint16_t ldq_id[MAX_LDQ_DISPATCH_WIDTH] = {};
 };

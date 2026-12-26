@@ -211,8 +211,8 @@ void Dispatch::comb_dispatch() {
     const int cnt = decompose_inst(u, uops);
     wire<ROB_CPLT_MASK_WIDTH> expect = 0;
     for (int k = 0; k < cnt; k++) expect |= rob_cplt_mask_from_kind(uops[k].kind);
-    // SC returns its 0/1 result through the load-like write-back and still completes an STD
-    if (type == AMO && (u->func7 >> 2) == AmoOp::SC) expect = ROB_CPLT_G0 | ROB_CPLT_G2;
+    // SC and AMO.RMW return their result (0/1 or old_val) through the load-like write-back (G0) and still complete STD (G2)
+    if (type == AMO && (u->func7 >> 2) != AmoOp::LR) expect = ROB_CPLT_G0 | ROB_CPLT_G2;
     auto steer_iq = [&](const UopPacket &pkt) {
       const bool to_int1 = (pkt.kind == UK_BR) ? (static_cast<bool>(q.br_tog) ^ br_par[i])
                                                : ((!static_cast<bool>(q.br_tog)) ^ int_par[i]);
@@ -293,11 +293,20 @@ void Dispatch::comb_dispatch() {
   out.dis2ren.ready = (DISBUF_SIZE - q.disbuf_cnt) >= DECODE_WIDTH;
 
   // the LSQ allocation requests of the fired loads and stores (the LSU reads the rest from the pool by id)
+  out.dis2lsu.amo_rmw = 0;
+  out.dis2lsu.amo_op = 0;
   for (int k = 0; k < MAX_STQ_DISPATCH_WIDTH; k++) {
     const int i = stq_port_owner[k];
     out.dis2lsu.alloc_req[k] = i >= 0 && out.dis2rob.dis_fire[i];
     if (!out.dis2lsu.alloc_req[k]) continue;
     out.dis2lsu.id[k] = out.dis2rob.uop[i].id;
+    const Uop &su = out.dis2rob.uop[i];
+    const uint32_t aop = su->func7 >> 2;
+    if (decode_inst_type(su->type) == AMO && aop != AmoOp::LR && aop != AmoOp::SC) {
+      Assert(k == 0 && i == 0 && "AMO.RMW must dispatch exclusively on lane 0 / store port 0");
+      out.dis2lsu.amo_rmw = 1;
+      out.dis2lsu.amo_op = aop;
+    }
   }
   for (int k = 0; k < MAX_LDQ_DISPATCH_WIDTH; k++) {
     const int i = ldq_port_owner[k];
@@ -409,7 +418,6 @@ namespace {
 struct Piece {
   int kind, op;
   int src1_en, src2_en, dest_en;
-  bool atomic;  // marks the STD of an atomic
 };
 }  // namespace
 
@@ -419,8 +427,8 @@ int Dispatch::decompose_inst(const Uop &inst, UopPacket *out) {
   Piece pieces[MAX_UOPS_PER_INST];
   int n = 0;
   if (is_eliminated_move(inst)) return 0;  // renamed away by move elimination: completes in the ROB at dispatch
-  auto add = [&](int kind, int op, int s1 = -1, int s2 = -1, int dst = -1, bool atomic = false) {
-    pieces[n++] = {kind, op, s1, s2, dst, atomic};
+  auto add = [&](int kind, int op, int s1 = -1, int s2 = -1, int dst = -1) {
+    pieces[n++] = {kind, op, s1, s2, dst};
   };
   switch (type) {
   case ADD:   add(UK_INT, UOP_ADD); break;
@@ -450,13 +458,12 @@ int Dispatch::decompose_inst(const Uop &inst, UopPacket *out) {
   case AMO:
     if (amo == AmoOp::LR) {
       add(UK_LD, UOP_LOAD, -1, 0);
-    } else if (amo == AmoOp::SC) {  // the 0/1 result comes back through the STA write-back port
+    } else if (amo == AmoOp::SC) {  // the 0/1 result comes back through the load-like write-back port
       add(UK_STA, UOP_STA, -1, 0, 1);
-      add(UK_STD, UOP_STD, 0, -1, 0, true);
-    } else {  // read-modify-write: load, store address, store data (data source patched below)
-      add(UK_LD, UOP_LOAD, -1, 0);
-      add(UK_STA, UOP_STA, -1, 0, 0);
-      add(UK_STD, UOP_STD, -1, -1, 0, true);
+      add(UK_STD, UOP_STD, 0, -1, 0);
+    } else {  // read-modify-write: 2-uop STA + STD (post-STQ lp_amo performs read + ALU + WB)
+      add(UK_STA, UOP_STA, -1, 0, -1);
+      add(UK_STD, UOP_STD, 0, -1, 0);
     }
     break;
   case NOP:        add(UK_INT, UOP_ADD); break;
@@ -478,7 +485,7 @@ int Dispatch::decompose_inst(const Uop &inst, UopPacket *out) {
     const Piece &p = pieces[k];
     out[k].kind = p.kind;
     Uop &u = out[k].uop;
-    if (n == 1 && p.src1_en < 0 && p.src2_en < 0 && !p.atomic) {
+    if (n == 1 && p.src1_en < 0 && p.src2_en < 0) {
       // Single-uop instruction with no static UopS field overrides: share inst.id directly (avoid 88B UopS copy).
       u = Uop{};
       u.id = inst.id;
@@ -493,13 +500,7 @@ int Dispatch::decompose_inst(const Uop &inst, UopPacket *out) {
       if (p.src1_en >= 0) u->src1_en = p.src1_en;
       if (p.src2_en >= 0) u->src2_en = p.src2_en;
       if (p.dest_en >= 0) u.dest_en = p.dest_en;
-      if (p.atomic) u->is_atomic = true;
     }
-  }
-  if (type == AMO && amo != AmoOp::LR && amo != AmoOp::SC) {
-    // the store data of an AMO comes from the loaded value (the load's destination), except for SWAP
-    out[2].uop->src1_preg = inst->dest_preg;
-    out[2].uop.src1_busy = amo != AmoOp::SWAP;
   }
   return n;
 }

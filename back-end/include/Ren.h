@@ -6,8 +6,8 @@
 class BackTop;
 
 // One register domain of the renamer: the speculative and architectural RAT and the free
-// list (a ring: the speculative head, the commit head, the tail). Integer: x0..x31 and the AMO
-// scratch register 32, tags 0..PRF_NUM-1. FP: f0..f31, tags FP_TAG_BASE + 0..FPRF_NUM-1.
+// list (a ring: the speculative head, the commit head, the tail). Integer: x0..x31,
+// tags 0..PRF_NUM-1. FP: f0..f31, tags FP_TAG_BASE + 0..FPRF_NUM-1.
 template <int NA, int NP> struct RenDomain {
   reg<PRF_IDX_WIDTH> arch[NA], spec[NA];
   reg<PRF_IDX_WIDTH> free_list[NP];
@@ -45,7 +45,7 @@ public:
   struct RenCkptEntry {
     bool valid = false;
     int rob_idx = 0;
-    reg<PRF_IDX_WIDTH> x_spec[ARF_NUM + 1] = {};
+    reg<PRF_IDX_WIDTH> x_spec[ARF_NUM] = {};
     reg<PRF_IDX_WIDTH> f_spec[FP_ARF_NUM] = {};
     reg<PRF_IDX_WIDTH> x_head = 0;
     reg<PRF_IDX_WIDTH> f_head = 0;
@@ -74,7 +74,7 @@ public:
   void seq();
 
   // Registers: read by the comb phases, updated only by seq (from the registers and this cycle's wires).
-  using IntDomain = RenDomain<ARF_NUM + 1, PRF_NUM>;
+  using IntDomain = RenDomain<ARF_NUM, PRF_NUM>;
   using FpDomain = RenDomain<FP_ARF_NUM, FPRF_NUM>;
   struct Regs {
     Uop s1_inst[DECODE_WIDTH];  // Stage 1 pre-rename register (IDU -> S1 -> S2)

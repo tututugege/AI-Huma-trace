@@ -154,7 +154,7 @@ void Isu::enq() {
         for (int k = 0; k < LSU_LOAD_WB_WIDTH; k++) {
           if (!(l1_spec_m & (1u << k))) continue;
           const uint32_t wp = in.lsu_awake->wake[k].preg;
-          const bool h1 = u->src1_en && u->src1_preg == wp;
+          const bool h1 = (i != IQ_STD) && u->src1_en && u->src1_preg == wp;
           const bool h2 = (i != IQ_MEM) && u->src2_en && u->src2_preg == wp;
           const bool h3 = (i == IQ_FP) && u->src3_en && u->src3_preg == wp;
           if (h1 || h2 || h3) slot.spec_t1 |= static_cast<uint8_t>(1u << k);
@@ -164,7 +164,7 @@ void Isu::enq() {
         }
       }
       if (i != IQ_FP) {
-        if (u->src1_en && u->src1_preg != 0 && u->src1_preg < PRF_NUM && exu_byp_at_[u->src1_preg] == eb_ep)
+        if (i != IQ_STD && u->src1_en && u->src1_preg != 0 && u->src1_preg < PRF_NUM && exu_byp_at_[u->src1_preg] == eb_ep)
           slot.src_byp |= 1u;
         if (i != IQ_MEM && u->src2_en && u->src2_preg != 0 && u->src2_preg < PRF_NUM && exu_byp_at_[u->src2_preg] == eb_ep)
           slot.src_byp |= 2u;

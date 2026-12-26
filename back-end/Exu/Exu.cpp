@@ -147,8 +147,6 @@ void Exu::ready() {
       const bool req = preg != 0 && preg < PRF_NUM && !exu_byp && !lsu_byp && !wb_hits(preg);
       return {req, p, preg};
     };
-    const bool std0_borrow_s1 =
-        q_.rr_q.iss_entry[IQ_STD_PORT_BASE].valid && q_.rr_q.iss_entry[IQ_STD_PORT_BASE].uop->src1_en;
     static constexpr int ALU_PRIO[ALU_NUM] = {4, 5, 0, 1, 2, 3};
     RfReq reqs[N_INT_RD];
     int n = 0;
@@ -158,7 +156,7 @@ void Exu::ready() {
     }
     for (int a = 0; a < LSU_AGU_COUNT; a++) reqs[n++] = mk_req(IQ_AGU_PORT_BASE + a, 0);
     reqs[n++] = mk_req(IQ_STD_PORT_BASE, 1);
-    reqs[n++] = std0_borrow_s1 ? mk_req(IQ_STD_PORT_BASE, 0) : mk_req(IQ_STD_PORT_BASE + 1, 1);
+    reqs[n++] = mk_req(IQ_STD_PORT_BASE + 1, 1);
     Assert(n == N_INT_RD);
 
     // Partitioned low-depth dedup groups:

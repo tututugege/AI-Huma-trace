@@ -15,6 +15,7 @@ class SimContext;
 struct UncachedUnit {
   wire<1> valid;
   wire<1> is_load;
+  wire<1> is_amo;
   wire<PA_BITS> addr;
   wire<32> wdata;
   wire<3> func3;
@@ -126,6 +127,7 @@ private:
   void tlb();
   void stlf();
   void dis2lsu();
+  void amo_step();
   void flush();
   void lsu2dcache();
   void mmio_out();

@@ -7,7 +7,7 @@
 
 IssueQueue::IssueQueue(const IssueQueueConfig &cfg)
     : id_(cfg.id), size(cfg.size), dispatch_width(cfg.dispatch_width),
-      has_src2_(cfg.id != IQ_MEM), has_src3_(cfg.id == IQ_FP) {
+      has_src1_(cfg.id != IQ_STD), has_src2_(cfg.id != IQ_MEM), has_src3_(cfg.id == IQ_FP) {
   num_ports_ = static_cast<int>(cfg.ports.size());
   Assert(num_ports_ <= ISSUE_WIDTH);
   for (int i = 0; i < num_ports_; i++) ports_[i] = cfg.ports[i];
@@ -33,7 +33,7 @@ bool IssueQueue::slot_need_rf_park(int idx) const {
     const bool s3_fp = u->src3_en && ((byp & 0x10u) == 0);
     return s1_fp || s2_fp || s3_fp;
   }
-  const bool s1_rf = u->src1_en && (u->src1_preg != 0) && (u->src1_preg < PRF_NUM) && ((byp & 0x5u) == 0);
+  const bool s1_rf = has_src1_ && u->src1_en && (u->src1_preg != 0) && (u->src1_preg < PRF_NUM) && ((byp & 0x5u) == 0);
   const bool s2_rf = (id_ != IQ_MEM) && u->src2_en && (u->src2_preg != 0) && (u->src2_preg < PRF_NUM) &&
                      ((byp & 0xAu) == 0);
   const bool s2_fp_rf = (id_ == IQ_STD) && u->src2_en && u->src2_fp && ((byp & 0x8u) == 0);
@@ -95,7 +95,7 @@ bool IssueQueue::in_cancel(uint32_t preg) const {
 
 bool IssueQueue::is_cancelled(const Uop &u) const {
   if (cancel_n_ == 0) return false;
-  return (u->src1_en && in_cancel(u->src1_preg)) ||
+  return (has_src1_ && u->src1_en && in_cancel(u->src1_preg)) ||
          (has_src2_ && u->src2_en && in_cancel(u->src2_preg)) ||
          (has_src3_ && u->src3_en && in_cancel(u->src3_preg));
 }
@@ -106,7 +106,7 @@ void IssueQueue::apply_cancel(uint64_t must_restore_mask) {
     if (q_.spec_rr[idx] != 0 || q_.rf_rr[idx] != 0) continue;
     auto &ent = q_.entry[idx];
     bool chg = false;
-    if (ent.uop->src1_en && !ent.uop.src1_busy && in_cancel(ent.uop->src1_preg)) { ent.uop.src1_busy = true; chg = true; }
+    if (has_src1_ && ent.uop->src1_en && !ent.uop.src1_busy && in_cancel(ent.uop->src1_preg)) { ent.uop.src1_busy = true; chg = true; }
     if (has_src2_ && ent.uop->src2_en && !ent.uop.src2_busy && in_cancel(ent.uop->src2_preg)) { ent.uop.src2_busy = true; chg = true; }
     if (has_src3_ && ent.uop->src3_en && !ent.uop.src3_busy && in_cancel(ent.uop->src3_preg)) { ent.uop.src3_busy = true; chg = true; }
     if (must_restore_mask & (1ull << idx)) {
@@ -126,21 +126,23 @@ void IssueQueue::wakeup(const uint32_t *pregs, int n) {
     const uint8_t spec_m = wake_spec_masks_[i];
     const bool exu_b = (wake_exu_byp_[i] != 0) && (preg != 0) && (preg < PRF_NUM);
 
-    if (uint64_t mask1 = q_.wake_matrix_src1[preg]) {
-      q_.wake_matrix_src1[preg] = 0;
-      do {
-        const int idx = __builtin_ctzll(mask1);
-        mask1 &= (mask1 - 1);
-        auto &ent = q_.entry[idx];
-        if (ent.valid && q_.spec_rr[idx] == 0 && q_.rf_rr[idx] == 0 &&
-            ent.uop->src1_en && ent.uop.src1_busy && ent.uop->src1_preg == preg) {
-          ent.uop.src1_busy = false;
-          const uint64_t bit = 1ull << idx;
-          if (spec_m) { q_.spec_t1[idx] |= spec_m; spec_t1_mask_ |= bit; q_.src_byp[idx] |= 4u; src_byp_mask_ |= bit; }
-          if (exu_b) { q_.src_byp[idx] |= 1u; src_byp_mask_ |= bit; }
-          mark_slot(idx);
-        }
-      } while (mask1);
+    if (has_src1_) {
+      if (uint64_t mask1 = q_.wake_matrix_src1[preg]) {
+        q_.wake_matrix_src1[preg] = 0;
+        do {
+          const int idx = __builtin_ctzll(mask1);
+          mask1 &= (mask1 - 1);
+          auto &ent = q_.entry[idx];
+          if (ent.valid && q_.spec_rr[idx] == 0 && q_.rf_rr[idx] == 0 &&
+              ent.uop->src1_en && ent.uop.src1_busy && ent.uop->src1_preg == preg) {
+            ent.uop.src1_busy = false;
+            const uint64_t bit = 1ull << idx;
+            if (spec_m) { q_.spec_t1[idx] |= spec_m; spec_t1_mask_ |= bit; q_.src_byp[idx] |= 4u; src_byp_mask_ |= bit; }
+            if (exu_b) { q_.src_byp[idx] |= 1u; src_byp_mask_ |= bit; }
+            mark_slot(idx);
+          }
+        } while (mask1);
+      }
     }
 
     if (has_src2_) {
@@ -356,7 +358,7 @@ void IssueQueue::commit_issue() {
     {
       const auto &u = q_.entry[idx].uop;
       const uint64_t b = 1ull << idx;
-      if (u->src1_en && u->src1_preg < TAG_NUM) Assert((q_.wake_matrix_src1[u->src1_preg] & b) == 0);
+      if (has_src1_ && u->src1_en && u->src1_preg < TAG_NUM) Assert((q_.wake_matrix_src1[u->src1_preg] & b) == 0);
       if (has_src2_ && u->src2_en && u->src2_preg < TAG_NUM) Assert((q_.wake_matrix_src2[u->src2_preg] & b) == 0);
       if (has_src3_ && u->src3_en && u->src3_preg < TAG_NUM) Assert((q_.wake_matrix_src3[u->src3_preg] & b) == 0);
     }
@@ -459,8 +461,6 @@ void IssueQueue::seq() {
 }
 
 bool IssueQueue::port_uop_allowed(int phys_port, const Uop &u) {
-  if (phys_port > IQ_STD_PORT_BASE && phys_port < IQ_STD_PORT_BASE + LSU_SDU_COUNT && u->is_atomic)
-    return false;
   if (phys_port >= IQ_FP_PORT_BASE && phys_port < ISSUE_WIDTH - 1 && u.dest_en && !u->dest_fp)
     return false;
   return true;
@@ -594,9 +594,8 @@ void IssueQueue::schedule() {
         break;
       }
     }
-    if (p1 >= 0 && (p1 == p0 || (p0 >= 0 && q_.entry[p0].uop->src1_en))) p1 = -1;
+    if (p1 >= 0 && p1 == p0) p1 = -1;
     Assert(!(p0 >= 0 && p1 >= 0 && p0 == p1) && "IQ_STD dual-ended collision");
-    Assert(!(p0 >= 0 && p1 >= 0 && q_.entry[p0].uop->src1_en) && "IQ_STD AMO src1 port violation");
     if (p0 >= 0) {
       sched_result_[sched_result_n_++] = {p0, ports_[0].port_idx};
       inst_issued_mask_ |= (1ull << p0);
@@ -660,9 +659,13 @@ void IssueQueue::schedule() {
 
 void IssueQueue::set_dep_bits_for_slot(const IqStoredEntry &ent, int idx) {
   const uint64_t bit = 1ull << idx;
-  if (ent.uop->src1_en && ent.uop.src1_busy) {
-    const uint32_t preg = ent.uop->src1_preg;
-    if (preg < TAG_NUM) q_.wake_matrix_src1[preg] |= bit;
+  if (has_src1_) {
+    if (ent.uop->src1_en && ent.uop.src1_busy) {
+      const uint32_t preg = ent.uop->src1_preg;
+      if (preg < TAG_NUM) q_.wake_matrix_src1[preg] |= bit;
+    }
+  } else {
+    Assert(!ent.uop->src1_en && "IQ_STD uop unexpectedly has src1_en");
   }
   if (has_src2_) {
     if (ent.uop->src2_en && ent.uop.src2_busy) {
@@ -684,7 +687,7 @@ void IssueQueue::set_dep_bits_for_slot(const IqStoredEntry &ent, int idx) {
 
 void IssueQueue::clear_dep_bits_for_slot(const IqStoredEntry &ent, int idx) {
   const uint64_t clear_mask = ~(1ull << idx);
-  if (ent.uop->src1_en && ent.uop.src1_busy) {
+  if (has_src1_ && ent.uop->src1_en && ent.uop.src1_busy) {
     const uint32_t preg = ent.uop->src1_preg;
     if (preg < TAG_NUM) q_.wake_matrix_src1[preg] &= clear_mask;
   }

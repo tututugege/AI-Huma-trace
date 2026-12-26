@@ -122,9 +122,10 @@ void RealLsu::comb_translate() {
   stlf();
 }
 
-// allocation from dispatch, flush, the DCache / MMIO requests, ordering checks
+// allocation from dispatch, lp_amo transitions, flush, the DCache / MMIO requests, ordering checks
 void RealLsu::comb_requests() {
   dis2lsu();
+  amo_step();
   flush();
   lsu2dcache();
   mmio_out();

@@ -108,7 +108,7 @@ inline bool is_store(InstInfo uop) {
 }
 
 inline bool is_load(InstInfo uop) {
-  return uop->type == LOAD || (uop->type == AMO && (uop->func7 >> 2) != AmoOp::SC);
+  return uop->type == LOAD || (uop->type == AMO && (uop->func7 >> 2) == AmoOp::LR);
 }
 
 // Move elimination (EXP-012) & zero-idiom elimination: `addi rd, rs, 0` (including `addi rd, x0, 0`, expanded

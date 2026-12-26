@@ -22,7 +22,7 @@ void Ren::init() {
   r = Regs{};
   r.x.reset(0);
   r.f.reset(FP_TAG_BASE);
-  for (int i = 0; i < PRF_NUM; i++) r.arch_cnt[i] = i < ARF_NUM + 1 ? 1 : 0;
+  for (int i = 0; i < PRF_NUM; i++) r.arch_cnt[i] = i < ARF_NUM ? 1 : 0;
   fp_freelist_sanity(r);
 }
 
@@ -89,7 +89,7 @@ void Ren::comb_rename() {
   g_pmu_back.ren_no_preg = stall_preg;
   if (!any_valid) return;
 
-  wire<PRF_IDX_WIDTH> cur_x[ARF_NUM + 1];
+  wire<PRF_IDX_WIDTH> cur_x[ARF_NUM];
   std::memcpy(cur_x, q.x.spec, sizeof(cur_x));
   wire<PRF_IDX_WIDTH> cur_f[FP_ARF_NUM];
   if (any_fp) std::memcpy(cur_f, q.f.spec, sizeof(cur_f));
@@ -154,15 +154,19 @@ void Ren::seq() {
       d.fp_reclaim_q_valid[i] = 0;
     }
   }
-  // 0b. Step 1-cycle pipelined commit -> ren_arch_cnt -> reclaim_q
+  // 0b. Step 1-cycle pipelined commit -> ren_arch_cnt -> reclaim_q (p0 is permanently bound to x0 and never tracked/reclaimed)
   for (int i = 0; i < COMMIT_WIDTH; i++) {
     if (d.cnt_pipe_valid[i]) {
-      d.arch_cnt[d.cnt_pipe_dest[i]]++;
-      Assert(d.arch_cnt[d.cnt_pipe_old[i]] > 0 && "Ren: arch_cnt underflow");
-      if (--d.arch_cnt[d.cnt_pipe_old[i]] == 0) {
-        Assert(d.cnt_pipe_old[i] != 0 && "Ren: p0 must never be reclaimed to free list");
-        d.reclaim_q_valid[i] = 1;
-        d.reclaim_q_preg[i] = d.cnt_pipe_old[i];
+      if (d.cnt_pipe_dest[i] != 0) {
+        d.arch_cnt[d.cnt_pipe_dest[i]]++;
+        Assert(d.arch_cnt[d.cnt_pipe_dest[i]] < ARF_NUM && "Ren: arch_cnt[p>=1] must fit in 5 bits (<= 31)");
+      }
+      if (d.cnt_pipe_old[i] != 0) {
+        Assert(d.arch_cnt[d.cnt_pipe_old[i]] > 0 && "Ren: arch_cnt underflow");
+        if (--d.arch_cnt[d.cnt_pipe_old[i]] == 0) {
+          d.reclaim_q_valid[i] = 1;
+          d.reclaim_q_preg[i] = d.cnt_pipe_old[i];
+        }
       }
       d.cnt_pipe_valid[i] = 0;
     }

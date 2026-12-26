@@ -105,6 +105,7 @@ private:
   int id_ = 0;
   int size = 0;
   int dispatch_width = 0;
+  bool has_src1_ = true;   // IQ_STD (store data) never uses src1
   bool has_src2_ = true;   // IQ_MEM (LOAD / STA) never uses src2
   bool has_src3_ = false;  // only IQ_FP uses src3 (FMA)
   PortBinding ports_[ISSUE_WIDTH] = {};
@@ -176,7 +177,7 @@ private:
   void mark_slot(int i) { slot_dirty_ |= 1ull << i; }
   bool is_ready(const IqStoredEntry &ent) const {
     const auto &op = ent.uop;
-    return (!op->src1_en || !op.src1_busy) &&
+    return (!has_src1_ || !op->src1_en || !op.src1_busy) &&
            (!has_src2_ || !op->src2_en || !op.src2_busy) &&
            (!has_src3_ || !op->src3_en || !op.src3_busy);
   }

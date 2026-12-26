@@ -9,7 +9,7 @@ void RealLsu::mmio_out() {
   if (!mmio_resp_q_.ready) return;
   const UncachedUnit &u = cur_.uncached_unit;
   const bool valid_post_resp = u.valid && !mmio_resp_q_.is_mmio;
-  const bool kill_ld = u.is_load && (in.rob_bcast->flush || in.dec_bcast->mispred);
+  const bool kill_ld = u.is_load && (in.rob_bcast->flush || (in.dec_bcast->mispred && !u.is_amo));
   const bool send = valid_post_resp && !kill_ld;
   out.peripheral_req->is_mmio = send;
   if (send) {
@@ -61,7 +61,64 @@ void RealLsu::dis2lsu() {
       e.ss_v = mdp_.ssit_st_v[sx] ? 1 : 0;
       e.ssid = e.ss_v ? mdp_.ssit_st_id[sx] : 0;
     }
+    if (i == 0 && d.amo_rmw) {
+      Assert(pcur_.amo_st == AMO_IDLE && "lp_amo busy on AMO.RMW dispatch");
+      pnxt.amo_st = AMO_WAIT;
+      pnxt.amo_stq = stq_slot;
+      pnxt.amo_rob = u.rob_idx;
+      pnxt.amo_rob_flag = u.rob_flag;
+      pnxt.amo_op = d.amo_op;
+      pnxt.amo_id = d.id[0];
+      pnxt.amo_rs2_v = 0;
+      pnxt.amo_rs2 = 0;
+      pnxt.amo_rwait = 0;
+      pnxt.amo_rtype = 0;
+    }
     pnxt.stq_count++;
+  }
+}
+
+// 1-entry Post-STQ AMO.RMW engine transitions reading registered pcur_ state (matches RTL lp_amo.sv 1:1)
+void RealLsu::amo_step() {
+  const lp::LsuPipeState &pcur = pcur_;
+  if (pcur.amo_st == AMO_WAIT) {
+    const PStq &sq_a = pq_.stq.q(pcur.amo_stq);
+    if (sq_a.pf || sq_a.ma) {
+      pnxt.amo_st = AMO_WB;
+      pnxt.amo_pf = sq_a.pf;
+      pnxt.amo_ma = sq_a.ma;
+      pnxt.amo_vaddr = sq_a.vaddr;
+      pnxt.amo_dest = 0;
+      pnxt.amo_is_w = ((sq_a.func3 & 3u) == 2u) ? 1 : 0;
+      pnxt.amo_mmio = 0;
+      pnxt.amo_old = 0;
+      pnxt.amo_id = sq_a.id;
+    } else if (sq_a.pa_v && pcur.amo_rs2_v && (pcur.stq_head == pcur.amo_stq) && !wcb_any_valid(pq_.wcb)) {
+      pnxt.amo_st = AMO_RD;
+      pnxt.amo_pf = 0;
+      pnxt.amo_ma = 0;
+      pnxt.amo_paddr = sq_a.paddr;
+      pnxt.amo_vaddr = sq_a.vaddr;
+      pnxt.amo_mmio = sq_a.mmio;
+      pnxt.amo_is_w = ((sq_a.func3 & 3u) == 2u) ? 1 : 0;
+      pnxt.amo_dest = sq_a.dest_preg;
+      pnxt.amo_id = sq_a.id;
+      pnxt.amo_rwait = 0;
+      pnxt.amo_rtype = 0;
+    }
+  } else if (pcur.amo_st == AMO_RD && !pcur.amo_mmio) {
+    if (pcur.amo_rwait > 0) {
+      const bool hit_w = pw.fill && (pcur.amo_rtype == (uint8_t)ReplayType::MSHR_HIT) &&
+                         cache_line_match(pcur.amo_paddr, pw.fill_addr);
+      const bool full_w = pw.fill && (pcur.amo_rtype == (uint8_t)ReplayType::MSHR_FULL);
+      pnxt.amo_rwait = (hit_w || full_w) ? 0 : (pcur.amo_rwait - 1);
+    }
+  } else if (pcur.amo_st == AMO_COMP && !in.rob_bcast->flush) {
+    const uint64_t new_val = amo_alu(pcur.amo_op, static_cast<bool>(pcur.amo_is_w), pcur.amo_old, pcur.amo_rs2);
+    PStq &s = pq_.stq.w(pcur.amo_stq);
+    s.data = new_val;
+    s.data_v = 1;
+    pnxt.amo_st = AMO_WB;
   }
 }
 
@@ -90,7 +147,12 @@ void RealLsu::flush() {
     const bool keep_store = nxt.uncached_unit.valid && !nxt.uncached_unit.is_load &&
                             stq_idx_alive_after_flush(nxt.uncached_unit.idx, pnxt.stq_head, keep) &&
                             pq_.stq.d(nxt.uncached_unit.idx).mmw;
-    if (!keep_store) nxt.uncached_unit.valid = false;
+    if (!keep_store) {
+      nxt.uncached_unit.valid = false;
+      nxt.uncached_unit.is_amo = false;
+    }
+    pnxt.amo_st = AMO_IDLE;
+    pnxt.amo_rs2_v = 0;
   }
 
   if (nxt.lrsc_unit.reserve_valid && nxt.lrsc_unit.reserve_spec) {
@@ -140,8 +202,13 @@ void RealLsu::flush() {
     }
     pnxt.stq_count = keep;
     UncachedUnit &u = nxt.uncached_unit;
-    if (u.valid && (u.is_load ? pq_.ldq.d(u.idx).st == L_EMPTY : !stq_idx_alive_after_flush(u.idx, pnxt.stq_head, pnxt.stq_count)))
+    if (u.valid && (u.is_load ? (!u.is_amo && pq_.ldq.d(u.idx).st == L_EMPTY)
+                              : !stq_idx_alive_after_flush(u.idx, pnxt.stq_head, pnxt.stq_count))) {
       u.valid = false;
+      u.is_amo = false;
+    }
+    Assert(pcur_.amo_st == AMO_IDLE ||
+           !is_younger_rob(pcur_.amo_rob, pcur_.amo_rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag));
     if (nxt.lrsc_unit.reserve_valid && nxt.lrsc_unit.reserve_spec &&
         is_younger_rob(nxt.lrsc_unit.reserve_rob_idx, nxt.lrsc_unit.reserve_rob_flag, dec.redirect_rob_idx, dec.redirect_rob_flag))
       nxt.lrsc_unit.reserve_valid = false;
@@ -208,6 +275,21 @@ void RealLsu::lsu2dcache_ldq() {
     }
     sl.epoch = ep;
   }
+  // Post-STQ lp_amo DCache load launch on idle port 0 (req_id idx == 63 >= LSU_RQ_SIZE; VIPT va preserved)
+  if (pcur_.amo_st == AMO_RD && !pcur_.amo_mmio && pcur_.amo_rwait == 0 &&
+      !(raw_ld_ & 1u) && !in.top_in->dcache2lsu.load_retry_busy[0] && !in.rob_bcast->flush) {
+    Assert(!ports[0].valid && "lp_amo collided with lsu2dcache_ldq port 0");
+    const uint8_t ep_next = (pcur_.amo_ep + 1u) & ((1u << EPOCH_W) - 1u);
+    pnxt.amo_ep = ep_next;
+    pnxt.amo_st = AMO_RD_WAIT;
+    ports[0].valid = true;
+    ports[0].addr = pcur_.amo_paddr;
+    ports[0].req_id = (uint32_t(ep_next) << LDQ_IDX_WIDTH) | 63u;
+    ports[0].pc = 0;
+    ports[0].vaddr = pcur_.amo_vaddr;
+    ports[0].replay = true;
+    ports[0].tlb_ok = true;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -241,6 +323,7 @@ void RealLsu::mmio_store_issue(uint32_t n) {
     UncachedUnit &u = nxt.uncached_unit;
     u.valid = true;
     u.is_load = false;
+    u.is_amo = false;
     u.addr = s.paddr;
     u.wdata = s.data;
     u.func3 = s.func3;

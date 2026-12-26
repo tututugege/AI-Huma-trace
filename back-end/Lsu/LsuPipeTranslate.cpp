@@ -11,10 +11,18 @@ extern uint64_t g_dbg_cycle;
 static bool lsutr_on() { return trace_win::robtr_ok(g_dbg_cycle); }
 void RealLsu::exe2lsu() {
   const ExeLsuIO &x = (*in.exe2lsu);
+  const bool amo_active = (pcur_.amo_st != AMO_IDLE);
   for (int i = 0; i < LSU_SDU_COUNT; i++) {
     if (!x.sdu_req[i].valid) continue;
     const MicroOp &inst = x.sdu_req[i].uop;
     if (inst->stq_idx >= STQ_SIZE) continue;
+    if (amo_active && inst->stq_idx == pcur_.amo_stq) {
+      if (pcur_.amo_st == AMO_WAIT && inst->rob_idx == pcur_.amo_rob && inst->rob_flag == pcur_.amo_rob_flag) {
+        pnxt.amo_rs2 = inst.result;
+        pnxt.amo_rs2_v = 1;
+      }
+      continue;  // lp_amo captures raw rs2; keep sq[amo_stq].data_v == 0 until AMO_COMP writes post-ALU new_val
+    }
     const PStq &er = pq_.stq.d(inst->stq_idx);
     if (lsutr_on()) std::fprintf(stderr, "LSUTR %llu STD stq=%d rob=%d/%d entry_rob=%d/%d %s\n", (unsigned long long)g_dbg_cycle, (int)inst->stq_idx, (int)inst->rob_idx, (int)inst->rob_flag, (int)er.rob_idx, (int)er.rob_flag, (er.rob_flag != inst->rob_flag || er.rob_idx != inst->rob_idx) ? "REJECT" : "ok");
     if (er.rob_flag != inst->rob_flag || er.rob_idx != inst->rob_idx) continue;
@@ -164,7 +172,8 @@ void RealLsu::tlb_out() {
       if (!(used >> q & 1) && (ld ? agu::ld_can(q) : agu::st_can(q))) return q;
     return -1;
   };
-  uint32_t lslot = raw_ld_;   // load slots taken (valid AGU requests, then the replays)
+  const bool amo_want_dcl0 = (pcur.amo_st == AMO_RD) && !pcur.amo_mmio && (pcur.amo_rwait == 0);
+  uint32_t lslot = raw_ld_ | (amo_want_dcl0 ? 1u : 0u);   // load slots taken (valid AGU requests, lp_amo dcl0 reservation, then replays)
   for (int r = 0; r < lp_rp_ports; r++) {
     int n = 0;
     while (n < LD && (lslot >> n & 1)) n++;
@@ -303,9 +312,10 @@ void RealLsu::tlb_in_stq() {
     PSta &s1 = pw.s1[k];
     if (!s1.v) continue;
     PStq &s = pq_.stq.w(s1.stq);
+    const bool is_amo_ent = (pcur_.amo_st != AMO_IDLE) && (s1.stq == pcur_.amo_stq);
     if (s.ma) {  // misaligned store / SC / AMO: traps cause=6 before DTLB translation
       nxt.lrsc_unit.reserve_valid = false;
-      if (!s.wbp && !s.wbd) s.wbp = 1;
+      if (!is_amo_ent && !s.wbp && !s.wbd) s.wbp = 1;
       pw.ev_sta |= (stq_mask_t)1 << s1.stq;
       continue;
     }
@@ -318,7 +328,7 @@ void RealLsu::tlb_in_stq() {
       s.pa_v = 1;
       s.paddr = resp.paddr;
       s.mmio = lsu_is_mmio_addr(resp.paddr);
-      if (s.data_v && !s.wbp && !s.wbd) s.wbp = 1;
+      if (!is_amo_ent && s.data_v && !s.wbp && !s.wbd) s.wbp = 1;
       if (!s.mmio) {
         pnxt.sta_chk[k].v = 1;
         pnxt.sta_chk[k].stq = s1.stq;
@@ -331,7 +341,7 @@ void RealLsu::tlb_in_stq() {
     } else {  // page fault: completes without data, raised at commit
       s.pf = 1;
       nxt.lrsc_unit.reserve_valid = false;
-      if (!s.wbp && !s.wbd) s.wbp = 1;
+      if (!is_amo_ent && !s.wbp && !s.wbd) s.wbp = 1;
     }
     pw.ev_sta |= (stq_mask_t)1 << s1.stq;
     if (s1.replay) continue;
@@ -344,23 +354,37 @@ void RealLsu::tlb_in_stq() {
 void RealLsu::stlf() {
   const lp::LsuPipeState &pcur = pcur_;
   // MMIO loads: only the oldest instruction, with no older store left in the STQ, one on the bus at a time
-  if (nxt.uncached_unit.valid || !pcur.ldq_mask) return;
-  for (uint32_t m = pcur.ldq_mask; m; m &= m - 1) {
-    const int i = __builtin_ctz(m);
-    if (pq_.ldq.q(i).st != L_MMW) continue;  // M: only entries that were already MMW at the start of the cycle
-    if (pq_.ldq.d(i).st != L_MMW || nxt.uncached_unit.valid) continue;
-    const PLdq &er = pq_.ldq.d(i);
-    if (!lsu_mmio_is_oldest_unfinished(in.rob_bcast, er.uop().rob_idx)) continue;
-    const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
-    const uint32_t b = (er.snap_flag ? STQ_SIZE : 0) + er.snap_idx;
-    if ((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE) != 0) continue;
-    PLdq &e = pq_.ldq.w(i);
-    e.st = L_MMR;
+  if (!nxt.uncached_unit.valid && pcur.ldq_mask) {
+    for (uint32_t m = pcur.ldq_mask; m; m &= m - 1) {
+      const int i = __builtin_ctz(m);
+      if (pq_.ldq.q(i).st != L_MMW) continue;  // M: only entries that were already MMW at the start of the cycle
+      if (pq_.ldq.d(i).st != L_MMW || nxt.uncached_unit.valid) continue;
+      const PLdq &er = pq_.ldq.d(i);
+      if (!lsu_mmio_is_oldest_unfinished(in.rob_bcast, er.uop().rob_idx)) continue;
+      const uint32_t h = (pcur.stq_head_flag ? STQ_SIZE : 0) + pcur.stq_head;
+      const uint32_t b = (er.snap_flag ? STQ_SIZE : 0) + er.snap_idx;
+      if ((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE) != 0) continue;
+      PLdq &e = pq_.ldq.w(i);
+      e.st = L_MMR;
+      UncachedUnit &u = nxt.uncached_unit;
+      u.valid = true;
+      u.is_load = true;
+      u.is_amo = false;
+      u.addr = e.paddr;
+      u.func3 = e.uop().func3;
+      u.idx = i;
+    }
+  }
+  // Post-STQ lp_amo MMIO read issue (mutually exclusive with normal MMIO load & MMIO store)
+  if (pcur.amo_st == AMO_RD && pcur.amo_mmio && !nxt.uncached_unit.valid &&
+      in.rob_bcast->head_valid && (in.rob_bcast->head_rob_idx == pcur.amo_rob) && !in.rob_bcast->flush) {
     UncachedUnit &u = nxt.uncached_unit;
     u.valid = true;
     u.is_load = true;
-    u.addr = e.paddr;
-    u.func3 = e.uop().func3;
-    u.idx = i;
+    u.is_amo = true;
+    u.addr = pcur.amo_paddr;
+    u.func3 = pcur.amo_is_w ? 2u : 3u;
+    u.idx = pcur.amo_stq;
+    pnxt.amo_st = AMO_RD_WAIT;
   }
 }
