@@ -151,6 +151,19 @@ void FrontControl::enables() {
     out.fetch_addr_head.read_valid = true;
     out.fetch_addr_head.fetch_address = e.fetch_addr;
   }
+  {
+    // S4a: pure-FF 3-way select for F0 synchronous 1RW Tag SRAM pre-launch (matches front_top.sv)
+    const bool ifu_empty = !ftq || ftq->fa_empty();
+    const uint8_t ifu_cnt = ftq ? ftq->fa_count() : 0;
+    const bool ifu_pop = out.fetch_addr_read_enable;
+    const bool use_bpu = (!ifu_pop && ifu_empty) || (ifu_pop && (ifu_cnt == 1));
+    out.fetch_addr_head.pre_rd_valid =
+        !out.global_reset && !out.global_refetch && (!use_bpu || !(ftq && ftq->ftq_full()));
+    const pc_t pre_pc = use_bpu ? bpu_output.fetch_address
+                      : (ifu_pop ? ftq->ifu_next_head().fetch_addr
+                                 : (ftq ? ftq->ifu_head().fetch_addr : 0));
+    out.fetch_addr_head.pre_rd_pc_lo = static_cast<uint16_t>((pre_pc >> 5) & 0x1FFu);
+  }
   out.f2b_read_enable = in.in->ctrl.fifo_read_enable;
   const bool pd_hit_s3 = ftq && bpu_pipe->pd_must_wait(ftq->pd_idx(), ftq->s2_idx(), out.pipe_dec);
   if (pd_hit_s3 && ctx && out.f2b_read_enable && !in.rd->q.fifo_empty &&
@@ -562,6 +575,8 @@ void ICacheTop::comb_fetch() {
   out.ic_in.invalidate_req = false;
   out.ic_in.icache_read_valid = fetch_addr_head.read_valid;
   out.ic_in.fetch_address = fetch_addr_head.read_valid ? fetch_addr_head.fetch_address : 0;
+  out.ic_in.pre_rd_valid = fetch_addr_head.pre_rd_valid;
+  out.ic_in.pre_rd_pc_lo = fetch_addr_head.pre_rd_pc_lo;
   comb_calc(&out.ic_in, &out.ic_out);
   g_pmu_front.icache_req_fire = out.ic_out.perf_req_fire;
   g_pmu_front.icache_miss_issue = out.ic_out.perf_miss_event;

@@ -169,6 +169,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
 
   // Capture all pre-mutation FF states for S0/S1/S2/S3!
   const pc_t s0_pc_start = n.pc;
+  out.fetch_address = s0_pc_start; // Matches RTL bpu.sv `assign fetch_address = s0_base` (= pc_q)
   const uint16_t s0_cghr_start = n.spec_cghr;
   const uint16_t s0_bw_start = n.spec_bw_hist;
   const uint8_t s0_imli_start = n.spec_imli;

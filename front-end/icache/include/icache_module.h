@@ -171,6 +171,8 @@ struct ICacheModuleIn {
   wire<PPN_BITS> ppn = 0;    // Physical Page Number
   wire<1> ppn_valid = false;  // PPN valid signal
   wire<1> page_fault = false; // page fault exception signal
+  // S4a: synchronous 1RW Tag SRAM output ready for current demand lookup
+  wire<1> tag_rdy = true;
 
   // Input from memory
   wire<1> mem_req_ready = false;

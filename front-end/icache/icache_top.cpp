@@ -83,7 +83,7 @@ bool ICacheTop::read_ready(bool hold_for_recovery, bool reset) const {
   if (reset) return true;
   const auto &r = mod_.io.regs;
   const bool busy = r.lookup_pending_r || r.req_valid_r || r.miss_txid_valid_r || r.state != icache_module_n::IDLE ||
-                    r.mem_axi_state != icache_module_n::AXI_IDLE || fdip_q_.fb_v;
+                    r.mem_axi_state != icache_module_n::AXI_IDLE || (fdip_q_.fb_state != FbState::IDLE);
   return !hold_for_recovery && r.ifu_req_ready_r && !busy && mod_.io.out.ifu_req_ready;
 }
 
@@ -196,7 +196,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
   const bool fdip_acc = in.axi_q->req.accepted && axi_acc_id >= kFdipTxBase && axi_acc_id < kFdipTxBase + kFdipN;
   const bool fdip_rsp_id = in.axi_q->resp.valid && axi_rsp_id >= kFdipTxBase && axi_rsp_id < kFdipTxBase + kFdipN;
   const bool fdip_rsp = fdip_rsp_id && fdip_q_.slots[axi_rsp_id - kFdipTxBase].active &&
-                        fdip_q_.slots[axi_rsp_id - kFdipTxBase].issued && !fdip_q_.fb_v;
+                        fdip_q_.slots[axi_rsp_id - kFdipTxBase].issued && (fdip_q_.fb_state == FbState::IDLE);
   const bool fdip_busy_req = fdip_q_.sending >= 0 && !fdip_acc;
 
   auto &hin = mod_.io.in;
@@ -207,6 +207,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
   hin.ppn = 0;
   hin.ppn_valid = false;
   hin.page_fault = false;
+  hin.tag_rdy = dem_tag_rdy_;
   hin.mem_req_ready = fdip_busy_req ? false : in.axi_q->req.ready;
   hin.mem_req_accepted = fdip_acc ? false : in.axi_q->req.accepted;
   hin.mem_req_accepted_id = axi_acc_id;
@@ -342,20 +343,27 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
   out.probe_req->req_valid = dc_req_v_q_;
   out.probe_req->req_addr = dc_req_addr_q_;
 
-  // Real-AXI/LLC/DRAM S2-confirmed FDIP (2 slots, txid 8..9, 8-entry VA queue, 1-beat DCache probe + 1-entry fill buf)
+  // Real-AXI/LLC/DRAM S2-confirmed FDIP (2 slots, txid 8..9, 8-entry VA queue, 1-beat DCache probe + 3-stage 1RW fill buf)
+  // + S4a 2-bank (even/odd) synchronous 1RW Tag SRAM 4-level arbiter (Write > Demand Read > FB_RD > FDIP Peek)
   if (!edge_.kill_step) {
-    const bool demand_idle_req =
-        (static_cast<icache_module_n::ICacheState>(mod_.io.regs.state) == icache_module_n::IDLE) &&
-        mod_.io.regs.req_valid_r;
-    const bool demand_tw_we = mod_.io.table_write.we;
-    const bool fb_drain = fdip_q_.fb_v && !ci->fence_i && !demand_tw_we && !demand_idle_req;
+    const bool is_idle = (static_cast<icache_module_n::ICacheState>(mod_.io.regs.state) == icache_module_n::IDLE);
+    const bool kill1 = ci->refetch || ci->fence_i;
+    const bool demand_idle_req = is_idle && mod_.io.regs.req_valid_r;
+    const bool demand_tw_we = !kill1 && mod_.io.table_write.we;
+    const bool fb_v_now = (fdip_q_.fb_state != FbState::IDLE);
+    const uint32_t fb_bk = fdip_q_.fb_idx & 1u;
+    const uint32_t fb_row = fdip_q_.fb_idx >> 1;
+    const bool fb_rd_req = (fdip_q_.fb_state == FbState::RD) && !ci->fence_i && !demand_tw_we && !demand_idle_req;
+    const bool fdip_fill_we = (fdip_q_.fb_state == FbState::WR) && !ci->fence_i && !demand_tw_we && !demand_idle_req;
+
     fdip_d_ = fdip_q_;
     fdip_d_valid_ = true;
     fdip_inst_en_ = false;
     fdip_dc_req_v_ = false;
     fdip_dc_req_addr_ = 0;
+
     if (ci->fence_i) {
-      fdip_d_.fb_v = false;
+      fdip_d_.fb_state = FbState::IDLE;
       fdip_d_.qh = fdip_d_.qn = 0;
       fdip_d_.probe_retry = false;
       if (fdip_d_.probe_v) fdip_d_.probe_cancel = true;
@@ -365,12 +373,30 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
           else fdip_d_.slots[s].active = false;
         }
       }
-    } else if (fb_drain) {
-      fdip_inst_en_ = true;
-      fdip_inst_idx_ = fdip_q_.fb_idx;
-      fdip_inst_ptag_ = fdip_q_.fb_ptag;
-      std::memcpy(fdip_inst_line_, fdip_q_.fb_line, sizeof(fdip_inst_line_));
-      fdip_d_.fb_v = false;
+    } else if (fdip_q_.fb_state == FbState::CMP) {
+      if (demand_tw_we) {
+        fdip_d_.fb_state = FbState::RD;
+      } else {
+        if (!tag_rd_v_q_[fb_bk] || tag_rd_row_q_[fb_bk] != fb_row) {
+          fatal("[icache_top] ERROR: S4a FB_CMP tag SRAM read mismatch\n");
+        }
+        const auto &vp = valid_.peek_row(fdip_q_.fb_idx);
+        bool fb_hit = false;
+        for (int w = 0; w < ICACHE_WAY_NUM; ++w) {
+          if (vp.chunks[w][0] && tag_rd_data_q_[fb_bk][w] == fdip_q_.fb_ptag) { fb_hit = true; break; }
+        }
+        fdip_d_.fb_state = fb_hit ? FbState::IDLE : FbState::WR;
+      }
+    } else if (fdip_q_.fb_state == FbState::WR) {
+      if (demand_tw_we) {
+        fdip_d_.fb_state = FbState::RD;
+      } else if (!demand_idle_req) {
+        fdip_inst_en_ = true;
+        fdip_inst_idx_ = fdip_q_.fb_idx;
+        fdip_inst_ptag_ = fdip_q_.fb_ptag;
+        std::memcpy(fdip_inst_line_, fdip_q_.fb_line, sizeof(fdip_inst_line_));
+        fdip_d_.fb_state = FbState::IDLE;
+      }
     }
     if (fdip_acc) {
       const int s = axi_acc_id - kFdipTxBase;
@@ -380,7 +406,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
     if (fdip_rsp) {
       const int s = axi_rsp_id - kFdipTxBase;
       if (fdip_d_.slots[s].active && !fdip_d_.slots[s].canceled && !ci->fence_i) {
-        fdip_d_.fb_v = true;
+        fdip_d_.fb_state = FbState::RD;
         fdip_d_.fb_idx = fdip_d_.slots[s].index;
         fdip_d_.fb_ptag = fdip_d_.slots[s].ptag;
         std::memcpy(fdip_d_.fb_line, fdip_d_.slots[s].line, sizeof(fdip_d_.fb_line));
@@ -400,7 +426,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
           ((static_cast<uint64_t>(mod_.io.regs.ppn_r & PPN_MASK) << 12) | ((mod_.io.regs.req_index_r & 0x3Fu) << ICACHE_OFFSET_BITS)) == pa)
         return true;
       for (int s = 0; s < kFdipN; s++) if (fdip_d_.slots[s].active && fdip_d_.slots[s].paddr == pa) return true;
-      if (fdip_q_.fb_v &&
+      if (fb_v_now &&
           (((static_cast<uint64_t>(fdip_q_.fb_ptag & PPN_MASK) << 12) | ((fdip_q_.fb_idx & 0x3Fu) << ICACHE_OFFSET_BITS)) == pa))
         return true;
       return false;
@@ -433,6 +459,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
     // Stage P2: Launch next 1-beat DCache probe from tag-filtered stage (icache_fdip.sv pk_chk_*_q)
     if (ci->refetch || ci->fence_i) {
       fdip_d_.pk_v = false;
+      fdip_d_.pk_checked = false;
       fdip_d_.pk_chk_v = false;
     }
     if (ci->refetch || ci->fence_i || demand_dc_busy) {
@@ -457,20 +484,92 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
         fdip_dc_req_addr_ = pa;
       }
     }
-    // Stage P1: 1-cycle ICache tag-array pre-filter (pk_v_q -> pk_chk_v_q)
-    if (!ci->refetch && !ci->fence_i && !fdip_q_.pk_chk_v && fdip_q_.pk_v) {
-      fdip_d_.pk_v = false;
-      const uint64_t pa = fdip_q_.pk_pa;
+    // Stage P1: Compare 1RW Tag SRAM output from previous cycle's P0 read (pk_v_q -> pk_chk_v_q)
+    if (!ci->refetch && !ci->fence_i && fdip_q_.pk_v) {
       const uint32_t idx = fdip_q_.pk_idx;
-      const uint32_t ptag = static_cast<uint32_t>((pa >> 12) & PPN_MASK);
-      if (!peek_hit(idx, ptag)) {
+      const uint32_t ptag = static_cast<uint32_t>((fdip_q_.pk_pa >> 12) & PPN_MASK);
+      if (!fdip_q_.pk_checked) {
+        const uint32_t pk_bk = idx & 1u;
+        const uint32_t pk_row = idx >> 1;
+        if (!tag_rd_v_q_[pk_bk] || tag_rd_row_q_[pk_bk] != pk_row) {
+          fatal("[icache_top] ERROR: S4a FDIP P1 tag SRAM read mismatch\n");
+        }
+        const auto &vp = valid_.peek_row(idx);
+        bool pk_hit = false;
+        for (int w = 0; w < ICACHE_WAY_NUM; ++w) {
+          if (vp.chunks[w][0] && tag_rd_data_q_[pk_bk][w] == ptag) { pk_hit = true; break; }
+        }
+        if (pk_hit) {
+          fdip_d_.pk_v = false;
+          fdip_d_.pk_checked = false;
+        } else if (!fdip_q_.pk_chk_v) {
+          fdip_d_.pk_v = false;
+          fdip_d_.pk_checked = false;
+          fdip_d_.pk_chk_v = true;
+          fdip_d_.pk_chk_pa = fdip_q_.pk_pa;
+          fdip_d_.pk_chk_idx = idx;
+        } else {
+          fdip_d_.pk_v = true;
+          fdip_d_.pk_checked = true;
+        }
+      } else if (!fdip_q_.pk_chk_v) {
+        fdip_d_.pk_v = false;
+        fdip_d_.pk_checked = false;
         fdip_d_.pk_chk_v = true;
-        fdip_d_.pk_chk_pa = pa;
+        fdip_d_.pk_chk_pa = fdip_q_.pk_pa;
         fdip_d_.pk_chk_idx = idx;
       }
     }
-    // Stage P0: 1-pop/cycle VA queue + L0 ITLB translate (q -> pk_v_q; streams 1 line/cyc when !pk_chk_v)
-    if (!ci->refetch && !ci->fence_i && (!fdip_q_.pk_v || !fdip_q_.pk_chk_v) && fdip_d_.qn > 0) {
+
+    // ---- S4a Per-Bank 1RW Tag SRAM Arbiter (P0 Write > P1 Demand Read > P2 FB_RD > P3 FDIP Peek) ----
+    const bool eff_we = demand_tw_we || fdip_fill_we;
+    const uint32_t eff_w_idx = demand_tw_we ? static_cast<uint32_t>(mod_.io.table_write.index) : fdip_q_.fb_idx;
+    const bool tag_we[2] = {eff_we && ((eff_w_idx & 1u) == 0u), eff_we && ((eff_w_idx & 1u) == 1u)};
+
+    const bool arr_rd_en = !ci->refetch && (req_valid || mod_.io.regs.req_valid_r);
+    const pc_t arr_rd_pc = mod_.io.regs.req_valid_r ? mod_.io.regs.req_pc_r : ci->fetch_address;
+    const uint32_t arr_rd_idx = static_cast<uint32_t>((arr_rd_pc >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
+    const bool arr_rd_b_need = (((arr_rd_pc >> 5) & 1u) != 0) && (((arr_rd_pc >> 6) & 0x3fu) != 0x3fu);
+    const bool dem_cur_rd = arr_rd_en && is_idle && !kill1 && (mod_.io.regs.req_valid_r || !dem_tag_rdy_);
+    const bool dem_pre_rd = !dem_cur_rd && is_idle && !kill1 && !mod_.io.regs.req_valid_r && !fb_rd_req && ci->pre_rd_valid;
+    const bool dem_rd_en = dem_cur_rd || dem_pre_rd;
+    const uint32_t dem_idx = dem_cur_rd ? arr_rd_idx : (static_cast<uint32_t>(ci->pre_rd_pc_lo >> 1) & (ICACHE_SET_NUM - 1u));
+    const bool dem_b_need = dem_cur_rd ? arr_rd_b_need
+                                       : (((ci->pre_rd_pc_lo & 1u) != 0) && (((ci->pre_rd_pc_lo >> 1) & 0x3fu) != 0x3fu));
+    const uint32_t dem_a_bk = dem_idx & 1u;
+    const uint32_t dem_a_row = dem_idx >> 1;
+    const uint32_t dem_b_row = ((dem_idx + 1u) & (ICACHE_SET_NUM - 1u)) >> 1;
+    bool dem_rd_req[2];
+    uint32_t dem_rd_row[2];
+    for (uint32_t bk = 0; bk < 2; ++bk) {
+      dem_rd_req[bk] = dem_rd_en && ((dem_a_bk == bk) || dem_b_need);
+      dem_rd_row[bk] = (dem_a_bk == bk) ? dem_a_row : dem_b_row;
+    }
+
+    const bool fb_rd_bank_req[2] = {fb_rd_req && (fb_bk == 0u), fb_rd_req && (fb_bk == 1u)};
+    const bool fb_rd_gnt = fb_rd_req && !tag_we[fb_bk] && !dem_rd_req[fb_bk];
+    if (fb_rd_gnt) {
+      fdip_d_.fb_state = FbState::CMP;
+    }
+
+    const bool fp_want_rd = !ci->refetch && !ci->fence_i && (!fdip_q_.pk_v || !fdip_q_.pk_chk_v) && (fdip_d_.qn > 0);
+    const uint32_t fp_vidx =
+        fp_want_rd ? static_cast<uint32_t>((fdip_d_.q[fdip_d_.qh] >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u)) : 0u;
+    const uint32_t fp_bk = fp_vidx & 1u;
+    const uint32_t fp_row = fp_vidx >> 1;
+    const bool fp_rd_gnt = fp_want_rd && !tag_we[fp_bk] && !dem_rd_req[fp_bk] && !fb_rd_bank_req[fp_bk];
+
+    for (uint32_t bk = 0; bk < 2; ++bk) {
+      const bool fp_bk_gnt = fp_rd_gnt && (fp_bk == bk);
+      const bool bk_re = !tag_we[bk] && (dem_rd_req[bk] || fb_rd_bank_req[bk] || fp_bk_gnt);
+      const uint32_t bk_rrow = dem_rd_req[bk] ? dem_rd_row[bk] : (fb_rd_bank_req[bk] ? fb_row : fp_row);
+      tag_rd_v_d_[bk] = bk_re;
+      tag_rd_row_d_[bk] = bk_re ? bk_rrow : tag_rd_row_q_[bk];
+    }
+    tag_rd_d_valid_ = true;
+
+    // Stage P0: 1-pop/cycle VA queue + L0 ITLB translate + 1RW Tag SRAM read (defers on same-bank conflict!)
+    if (fp_rd_gnt) {
       const pc_t va = fdip_d_.q[fdip_d_.qh];
       fdip_d_.qh = (fdip_d_.qh + 1) % kFdipQ;
       fdip_d_.qn--;
@@ -479,6 +578,7 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
         pa &= ~uint64_t(ICACHE_LINE_SIZE - 1u);
         if (pa >= 0x80000000ULL && pa < PADDR_LIMIT) {
           fdip_d_.pk_v = true;
+          fdip_d_.pk_checked = false;
           fdip_d_.pk_pa = pa;
           fdip_d_.pk_idx = static_cast<uint32_t>((va >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
         }
@@ -510,7 +610,18 @@ void ICacheTop::step(ICacheIn *ci, ICacheOut *co) {
   bind_.bind();
   const auto &r = mod_.io.regs;
   const pc_t lookup_pc = r.req_valid_r ? r.req_pc_r : r.lookup_pending_r ? r.lookup_pc_r : ci->fetch_address;
-  const uint32_t index = (lookup_pc >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u);
+  const uint32_t index = static_cast<uint32_t>((lookup_pc >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
+  if (!edge_.kill_step) {
+    const uint32_t a_bk = index & 1u;
+    const uint32_t a_row = index >> 1;
+    const uint32_t b_idx = (index + 1u) & (ICACHE_SET_NUM - 1u);
+    const uint32_t b_bk = a_bk ^ 1u;
+    const uint32_t b_row = b_idx >> 1;
+    const bool b_need = (((lookup_pc >> 5) & 1u) != 0) && (((lookup_pc >> 6) & 0x3fu) != 0x3fu);
+    const bool a_rdy = tag_rd_v_q_[a_bk] && (tag_rd_row_q_[a_bk] == a_row);
+    const bool b_rdy = tag_rd_v_q_[b_bk] && (tag_rd_row_q_[b_bk] == b_row);
+    dem_tag_rdy_ = a_rdy && (!b_need || b_rdy);
+  }
   TagTable::ReadReq tag_read{};
   ValidTable::ReadReq valid_read{};
   tag_read.enable = !ci->reset && !ci->refetch &&
@@ -526,7 +637,11 @@ void ICacheTop::step(ICacheIn *ci, ICacheOut *co) {
   lookup_.meta_valid = tag_resp.valid && valid_resp.valid;
   lookup_.data_valid = tag_resp.valid;
   lookup_.index = index;
-  for (uint32_t w = 0; w < ICACHE_WAY_NUM; ++w) { lookup_.tag[w] = tag_resp.payload.chunks[w][0]; lookup_.valid[w] = valid_resp.payload.chunks[w][0]; }
+  const uint32_t a_bk_lu = index & 1u;
+  for (uint32_t w = 0; w < ICACHE_WAY_NUM; ++w) {
+    lookup_.tag[w] = (!edge_.kill_step && dem_tag_rdy_) ? tag_rd_data_q_[a_bk_lu][w] : tag_resp.payload.chunks[w][0];
+    lookup_.valid[w] = valid_resp.payload.chunks[w][0];
+  }
 
   comb(ci, co);
   edge_.tw[edge_.n++] = mod_.io.table_write;   // (a reset cycle does not run the module: its last table write again)
@@ -565,6 +680,15 @@ void ICacheTop::seq() {
     fdip_q_ = FdipState{};
     fdip_d_ = FdipState{};
     fdip_d_valid_ = fdip_inst_en_ = fdip_pair_miss_en_ = false;
+    for (int bk = 0; bk < 2; ++bk) {
+      tag_rd_v_q_[bk] = false;
+      tag_rd_row_q_[bk] = 0;
+      tag_rd_v_d_[bk] = false;
+      tag_rd_row_d_[bk] = 0;
+      for (uint32_t w = 0; w < ICACHE_WAY_NUM; ++w) tag_rd_data_q_[bk][w] = 0;
+    }
+    tag_rd_d_valid_ = false;
+    dem_tag_rdy_ = false;
     fdip_pair_miss_en_q_ = false; fdip_pair_miss_va_q_ = 0;
     fdip_dc_req_v_ = false; fdip_dc_req_addr_ = 0;
     dc_req_v_q_ = false; dc_req_addr_q_ = 0;
@@ -605,6 +729,19 @@ void ICacheTop::seq() {
     }
   }
   itlb.seq();   // (the kill step does not use the ITLB: a second seq would be a no-op)
+  // S4a: latch synchronous 1RW Tag SRAM reads at posedge BEFORE writes (strictly mutually exclusive per bank!)
+  if (!edge_.reset && tag_rd_d_valid_) {
+    for (uint32_t bk = 0; bk < 2; ++bk) {
+      tag_rd_v_q_[bk] = tag_rd_v_d_[bk];
+      tag_rd_row_q_[bk] = tag_rd_row_d_[bk];
+      if (tag_rd_v_d_[bk]) {
+        const uint32_t sidx = (tag_rd_row_d_[bk] << 1) | bk;
+        const auto &tp = tags_.peek_row(sidx);
+        for (uint32_t w = 0; w < ICACHE_WAY_NUM; ++w) tag_rd_data_q_[bk][w] = tp.chunks[w][0];
+      }
+    }
+  }
+  tag_rd_d_valid_ = false;
   bool demand_tw_we = false;
   for (int s = 0; s < edge_.n; ++s) {
     const auto &tw = edge_.tw[s];
@@ -636,7 +773,10 @@ void ICacheTop::seq() {
     if (fdip_d_valid_) fdip_q_ = fdip_d_;
     if (fdip_inst_en_ && !demand_tw_we) {
       const uint32_t idx = fdip_inst_idx_ & (ICACHE_SET_NUM - 1u);
-      if (!peek_hit(idx, fdip_inst_ptag_)) {
+      if (peek_hit(idx, fdip_inst_ptag_)) {
+        fatal("[icache_top] ERROR: S4a FB_WR duplicate tag detected after FB_CMP\n");
+      }
+      {
         const auto &vp = valid_.peek_row(idx);
         int way = -1;
         for (int w = 0; w < ICACHE_WAY_NUM; ++w) if (!vp.chunks[w][0]) { way = w; break; }

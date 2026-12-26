@@ -597,31 +597,33 @@ void ICache::eval_state_machine() {
       }
 
       uint32_t index = (io.in.pc >> offset_bits) & (set_num - 1u);
-      capture_lookup_meta_result(io.in.ppn & PPN_MASK, /*compare_valid=*/true);
-      capture_lookup_data_result();
-      if (lookup_hit_valid_w && icache_repl_mode() != 0) {
-        io.table_write.touch_we = true;
-        io.table_write.touch_fill = false;
-        io.table_write.touch_index = index;
-        io.table_write.touch_way = lookup_hit_way_w;
+      if (io.in.tag_rdy) {
+        capture_lookup_meta_result(io.in.ppn & PPN_MASK, /*compare_valid=*/true);
+        capture_lookup_data_result();
+        if (lookup_hit_valid_w && icache_repl_mode() != 0) {
+          io.table_write.touch_we = true;
+          io.table_write.touch_fill = false;
+          io.table_write.touch_index = index;
+          io.table_write.touch_way = lookup_hit_way_w;
+        }
+        if (lookup_hit_valid_w && lookup_data_ready_w) {
+          io.out.ifu_resp_paddr = (static_cast<uint64_t>(io.in.ppn & PPN_MASK) << 12) | (io.out.ifu_resp_pc & 0xFFFULL);
+          io.out.ifu_resp_valid = true;
+          io.out.ifu_page_fault = false;
+          req_ready_w = true;
+          fast_bypass_fire = true;
+          state_next = IDLE;
+          break;
+        } else if (lookup_hit_valid_w) {
+          io.out.lookup_data_req_valid = true;
+          io.out.lookup_data_req_index = index;
+          io.out.lookup_data_req_way = lookup_hit_way_w;
+          req_ready_w = false;
+          state_next = IDLE;
+          break;
+        }
       }
-      if (lookup_hit_valid_w && lookup_data_ready_w) {
-        io.out.ifu_resp_paddr = (static_cast<uint64_t>(io.in.ppn & PPN_MASK) << 12) | (io.out.ifu_resp_pc & 0xFFFULL);
-        io.out.ifu_resp_valid = true;
-        io.out.ifu_page_fault = false;
-        req_ready_w = true;
-        fast_bypass_fire = true;
-        state_next = IDLE;
-        break;
-      } else if (lookup_hit_valid_w) {
-        io.out.lookup_data_req_valid = true;
-        io.out.lookup_data_req_index = index;
-        io.out.lookup_data_req_way = lookup_hit_way_w;
-        req_ready_w = false;
-        state_next = IDLE;
-        break;
-      }
-      // miss falls through to the registered request path below
+      // miss or !tag_rdy falls through to the registered request path below
     }
 
     if (io.regs.req_valid_r && io.in.ppn_valid) {
@@ -633,6 +635,14 @@ void ICache::eval_state_machine() {
         break;
       }
 
+      if (!io.in.tag_rdy) {
+        io.reg_write.ppn_r = io.in.ppn;
+        io.out.ifu_resp_valid = false;
+        req_ready_w = false;
+        state_next = IDLE;
+        io.out.ppn_ready = io.regs.req_valid_r;
+        break;
+      }
 
       capture_lookup_meta_result(io.in.ppn & PPN_MASK, /*compare_valid=*/true);
       capture_lookup_data_result();

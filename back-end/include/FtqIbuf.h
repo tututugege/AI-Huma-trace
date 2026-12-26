@@ -66,6 +66,7 @@ public:
   bool fa_head_fresh() const { return q_.fresh_v && !fa_empty() && (q_.fresh_slot == q_.ifu_ptr); }
   bool s2_empty() const { return q_.pd_ptr == q_.s2_ptr; }
   const FTQEntry &ifu_head() const { return q_.ftq_lookup_entries[q_.ifu_ptr]; }
+  const FTQEntry &ifu_next_head() const { return q_.ftq_lookup_entries[(q_.ifu_ptr + 1) & (FTQ_SIZE - 1)]; }
   const FTQEntry &pd_head() const { return q_.ftq_lookup_entries[q_.pd_ptr]; }
   uint32_t pd_idx() const { return q_.pd_ptr; }
   uint32_t s2_idx() const { return q_.s2_ptr; }

@@ -69,6 +69,7 @@ private:
     uint32_t index = 0, ptag = 0;
     uint32_t line[ICACHE_WORD_NUM] = {};
   };
+  enum class FbState : uint8_t { IDLE = 0, RD = 1, CMP = 2, WR = 3 };
   struct FdipState {
     FdipSlot slots[kFdipN]{};
     int sending = -1;
@@ -77,15 +78,17 @@ private:
     bool probe_v = false, probe_retry = false, probe_cancel = false;
     uint64_t probe_pa = 0;
     uint32_t probe_idx = 0;
-    // 1-cycle peek translation stage (icache_fdip.sv pk_v_q/pk_pa_q/pk_idx_q)
+    // 1-cycle peek translation + 1RW Tag SRAM read stage (icache_fdip.sv pk_v_q/pk_checked_q/pk_pa_q/pk_idx_q)
     bool pk_v = false;
+    bool pk_checked = false;
     uint64_t pk_pa = 0;
     uint32_t pk_idx = 0;
     // 1-cycle tag-array pre-filter stage (icache_fdip.sv pk_chk_v_q/pk_chk_pa_q/pk_chk_idx_q)
     bool pk_chk_v = false;
     uint64_t pk_chk_pa = 0;
     uint32_t pk_chk_idx = 0;
-    bool fb_v = false;
+    // 3-stage 1RW FDIP fill buffer FSM (IDLE -> RD -> CMP -> WR)
+    FbState fb_state = FbState::IDLE;
     uint32_t fb_idx = 0, fb_ptag = 0;
     uint32_t fb_line[ICACHE_WORD_NUM] = {};
   };
@@ -95,6 +98,14 @@ private:
   bool fdip_inst_en_ = false;
   uint32_t fdip_inst_idx_ = 0, fdip_inst_ptag_ = 0;
   uint32_t fdip_inst_line_[ICACHE_WORD_NUM] = {};
+  // S4a: 2-bank (even/odd) synchronous 1RW Tag SRAM read output pipeline (matches icache_tag_bank.sv)
+  bool tag_rd_v_q_[2] = {false, false};
+  uint32_t tag_rd_row_q_[2] = {0, 0};
+  uint32_t tag_rd_data_q_[2][ICACHE_WAY_NUM] = {};
+  bool tag_rd_v_d_[2] = {false, false};
+  uint32_t tag_rd_row_d_[2] = {0, 0};
+  bool tag_rd_d_valid_ = false;
+  bool dem_tag_rdy_ = false;
   bool fdip_pair_miss_en_ = false;
   pc_t fdip_pair_miss_va_ = 0;
   // 1-cycle register on Block-B miss enqueue into FDIP (icache.sv b_miss_en_q/b_miss_va_q)

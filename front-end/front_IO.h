@@ -75,9 +75,12 @@ struct ICacheIn {
   wire<1> fence_i;
   // cancel in-flight/front-end-visible request state only; keep cache contents
   wire<1> invalidate_req;
-  // from BPU
+  // from BPU / FTQ
   wire<1> icache_read_valid;
   fetch_addr_t fetch_address;
+  // S4a: next-cycle F0 synchronous 1RW Tag SRAM pre-launch hint (next_ifu_pc[13:5])
+  wire<1> pre_rd_valid;
+  uint16_t pre_rd_pc_lo;
 };
 
 struct ICacheOut {
@@ -162,6 +165,9 @@ struct FetchAddrFifoOut {
   wire<1> empty;
   wire<1> read_valid;      // an address was popped from Unified FTQ-64 at ifu_ptr this cycle
   fetch_addr_t fetch_address;
+  // S4a: next-cycle F0 synchronous 1RW Tag SRAM pre-launch hint (next_ifu_pc[13:5])
+  wire<1> pre_rd_valid;
+  uint16_t pre_rd_pc_lo;
 };
 
 #endif
