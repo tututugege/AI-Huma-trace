@@ -14,7 +14,7 @@ CFLAGS  := -march=$(ARCH) -mabi=$(ABI) -mcmodel=medany -O2 -ffreestanding -fno-b
 LDFLAGS := -T link.ld -Wl,--no-warn-rwx-segments
 
 BUILD   := build
-TESTS   := priv_csr_trap priv_irq_platform priv_d09_wbuf_race priv_isa_tier1 priv_ebreak_trap rva23_light_test
+TESTS   := priv_csr_trap priv_irq_platform priv_d09_wbuf_race priv_isa_tier1 priv_ebreak_trap rva23_light_test zfa_zfhmin_test zihpm_sscofpmf_test
 
 .PHONY: all clean
 
@@ -43,6 +43,12 @@ $(BUILD)/priv_ebreak_trap.elf: start.S trap_helpers.S priv_ebreak_trap.c priv_co
 $(BUILD)/rva23_light_test.elf: start.S trap_helpers.S rva23_helpers.S rva23_light_test.c priv_common.h link.ld | $(BUILD)
 	$(CC) $(CFLAGS) $(LDFLAGS) start.S trap_helpers.S rva23_helpers.S rva23_light_test.c -o $@
 
+$(BUILD)/zfa_zfhmin_test.elf: start.S trap_helpers.S zfa_zfhmin_helpers.S zfa_zfhmin_test.c priv_common.h link.ld | $(BUILD)
+	$(CC) $(CFLAGS) $(LDFLAGS) start.S trap_helpers.S zfa_zfhmin_helpers.S zfa_zfhmin_test.c -o $@
+
+$(BUILD)/zihpm_sscofpmf_test.elf: start.S trap_helpers.S zihpm_sscofpmf_helpers.S zihpm_sscofpmf_test.c priv_common.h link.ld | $(BUILD)
+	$(CC) $(CFLAGS) $(LDFLAGS) start.S trap_helpers.S zihpm_sscofpmf_helpers.S zihpm_sscofpmf_test.c -o $@
+
 $(BUILD)/%.bin: $(BUILD)/%.elf
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/$*.dump
@@ -65,6 +71,12 @@ $(BUILD)/priv_ebreak_trap_spike.elf: start.S trap_helpers.S priv_ebreak_trap.c p
 
 $(BUILD)/rva23_light_test_spike.elf: start.S trap_helpers.S rva23_helpers.S rva23_light_test.c priv_common.h link.ld | $(BUILD)
 	$(CC) $(CFLAGS) -DTARGET_SPIKE $(LDFLAGS) start.S trap_helpers.S rva23_helpers.S rva23_light_test.c -o $@
+
+$(BUILD)/zfa_zfhmin_test_spike.elf: start.S trap_helpers.S zfa_zfhmin_helpers.S zfa_zfhmin_test.c priv_common.h link.ld | $(BUILD)
+	$(CC) $(CFLAGS) -DTARGET_SPIKE $(LDFLAGS) start.S trap_helpers.S zfa_zfhmin_helpers.S zfa_zfhmin_test.c -o $@
+
+$(BUILD)/zihpm_sscofpmf_test_spike.elf: start.S trap_helpers.S zihpm_sscofpmf_helpers.S zihpm_sscofpmf_test.c priv_common.h link.ld | $(BUILD)
+	$(CC) $(CFLAGS) -DTARGET_SPIKE $(LDFLAGS) start.S trap_helpers.S zihpm_sscofpmf_helpers.S zihpm_sscofpmf_test.c -o $@
 
 clean:
 	rm -rf $(BUILD)

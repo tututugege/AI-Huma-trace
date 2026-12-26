@@ -262,13 +262,20 @@ static void test_zicntr(void) {
     int ok = 1;
     reset_state();
 
-    /* 3a: WARL masks: mcounteren=0x7, scounteren=0x7, mcountinhibit=0x5 */
+    /* 3a: WARL masks: AI-Huma has Zicntr + 8 Zihpm counters (0x7ff / 0x7fd); Spike has all 29 (0xffffffff / 0xfffffffd) */
+#ifdef TARGET_SPIKE
+    const uint64_t exp_counteren = 0xffffffffULL;
+    const uint64_t exp_inhibit   = 0xfffffffdULL;
+#else
+    const uint64_t exp_counteren = 0x7ffULL;
+    const uint64_t exp_inhibit   = 0x7fdULL;
+#endif
     CSRW(0x306, ~0ULL);
-    if (CSRR(0x306) != 0x7ULL) ok = 0;
+    if (CSRR(0x306) != exp_counteren) ok = 0;
     CSRW(0x106, ~0ULL);
-    if (CSRR(0x106) != 0x7ULL) ok = 0;
+    if (CSRR(0x106) != exp_counteren) ok = 0;
     CSRW(0x320, ~0ULL);
-    if (CSRR(0x320) != 0x5ULL) ok = 0;
+    if (CSRR(0x320) != exp_inhibit) ok = 0;
     CSRW(0x306, 0ULL);
     CSRW(0x106, 0ULL);
     CSRW(0x320, 0ULL);

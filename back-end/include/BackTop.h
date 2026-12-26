@@ -4,6 +4,7 @@
 #include "FTQ.h"
 #include "IO.h"
 #include "BackPorts.h"
+#include "Csr.h"
 #include "Idu.h"
 #include "Isu.h"
 #include "FtqIbuf.h"
@@ -54,7 +55,12 @@ public:
 
   void init();
   void pmu_sample();     // PMU (EXP-013): one cycle of the event bus, after the comb phases of the cycle
+  void hpm_sample(uint8_t dc_ld_hit_q, uint8_t dc_ld_miss_q);  // Zihpm/Sscofpmf: unconditional 20-event HPM bus
   void seq();
+
+  Csr::HpmBus hpm_bus{};
+  bool hpm_recov_q = false;
+  bool hpm_recov_flush_q = false;
 
   BackTop(SimContext *ctx) {
     this->ctx = ctx;

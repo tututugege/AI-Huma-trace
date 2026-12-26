@@ -39,6 +39,7 @@ struct Bridge::Entry {
   bool full_csr = false;
   std::vector<xlen_t> csr_full;  // only for SYSTEM instructions
   xlen_t ext_csr_full[8] = {};   // extended CSRs [21..28] for SYSTEM instructions
+  xlen_t hpm_csr_full[16] = {};  // HPM CSRs [29..44] (hpm_event[0..7], hpm_counter[0..7])
   bool has_undo = false;
   uint64_t undo_addr = 0;
   uint32_t undo_old = 0, undo_old_hi = 0;
@@ -91,12 +92,15 @@ inline xlen_t immS(uint32_t i) { return xs(sext((bits(i, 31, 25) << 5) | bits(i,
 
 // Undo one entry on a state copy (CSR/regs/pc/priv/reservation). Memory is the caller's job.
 void undo_into(RefCpuState &st, const xlen_t *trap_csr, bool full_csr,
-               const xlen_t *csr_full, const xlen_t *ext_csr_full, xlen_t minstret_before,
+               const xlen_t *csr_full, const xlen_t *ext_csr_full, const xlen_t *hpm_csr_full,
+               xlen_t minstret_before,
                xlen_t pc_before, uint8_t priv_before, bool rv,
                uint64_t ra, uint8_t rd, xlen_t rd_old) {
   if (full_csr) {
     std::memcpy(st.csr, csr_full, sizeof st.csr);
     std::memcpy(st.ext_csr, ext_csr_full, sizeof st.ext_csr);
+    std::memcpy(st.hpm_event, hpm_csr_full, sizeof st.hpm_event);
+    std::memcpy(st.hpm_counter, hpm_csr_full + 8, sizeof st.hpm_counter);
   } else {
     for (int i = 0; i < 8; i++) st.csr[kTrapCsr[i]] = trap_csr[i];
     st.ext_csr[7] = minstret_before;
@@ -232,11 +236,12 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
   e->f.is_br = (opcode == 0x63);
   e->f.rs2_value = gpr[rs2];
   e->f.rs1_value = gpr[rs1];
-  if (opcode == 0x73) {  // SYSTEM: save the whole CSR file (base + extended)
+  if (opcode == 0x73) {  // SYSTEM: save the whole CSR file (base + extended + HPM)
     e->full_csr = true;
     e->csr_full.resize(21);
     for (int i = 0; i < 21; i++) e->csr_full[i] = refcpu_csr(ctx_, i);
     for (int i = 0; i < 8; i++) e->ext_csr_full[i] = refcpu_csr(ctx_, 21 + i);
+    for (int i = 0; i < 16; i++) e->hpm_csr_full[i] = refcpu_csr(ctx_, 29 + i);
     e->f.csr_wdata = (funct3 & 4) ? rs1 : gpr[rs1];  // csrr*i: zimm in the rs1 field
   }
   // Destination register undo (x0 never changes)
@@ -423,7 +428,7 @@ const Fact &Bridge::dispatch(uint64_t uid, xlen_t pc, uint32_t inst, uint32_t le
     if (e->has_undo) { refcpu_store_word(ctx_, e->undo_addr, e->undo_old); if (e->undo_words == 2) refcpu_store_word(ctx_, e->undo_addr + 4, e->undo_old_hi); }
     e->has_undo = false;
     // A trap writes only pc, privilege and the trap CSRs; rd is untouched.
-    undo_into(after, e->trap_csr, e->full_csr, e->csr_full.data(), e->ext_csr_full, e->minstret_before,
+    undo_into(after, e->trap_csr, e->full_csr, e->csr_full.data(), e->ext_csr_full, e->hpm_csr_full, e->minstret_before,
               e->pc_before, e->priv_before, e->resv_valid_before, e->resv_addr_before, 0, 0);
     after.pc = pc + len;
     { bool tk; xlen_t nx;
@@ -499,7 +504,7 @@ void Bridge::rewind_after(int64_t uid) {
     Entry *e = chain_.back();
     chain_.pop_back();
     if (e->has_undo) { refcpu_store_word(ctx_, e->undo_addr, e->undo_old); if (e->undo_words == 2) refcpu_store_word(ctx_, e->undo_addr + 4, e->undo_old_hi); }
-    undo_into(st, e->trap_csr, e->full_csr, e->csr_full.data(), e->ext_csr_full, e->minstret_before,
+    undo_into(st, e->trap_csr, e->full_csr, e->csr_full.data(), e->ext_csr_full, e->hpm_csr_full, e->minstret_before,
               e->pc_before, e->priv_before, e->resv_valid_before, e->resv_addr_before, e->rd, e->rd_old);
     if (e->fp_rd) st.fpr[e->frd] = e->frd_old;
     if (e->fcsr_saved) st.fcsr = e->fcsr_old;

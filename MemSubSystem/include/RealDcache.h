@@ -75,6 +75,8 @@ public:
 
     bool load_retry_pending(int i) const { return q_.bank_retry.loads[i].valid; }
     bool store_retry_pending(int i) const { return q_.bank_retry.stores[i].valid; }
+    uint8_t pmu_dc_ld_hit_q() const { return pmu_dc_ld_hit_q_; }
+    uint8_t pmu_dc_ld_miss_q() const { return pmu_dc_ld_miss_q_; }
 
 private:
     struct FillReqMerge {
@@ -162,6 +164,8 @@ private:
         ProbeRegs probe;            // Scheme B 3-Color Tag Probe & Synonym Evict FSM
     };
     Regs q_, d;
+    uint8_t dc_ld_hit_d_ = 0, dc_ld_miss_d_ = 0;
+    uint8_t pmu_dc_ld_hit_q_ = 0, pmu_dc_ld_miss_q_ = 0;
     darr<SwbEntry, kMaxSwbEntries> swb_;
     uint32_t swb_valid_mask_ = 0;
     static constexpr int kProbePorts = 1 + (DCACHE_STORE_PORTS < 2 ? DCACHE_STORE_PORTS : 2); // {u_tag_fs_sram, u_tag_st_sram[0]} (zero mux on load Tag SRAMs)

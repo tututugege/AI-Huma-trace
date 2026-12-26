@@ -48,6 +48,13 @@ enum enum_number_csr_code {
   number_time = 0xc01,
   number_instret = 0xc02,
   number_timeh = 0xc81,
+  number_mhpmevent3 = 0x323,
+  number_mhpmevent31 = 0x33f,
+  number_mhpmcounter3 = 0xb03,
+  number_mhpmcounter31 = 0xb1f,
+  number_hpmcounter3 = 0xc03,
+  number_hpmcounter31 = 0xc1f,
+  number_scountovf = 0xda0,
 };
 
 enum enum_csr {
@@ -172,9 +179,18 @@ inline int cvt_number_to_csr(int csr_idx) {
 // commit broadcast. seq applies the commit's trap / xRET, the committed CSR write and the interrupt lines.
 class Csr {
 public:
+  // Per-cycle architectural/microarchitectural PMU increments wired unconditionally into Zihpm/Sscofpmf
+  // (indexed by PmuEvent id 0..42; mhpmevent selector = id + 1, 0 = disabled).
+  struct HpmBus {
+    static constexpr int kMaxEv = 48;
+    uint8_t ev[kMaxEv] = {};
+  };
+
   // Registers: read by the comb phases, updated only by seq (from the registers and this cycle's wires).
   struct Regs {
     reg<XLEN> CSR_RegFile[CSR_NUM];
+    reg<XLEN> hpm_event[HPM_NUM] = {};    // mhpmevent3..10 (OF|MINH|SINH|UINH|EV_SEL[7:0])
+    reg<XLEN> hpm_counter[HPM_NUM] = {};  // mhpmcounter3..10 (64-bit physical counters)
     reg<2> privilege  = 0b11;
     bool seip_ext     = false;   // D12: external SEIP line (PLIC/XPS_INTC), OR'd with seip_sw in CSR_RegFile[csr_mip]
     uint64_t mtime_q  = 0;       // 1-cycle registered CLINT mtime (matches RTL csr_regfile::regs_q[R_MTIME])
@@ -195,6 +211,7 @@ public:
     const CsrInterruptInjectIO *csr_interrupt_inject_io = nullptr;
     const RobCsrIO *rob2csr = nullptr;
     const RobBroadcastIO *rob_bcast = nullptr;
+    const HpmBus *hpm_ev = nullptr;
   } in;
 
   void init();
@@ -211,8 +228,27 @@ public:
   }
   reg<XLEN> read(int idx) const {
     if (idx == number_mip) return effective_mip();
-    if (idx == number_sip) return effective_mip() & (q_.CSR_RegFile[csr_mideleg] & reg<XLEN>(0x222u));
+    if (idx == number_sip) return effective_mip() & (q_.CSR_RegFile[csr_mideleg] & reg<XLEN>(0x2222u));
     if (idx == number_time) return q_.mtime_q;
+    if (idx == number_scountovf) {
+      reg<XLEN> ovf = 0;
+      for (int i = 0; i < HPM_NUM; i++) {
+        if ((q_.hpm_event[i] >> 63) & 1u) ovf |= (reg<XLEN>(1) << (3 + i));
+      }
+      return (q_.privilege == 3u) ? ovf : (ovf & q_.CSR_RegFile[csr_mcounteren]);
+    }
+    if (idx >= number_mhpmevent3 && idx <= number_mhpmevent31) {
+      const int k = idx - number_mhpmevent3;
+      return (k < HPM_NUM) ? q_.hpm_event[k] : reg<XLEN>(0);
+    }
+    if (idx >= number_mhpmcounter3 && idx <= number_mhpmcounter31) {
+      const int k = idx - number_mhpmcounter3;
+      return (k < HPM_NUM) ? q_.hpm_counter[k] : reg<XLEN>(0);
+    }
+    if (idx >= number_hpmcounter3 && idx <= number_hpmcounter31) {
+      const int k = idx - number_hpmcounter3;
+      return (k < HPM_NUM) ? q_.hpm_counter[k] : reg<XLEN>(0);
+    }
     return q_.CSR_RegFile[cvt_number_to_csr(idx)];
   }   // the read port (a combinational read of the register file)
 

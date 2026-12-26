@@ -129,7 +129,8 @@ static inline void report_fail(const char *id, const char *msg) {
 #define IRQ_MSIP (1ULL << 3)
 #define IRQ_STIP (1ULL << 5)
 #define IRQ_MTIP (1ULL << 7)
-#define IRQ_SEIP (1ULL << 9)
-#define IRQ_MEIP (1ULL << 11)
+#define IRQ_SEIP   (1ULL << 9)
+#define IRQ_MEIP   (1ULL << 11)
+#define IRQ_LCOFIP (1ULL << 13)
 
 #define CAUSE_IRQ_BIT (1ULL << 63)

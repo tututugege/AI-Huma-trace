@@ -314,8 +314,8 @@ struct CsrStatusIO {
   wire<XLEN> satp = {};
   wire<2> privilege = {};
   wire<1> menvcfg_stce = {};
-  wire<3> mcounteren = {};
-  wire<3> scounteren = {};
+  wire<11> mcounteren = {};
+  wire<11> scounteren = {};
 };
 
 // What the commit does to the CSR file at the clock edge (Csr::seq): the interrupt is taken, a CSR instruction writes

@@ -31,10 +31,10 @@ inline bool is_semihost_marker(xlen_t pc) {
 inline bool rob_is_complete(const Uop &u) { return u.cplt_mask == u->expect_mask; }
 inline InstType rob_type(const Uop &u) { return decode_inst_type(u->type); }
 inline bool rob_is_exception(const Uop &u) { return rob_is_mem_fault(u) || u.illegal_inst || rob_type(u) == ECALL; }
-// D01/D02/D05/D07 + Sstc/Zicntr/Zawrs/Svinval: ROB-head commit-time privilege/RO/TVM/TW/TSR/counteren check
+// D01/D02/D05/D07 + Sstc/Zicntr/Zihpm/Sscofpmf/Zawrs/Svinval: ROB-head commit-time privilege/RO/TVM/TW/TSR/counteren check
 // against committed CSR status (mirrors RTL rob_pkg::rob_is_sys_priv_illegal / rob_is_csr_word_illegal).
 inline bool rob_is_priv_illegal(const Uop &u, uint8_t priv, xlen_t mstatus,
-                                bool menvcfg_stce, uint8_t mcounteren, uint8_t scounteren) {
+                                bool menvcfg_stce, uint16_t mcounteren, uint16_t scounteren) {
   const InstType t = rob_type(u);
   const bool tvm = ((mstatus >> 20) & 1u) != 0;
   const bool tw  = ((mstatus >> 21) & 1u) != 0;
@@ -49,10 +49,10 @@ inline bool rob_is_priv_illegal(const Uop &u, uint8_t priv, xlen_t mstatus,
     const bool stimecmp_ill = (csr_addr == number_stimecmp) && (priv == 1u) &&
                               !(menvcfg_stce && ((mcounteren & 2u) != 0));
     bool cntr_ill = false;
-    if (csr_addr == number_cycle || csr_addr == number_time || csr_addr == number_instret) {
+    if (csr_addr >= number_cycle && csr_addr <= number_hpmcounter31) {
       const uint32_t cbit = csr_addr - number_cycle;
-      if (priv == 1u) cntr_ill = ((mcounteren >> cbit) & 1u) == 0;
-      else if (priv == 0u) cntr_ill = (((mcounteren & scounteren) >> cbit) & 1u) == 0;
+      if (priv == 1u) cntr_ill = (cbit >= 11u) || (((mcounteren >> cbit) & 1u) == 0);
+      else if (priv == 0u) cntr_ill = (cbit >= 11u) || ((((mcounteren & scounteren) >> cbit) & 1u) == 0);
     }
     return (priv < min_priv) || ro_we || tvm_satp || stimecmp_ill || cntr_ill;
   }
@@ -186,8 +186,8 @@ void Rob::commit() {
   const uint8_t cur_priv = static_cast<uint8_t>(csr_state().status.privilege);
   const xlen_t cur_mstatus = csr_state().status.mstatus;
   const bool cur_stce = static_cast<bool>(csr_state().status.menvcfg_stce);
-  const uint8_t cur_mcounteren = static_cast<uint8_t>(csr_state().status.mcounteren);
-  const uint8_t cur_scounteren = static_cast<uint8_t>(csr_state().status.scounteren);
+  const uint16_t cur_mcounteren = static_cast<uint16_t>(csr_state().status.mcounteren);
+  const uint16_t cur_scounteren = static_cast<uint16_t>(csr_state().status.scounteren);
   int n = 0;
   bool single = false;
   bool h_priv_ill = false;

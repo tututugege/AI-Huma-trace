@@ -76,6 +76,8 @@ void RealDcache::init() {
     g_vipt_dc.init_once();
     q_.probe = {};
     d.probe = {};
+    dc_ld_hit_d_ = dc_ld_miss_d_ = 0;
+    pmu_dc_ld_hit_q_ = pmu_dc_ld_miss_q_ = 0;
     syn_after_s2_ = {};
     p2_clear_inflight_w_ = 0;
     for (int p = 0; p < kProbePorts; ++p) {
@@ -754,6 +756,8 @@ void RealDcache::stage2() {
     out.dcache2wb->dirty_info.valid = false;
     out.dcache2mshr->fill_resp = {};
     syn_after_s2_ = q.probe.syn;
+    dc_ld_hit_d_ = 0;
+    dc_ld_miss_d_ = 0;
     p2_clear_inflight_w_ = 0;
     syn_inval_ = {};
     probe_evict_swb_valid_ = false;
@@ -1042,6 +1046,7 @@ void RealDcache::stage2() {
         }else if (hit_way >= 0 ) {
             g_vipt_dc.on_load_l1_hit(slot.addr, f.set_idx, static_cast<uint8_t>(hit_way));
             if (!slot.perf_replay && dcache_req_id_is_lsu(slot.req_id)) {
+                dc_ld_hit_d_++;
                 g_pf_stats.demand_hit++;
                 if (arrays.pf_array[f.set_idx][hit_way]) {        // first use of a prefetched line
                     arrays.pf_array[f.set_idx][hit_way] = false;
@@ -1073,6 +1078,7 @@ void RealDcache::stage2() {
                 continue;
             }
             if (!slot.perf_replay && dcache_req_id_is_lsu(slot.req_id)) {
+                dc_ld_miss_d_++;
                 g_pf_stats.demand_miss++;
                 pf.acc[i] = PfAccess{true, slot.addr, true, false, slot.pc, slot.va};
             }
@@ -1298,6 +1304,8 @@ void RealDcache::seq() {
         else swb_valid_mask_ &= ~(1u << k);
     });
     q_ = d;
+    pmu_dc_ld_hit_q_ = dc_ld_hit_d_;
+    pmu_dc_ld_miss_q_ = dc_ld_miss_d_;
     if (g_vipt_dc.enabled) {
         std::memcpy(s1s2_store_dbg_cur_, s1s2_store_dbg_nxt_, sizeof(s1s2_store_dbg_cur_));
         std::memcpy(retry_store_dbg_cur_, retry_store_dbg_nxt_, sizeof(retry_store_dbg_cur_));

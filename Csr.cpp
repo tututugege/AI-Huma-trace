@@ -15,13 +15,14 @@ constexpr xlen_t kMstatusReset = 0x0000000A00000000ull;
 constexpr xlen_t kMedelegWriteMask = 0x000000000000b3feull;  // D10: Spike RV64GC+Sv39 WARL mask
 constexpr xlen_t kMenvcfgWriteMask = 0x8000000000000001ull;  // RVA22/23: STCE (bit 63) | FIOM (bit 0)
 constexpr xlen_t kSenvcfgWriteMask = 0x0000000000000001ull;  // RVA22/23: FIOM (bit 0)
-constexpr xlen_t kCounterenWriteMask = 0x0000000000000007ull;     // Zicntr: IR | TM | CY
-constexpr xlen_t kMcountinhibitWriteMask = 0x0000000000000005ull; // Zicntr: IR (bit 2) | CY (bit 0)
+constexpr xlen_t kCounterenWriteMask = 0x00000000000007ffull;     // Zicntr + 8 Zihpm counters (bits 0..10)
+constexpr xlen_t kMcountinhibitWriteMask = 0x00000000000007fdull; // Zicntr + 8 Zihpm counters (bit 1 hardwired 0)
+constexpr xlen_t kMhpmeventWriteMask = 0xf0000000000000ffull;     // Sscofpmf: OF[63]|MINH[62]|SINH[61]|UINH[60]|EV_SEL[7:0]
 constexpr xlen_t kMenvcfgStce = xlen_t(1) << 63;
-// Interrupt CSRs per the privileged spec (no N extension, same as the function model):
-// mie holds SSIE/MSIE/STIE/MTIE/SEIE/MEIE (0xaaa); mip SW-writable bits are SSIP/STIP/SEIP (0x222, D11);
-// mideleg holds SSI/STI/SEI (0x222); sip can only write SSIP (0x2).
-constexpr uint32_t kMipWriteMask = 0x00000222u, kMieMask = 0x00000aaau, kDelegBits = 0x00000222u;
+// Interrupt CSRs per the privileged spec + Sscofpmf (no N extension, same as the function model):
+// mie holds SSIE/MSIE/STIE/MTIE/SEIE/MEIE/LCOFIE (0x2aaa); mip SW-writable bits are SSIP/STIP/SEIP/LCOFIP (0x2222);
+// mideleg holds SSI/STI/SEI/LCOFI (0x2222); sip can write SSIP and LCOFIP (0x2002) when delegated.
+constexpr uint32_t kMipWriteMask = 0x00002222u, kMieMask = 0x00002aaau, kDelegBits = 0x00002222u, kSipWriteMask = 0x00002002u;
 
 inline xlen_t eff_mip(const Csr::Regs &q) {
   xlen_t m = q.CSR_RegFile[csr_mip] | (q.seip_ext ? xlen_t(MIP_SEIP) : xlen_t(0));
@@ -31,13 +32,13 @@ inline xlen_t eff_mip(const Csr::Regs &q) {
   return m;
 }
 
-// Interrupts that can be taken now, split by the privilege level that handles them (D16).
+// Interrupts that can be taken now, split by the privilege level that handles them (D16 + Sscofpmf).
 struct IrqState {
   bool m_ext, m_sw, m_timer;
-  bool m_s_ext, m_s_sw, m_s_timer;  // undelegated S-level IRQs handled in M-mode
-  bool s_ext, s_sw, s_timer;        // delegated S-level IRQs handled in S-mode
-  bool to_m() const { return m_ext || m_sw || m_timer || m_s_ext || m_s_sw || m_s_timer; }
-  bool to_s() const { return s_ext || s_sw || s_timer; }
+  bool m_s_ext, m_s_sw, m_s_timer, m_lcof;  // undelegated S/LCOFI IRQs handled in M-mode
+  bool s_ext, s_sw, s_timer, s_lcof;        // delegated S/LCOFI IRQs handled in S-mode
+  bool to_m() const { return m_ext || m_sw || m_timer || m_s_ext || m_s_sw || m_s_timer || m_lcof; }
+  bool to_s() const { return s_ext || s_sw || s_timer || s_lcof; }
 };
 
 IrqState eval_interrupts(xlen_t mstatus, xlen_t mie, xlen_t mip, xlen_t mideleg, uint32_t priv) {
@@ -51,15 +52,18 @@ IrqState eval_interrupts(xlen_t mstatus, xlen_t mie, xlen_t mip, xlen_t mideleg,
       ((pending & MIP_SEIP) != 0) && !(mideleg & MIP_SEIP) && m_enable,
       ((pending & MIP_SSIP) != 0) && !(mideleg & MIP_SSIP) && m_enable,
       ((pending & MIP_STIP) != 0) && !(mideleg & MIP_STIP) && m_enable,
+      ((pending & MIP_LCOFIP) != 0) && !(mideleg & MIP_LCOFIP) && m_enable,
       ((pending & MIP_SEIP) != 0) && ((mideleg & MIP_SEIP) != 0) && s_enable,
       ((pending & MIP_SSIP) != 0) && ((mideleg & MIP_SSIP) != 0) && s_enable,
       ((pending & MIP_STIP) != 0) && ((mideleg & MIP_STIP) != 0) && s_enable,
+      ((pending & MIP_LCOFIP) != 0) && ((mideleg & MIP_LCOFIP) != 0) && s_enable,
   };
 }
 }  // namespace
 
 void Csr::init() {
   for (int i = 0; i < CSR_NUM; i++) q_.CSR_RegFile[i] = 0;
+  for (int i = 0; i < HPM_NUM; i++) { q_.hpm_event[i] = 0; q_.hpm_counter[i] = 0; }
   q_.CSR_RegFile[csr_misa] = (xlen_t(2) << 62) | (0x14112B | (kRvc ? 4 : 0));   // MXL = 2: U/S/M, RV64 I/A/M/B/F/D
   q_.CSR_RegFile[csr_mstatus] = kMstatusReset;
   q_.CSR_RegFile[csr_sstatus] = kMstatusReset & kSstatusMask;
@@ -78,8 +82,8 @@ void Csr::refresh() {
   status.satp = q.CSR_RegFile[csr_satp];
   status.privilege = q.privilege;
   status.menvcfg_stce = (q.CSR_RegFile[csr_menvcfg] & kMenvcfgStce) != 0;
-  status.mcounteren = static_cast<uint8_t>(q.CSR_RegFile[csr_mcounteren] & 0x7u);
-  status.scounteren = static_cast<uint8_t>(q.CSR_RegFile[csr_scounteren] & 0x7u);
+  status.mcounteren = static_cast<uint16_t>(q.CSR_RegFile[csr_mcounteren] & 0x7ffu);
+  status.scounteren = static_cast<uint16_t>(q.CSR_RegFile[csr_scounteren] & 0x7ffu);
   const IrqState irq = eval_interrupts(q.CSR_RegFile[csr_mstatus], q.CSR_RegFile[csr_mie], eff_mip(q),
                                        q.CSR_RegFile[csr_mideleg], q.privilege);
   irq_req_ = irq.to_m() || irq.to_s();
@@ -159,13 +163,14 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
     if (d) d->CSR_RegFile[csr_mepc] = rb.pc;
     const bool is_irq = m_irq;
     xlen_t cause = is_irq ? (xlen_t(1) << (XLEN - 1)) : xlen_t(0);
-    // D16/D17/D18: strict priority MEI(11)>MSI(3)>MTI(7)>SEI_M(9)>SSI_M(1)>STI_M(5); m_ecall unconditionally 11
+    // D16/D17/D18 + Sscofpmf: strict priority MEI(11)>MSI(3)>MTI(7)>SEI_M(9)>SSI_M(1)>STI_M(5)>LCOFI_M(13)
     cause += (resp && irq.m_ext) ? 11
              : (resp && irq.m_sw) ? 3
              : (resp && irq.m_timer) ? 7
              : (resp && irq.m_s_ext) ? 9
              : (resp && irq.m_s_sw) ? 1
              : (resp && irq.m_s_timer) ? 5
+             : (resp && irq.m_lcof) ? 13
              : m_ecall ? 11
              : (u_ecall && !d_uecall) ? 8
              : (s_ecall && !d_secall) ? 9
@@ -192,10 +197,11 @@ Csr::TrapOut Csr::exception(const Regs &q, Regs *d) const {
     if (d) d->CSR_RegFile[csr_sepc] = rb.pc;
     const bool is_irq = s_irq;
     xlen_t cause = is_irq ? (xlen_t(1) << (XLEN - 1)) : xlen_t(0);
-    // D17: strict S-mode interrupt priority SEI(9)>SSI(1)>STI(5)
+    // D17 + Sscofpmf: strict S-mode interrupt priority SEI(9)>SSI(1)>STI(5)>LCOFI(13)
     cause += (resp && irq.s_ext) ? 9
              : (resp && irq.s_sw) ? 1
              : (resp && irq.s_timer) ? 5
+             : (resp && irq.s_lcof) ? 13
              : (s_ecall && d_secall) ? 9
              : (u_ecall && d_uecall) ? 8
              : (pf_inst && d_pf_inst) ? 12
@@ -249,11 +255,34 @@ void Csr::csr_write(const Regs &q, Regs &d) {
   if (!(w.commit && w.we)) return;
 
   const int csr_idx = w.idx;
-  // D02/D03: mhartid and misa (plus mandatory RO-0 Machine Info CSRs and RO Zicntr aliases) are hardwired read-only
+  // D02/D03: mhartid and misa (plus mandatory RO-0 Machine Info CSRs and RO Zicntr/Zihpm/Sscofpmf aliases) are read-only
   if (csr_idx == number_mhartid || csr_idx == number_misa) return;
   if (csr_idx == number_mvendorid || csr_idx == number_marchid ||
       csr_idx == number_mimpid || csr_idx == number_mconfigptr) return;
-  if (csr_idx == number_cycle || csr_idx == number_time || csr_idx == number_instret) return;
+  if (csr_idx == number_cycle || csr_idx == number_time || csr_idx == number_instret ||
+      csr_idx == number_scountovf || (csr_idx >= number_hpmcounter3 && csr_idx <= number_hpmcounter31)) return;
+
+  // Zihpm + Sscofpmf: mhpmevent3..31 and mhpmcounter3..31 (3..10 physical, 11..31 WARL-0)
+  if (csr_idx >= number_mhpmevent3 && csr_idx <= number_mhpmevent31) {
+    const int k = csr_idx - number_mhpmevent3;
+    if (k >= HPM_NUM) return;
+    const xlen_t old_val = q.hpm_event[k];
+    xlen_t wdata = w.wdata;
+    if (w.wcmd == CSR_S) wdata = (wdata | old_val);
+    else if (w.wcmd == CSR_C) wdata = (~wdata & old_val);
+    d.hpm_event[k] = wdata & kMhpmeventWriteMask;
+    return;
+  }
+  if (csr_idx >= number_mhpmcounter3 && csr_idx <= number_mhpmcounter31) {
+    const int k = csr_idx - number_mhpmcounter3;
+    if (k >= HPM_NUM) return;
+    const xlen_t old_val = q.hpm_counter[k];
+    xlen_t wdata = w.wdata;
+    if (w.wcmd == CSR_S) wdata = (wdata | old_val);
+    else if (w.wcmd == CSR_C) wdata = (~wdata & old_val);
+    d.hpm_counter[k] = wdata;
+    return;
+  }
 
   // D12: for mip/sip RMW, old_val reads stored software bits (seip_sw only, NOT seip_ext).
   const xlen_t deleg = q.CSR_RegFile[csr_mideleg] & kDelegBits;
@@ -275,11 +304,11 @@ void Csr::csr_write(const Regs &q, Regs &d) {
   if (csr_idx == number_mie || csr_idx == number_sie) {
     write_pair(csr_mie, csr_sie, csr_idx == number_sie, kMieMask, deleg, deleg);
   } else if (csr_idx == number_mip || csr_idx == number_sip) {
-    // D11 + Sstc: mip software write mask is 0x222 (0x202 when menvcfg.STCE == 1, STIP is RO to SW)
+    // D11 + Sstc + Sscofpmf: mip SW write mask is 0x2222 (0x2202 when menvcfg.STCE == 1); sip writes SSIP|LCOFIP (0x2002) & deleg
     const xlen_t mip_wmask = ((q.CSR_RegFile[csr_menvcfg] & kMenvcfgStce) != 0)
                                  ? (xlen_t(kMipWriteMask) & ~xlen_t(MIP_STIP))
                                  : xlen_t(kMipWriteMask);
-    write_pair(csr_mip, csr_sip, csr_idx == number_sip, mip_wmask, MIP_SSIP & deleg, deleg);
+    write_pair(csr_mip, csr_sip, csr_idx == number_sip, mip_wmask, xlen_t(kSipWriteMask) & deleg, deleg);
     d.CSR_RegFile[csr_sip] = eff_mip(d) & deleg;
   } else if (csr_idx == number_mideleg) {
     d.CSR_RegFile[csr_mideleg] = wdata & kDelegBits;
@@ -342,6 +371,36 @@ void Csr::seq() {
   }
   if (!minstret_wr && ((q.CSR_RegFile[csr_mcountinhibit] & 4u) == 0) && in.rob2csr->retire_cnt != 0) {
     q_.CSR_RegFile[csr_minstret] = q.CSR_RegFile[csr_minstret] + in.rob2csr->retire_cnt;
+  }
+  // Zihpm + Sscofpmf: 8 physical 64-bit counters (hpmcounter3..10), OF[63], LCOFI IRQ #13 pulse into mip[13]
+  if (in.hpm_ev != nullptr) {
+    const xlen_t inh_reg = q.CSR_RegFile[csr_mcountinhibit];
+    bool any_lcofi = false;
+    for (int i = 0; i < HPM_NUM; i++) {
+      const bool wr_cnt = in.rob2csr->commit && in.rob2csr->we && (in.rob2csr->idx == (number_mhpmcounter3 + i));
+      const bool wr_ev  = in.rob2csr->commit && in.rob2csr->we && (in.rob2csr->idx == (number_mhpmevent3 + i));
+      const xlen_t ev   = q.hpm_event[i];
+      const uint32_t sel = static_cast<uint32_t>(ev & 0xFFu);
+      const bool inh_cnt = ((inh_reg >> (3 + i)) & 1u) != 0;
+      const bool inh_priv = (q.privilege == 3u && ((ev >> 62) & 1u)) ||
+                            (q.privilege == 1u && ((ev >> 61) & 1u)) ||
+                            (q.privilege == 0u && ((ev >> 60) & 1u));
+      const uint64_t inc = (sel >= 1u && sel <= static_cast<uint32_t>(HpmBus::kMaxEv))
+                               ? static_cast<uint64_t>(in.hpm_ev->ev[sel - 1u])
+                               : 0ull;
+      if (!wr_cnt && !inh_cnt && !inh_priv && inc != 0ull) {
+        const uint64_t old_v = q.hpm_counter[i];
+        const uint64_t new_v = old_v + inc;
+        q_.hpm_counter[i] = new_v;
+        if (new_v < old_v && !wr_ev && (((ev >> 63) & 1u) == 0)) {
+          q_.hpm_event[i] |= (xlen_t(1) << 63);
+          any_lcofi = true;
+        }
+      }
+    }
+    if (any_lcofi) {
+      q_.CSR_RegFile[csr_mip] |= xlen_t(MIP_LCOFIP);
+    }
   }
   q_.CSR_RegFile[csr_sip] = eff_mip(q_) & (q_.CSR_RegFile[csr_mideleg] & kDelegBits);
   refresh();

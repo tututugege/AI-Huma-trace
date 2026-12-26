@@ -209,3 +209,77 @@ void BackTop::pmu_sample() {
 
   p.finish_cycle();
 }
+
+// Unconditional 20-event HPM bus for Zihpm + Sscofpmf (mirrors RTL pmu_ev_core.sv + registered dcache_s2_ld).
+// Runs every cycle regardless of PMU=1 so architectural mhpmcounter3..10 always see real hardware events.
+void BackTop::hpm_sample(uint8_t dc_ld_hit_q, uint8_t dc_ld_miss_q) {
+  hpm_bus = {};
+  const bool no_commit = rob->out.rob_bcast.interrupt || rob->out.rob_bcast.flush_self || rob->out.rob_bcast.exception;
+  uint8_t n_ret = 0, n_ld = 0, n_st = 0, n_br = 0, n_jmp = 0;
+  if (!no_commit) {
+    for (int i = 0; i < COMMIT_WIDTH; i++) {
+      const auto &ce = rob->out.rob_commit.commit_entry[i];
+      if (!ce.valid) continue;
+      n_ret++;
+      const InstType t = decode_inst_type(ce.uop->type);
+      if (t == LOAD || t == AMO) n_ld++;
+      if (t == STORE || t == AMO) n_st++;
+      if (t == BR) n_br++;
+      if (t == JAL || t == JALR) n_jmp++;
+    }
+  }
+  const bool disp_flush = static_cast<bool>(rob->out.rob_bcast_d.flush);
+  const bool br_misp = static_cast<bool>(idu->out.dec_bcast.mispred);
+  const bool kill = disp_flush || br_misp;
+  uint8_t n_fire = 0, n_killed = 0, n_blocked = 0, n_empty = 0;
+  bool blk = false;
+  bool any_slot_valid = false;
+  for (int i = 0; i < DECODE_WIDTH; i++) {
+    const bool sv = static_cast<bool>(dis->q().inst_valid[i]);
+    const bool sf = static_cast<bool>(dis->out.dis2rob.dis_fire[i]);
+    any_slot_valid |= sv;
+    if (sf) {
+      n_fire++;
+    } else if (!kill && (blk || sv)) {
+      blk = true;
+      n_blocked++;
+    } else if (kill && sv) {
+      n_killed++;
+    } else {
+      n_empty++;
+    }
+  }
+  const bool recov_now = hpm_recov_q || kill;
+  const bool recov_by_flush = kill ? disp_flush : hpm_recov_flush_q;
+
+  hpm_bus.ev[PMU_CYCLES] = 1;
+  hpm_bus.ev[PMU_INSTRET] = n_ret;
+  hpm_bus.ev[PMU_COMMIT_LOAD] = n_ld;
+  hpm_bus.ev[PMU_COMMIT_STORE] = n_st;
+  hpm_bus.ev[PMU_COMMIT_BRANCH] = n_br;
+  hpm_bus.ev[PMU_COMMIT_JUMP] = n_jmp;
+  hpm_bus.ev[PMU_CYC_COMMIT_ZERO] = (n_ret == 0) ? 1 : 0;
+  hpm_bus.ev[PMU_CYC_COMMIT_FULL] = (n_ret == COMMIT_WIDTH) ? 1 : 0;
+  hpm_bus.ev[PMU_SLOT_FIRE] = n_fire;
+  hpm_bus.ev[PMU_SLOT_KILLED] = n_killed;
+  hpm_bus.ev[PMU_SLOT_FE_EMPTY] = n_empty;
+  if (recov_now) {
+    hpm_bus.ev[PMU_SLOT_FE_RECOV_FLUSH] = recov_by_flush ? n_empty : 0;
+    hpm_bus.ev[PMU_SLOT_FE_RECOV_MISPRED] = recov_by_flush ? 0 : n_empty;
+  }
+  hpm_bus.ev[PMU_SLOT_BE] = n_blocked;
+  hpm_bus.ev[PMU_BR_MISPRED] = br_misp ? 1 : 0;
+  hpm_bus.ev[PMU_FLUSH_EXCEPTION] = (rob->out.rob_bcast.flush && rob->out.rob_bcast.exception) ? 1 : 0;
+  hpm_bus.ev[PMU_FLUSH_OTHER] = (rob->out.rob_bcast.flush && !rob->out.rob_bcast.exception) ? 1 : 0;
+  hpm_bus.ev[PMU_CYC_RECOVERING] = hpm_recov_q ? 1 : 0;
+  hpm_bus.ev[PMU_DC_LD_HIT] = dc_ld_hit_q;
+  hpm_bus.ev[PMU_DC_LD_MISS] = dc_ld_miss_q;
+
+  // Update recovery state FF (exact mirror of RTL pmu_ev_core.sv)
+  if (rob->out.rob_bcast.flush || br_misp) {
+    hpm_recov_q = true;
+    hpm_recov_flush_q = static_cast<bool>(rob->out.rob_bcast.flush);
+  } else if (any_slot_valid) {
+    hpm_recov_q = false;
+  }
+}

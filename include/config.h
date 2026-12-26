@@ -313,6 +313,7 @@ constexpr int LSU_WCB_ENQ_W = 4;
 #define CFG_LSU_PIPE_RP 4
 #endif
 constexpr int CSR_NUM = 30;   // 21 base + fcsr + 8 RVA22/23 CSRs (menvcfg/senvcfg/stimecmp/mcounteren/scounteren/mcountinhibit/mcycle/minstret)
+constexpr int HPM_NUM = 8;    // Zihpm + Sscofpmf: 8 physical 64-bit counters (hpmcounter3..10; 11..31 WARL-0)
 
 constexpr int ROB_BANK_NUM = DECODE_WIDTH;
 #ifndef CFG_ROB_NUM

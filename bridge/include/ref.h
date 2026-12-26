@@ -40,6 +40,7 @@
 #define MIP_MTIP (1 << 7)
 #define MIP_SEIP (1 << 9)
 #define MIP_MEIP (1 << 11)
+#define MIP_LCOFIP (1 << 13)
 
 // MPP (0 = U, 1 = S, 3 = M)
 #define GET_MPP(x) ((x >> 11) & 0x3)

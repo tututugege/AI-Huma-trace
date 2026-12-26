@@ -45,6 +45,7 @@ void SimCpu::init() {
   csr.in.csr_interrupt_inject_io = &csr_interrupt_inject_io;
   csr.in.rob2csr = &back.rob->out.rob2csr;
   csr.in.rob_bcast = &back.rob->out.rob_bcast;
+  csr.in.hpm_ev = &back.hpm_bus;
   csr.init();
   mem_subsystem.csr_interrupt_inject = &csr_interrupt_inject_io;
   mem_subsystem.peripheral_req = &back.out.peripheral_req;
@@ -175,6 +176,7 @@ void SimCpu::cycle() {
   mem_subsystem.peripheral_axi_.comb();
   // END GENERATED
   back.pmu_sample();   // the cycle's PMU sample (after all comb phases)
+  back.hpm_sample(mem_subsystem.dcache_.pmu_dc_ld_hit_q(), mem_subsystem.dcache_.pmu_dc_ld_miss_q());
 
   front.seq_core(back.out.rf_valid && !back.out.flush);
   b2f.seq();

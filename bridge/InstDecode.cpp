@@ -19,10 +19,16 @@ bool is_known_csr(uint32_t c) {
   case number_menvcfg: case number_senvcfg: case number_stimecmp:
   case number_mcounteren: case number_scounteren: case number_mcountinhibit:
   case number_mcycle: case number_minstret: case number_cycle: case number_time: case number_instret:
+  case number_scountovf:
     return true;
   case number_fflags: case number_frm: case number_fcsr:
     return true;
   default:
+    if ((c >= number_mhpmevent3 && c <= number_mhpmevent31) ||
+        (c >= number_mhpmcounter3 && c <= number_mhpmcounter31) ||
+        (c >= number_hpmcounter3 && c <= number_hpmcounter31)) {
+      return true;
+    }
     return false;
   }
 }
@@ -197,21 +203,22 @@ DecodedInst decode_inst(uint32_t inst) {
     r.is_atomic = true;
     break;
   }
-  // F/D (rv64): the function model decides what traps (reserved rounding modes, mstatus.FS = Off): an executed FP instruction whose fact
-  // says "trapped with illegal instruction" becomes the exception in Fu::compute.  Statically reserved encodings trap here.
-  case 0x07:  // flw / fld
-    if (f3 != 2 && f3 != 3) { set(false, false, false, NOP); r.illegal = true; break; }
+  // F/D + Zfa + Zfhmin (rv64): the function model decides what traps (reserved rounding modes, mstatus.FS = Off): an executed FP
+  // instruction whose fact says "trapped with illegal instruction" becomes the exception in Fu::compute.  Statically reserved
+  // encodings trap here.
+  case 0x07:  // flh / flw / fld
+    if (f3 < 1 || f3 > 3) { set(false, false, false, NOP); r.illegal = true; break; }
     set(true, true, false, LOAD);
     r.dest_fp = true;
     r.imm = immI(inst);
     break;
-  case 0x27:  // fsw / fsd
-    if (f3 != 2 && f3 != 3) { set(false, false, false, NOP); r.illegal = true; break; }
+  case 0x27:  // fsh / fsw / fsd
+    if (f3 < 1 || f3 > 3) { set(false, false, false, NOP); r.illegal = true; break; }
     set(false, true, true, STORE);
     r.src2_fp = true;
     r.imm = immS(inst);
     break;
-  case 0x43: case 0x47: case 0x4b: case 0x4f:  // fmadd / fmsub / fnmsub / fnmadd: three FP sources
+  case 0x43: case 0x47: case 0x4b: case 0x4f:  // fmadd / fmsub / fnmsub / fnmadd: three FP sources (S / D)
     if ((f7 & 3) > 1) { set(false, false, false, NOP); r.illegal = true; break; }
     set(true, true, true, FPOP);
     r.src2_is_imm = false;
@@ -220,9 +227,22 @@ DecodedInst decode_inst(uint32_t inst) {
     r.rs3 = BITS(inst, 31, 27);
     r.fp_cls = FP_C_FMA;
     break;
-  case 0x53: {  // OP-FP: fmt (funct7[1:0]) 0 = S, 1 = D; the class comes from funct5
+  case 0x53: {  // OP-FP: fmt (funct7[1:0]) 0 = S, 1 = D, 2 = H (Zfhmin subset); the class comes from funct5
     const uint32_t f5 = f7 >> 2;
-    if ((f7 & 3) > 1) { set(false, false, false, NOP); r.illegal = true; break; }
+    const uint32_t fmt = f7 & 3u;
+    if (fmt > 2u) { set(false, false, false, NOP); r.illegal = true; break; }
+    if (fmt == 2u) {  // Zfhmin (H): only fcvt.h.{s,d} (f5=8), fmv.x.h (f5=0x1c), fmv.h.x (f5=0x1e, rs2==0)
+      if (f5 == 8) {
+        set(true, true, false, FPOP); r.src2_is_imm = false; r.dest_fp = r.src1_fp = true; r.fp_cls = FP_C_MISC;
+      } else if (f5 == 0x1c) {
+        set(true, true, false, FPOP); r.src2_is_imm = false; r.src1_fp = true; r.fp_cls = FP_C_MISC;
+      } else if (f5 == 0x1e && rb == 0) {
+        set(true, true, false, FPOP); r.src2_is_imm = false; r.dest_fp = true; r.fp_cls = FP_C_I2F;
+      } else {
+        set(false, false, false, NOP); r.illegal = true;
+      }
+      break;
+    }
     r.src2_is_imm = false;
     switch (f5) {
     case 0: case 1: case 2:  // fadd fsub fmul
@@ -231,18 +251,20 @@ DecodedInst decode_inst(uint32_t inst) {
       set(true, true, true, FPOP); r.dest_fp = r.src1_fp = r.src2_fp = true; r.fp_cls = FP_C_FDIV; break;
     case 0x0b:               // fsqrt
       set(true, true, false, FPOP); r.dest_fp = r.src1_fp = true; r.fp_cls = FP_C_FDIV; break;
-    case 4: case 5:          // fsgnj*, fmin / fmax
+    case 4: case 5:          // fsgnj*, fmin / fmax / fminm / fmaxm
       set(true, true, true, FPOP); r.dest_fp = r.src1_fp = r.src2_fp = true; r.fp_cls = FP_C_MISC; break;
-    case 8:                  // fcvt.s.d / fcvt.d.s
+    case 8:                  // fcvt.{s,d}.{d,s,h}, fround / froundnx
       set(true, true, false, FPOP); r.dest_fp = r.src1_fp = true; r.fp_cls = FP_C_MISC; break;
-    case 0x14:               // feq / flt / fle: integer result
+    case 0x14:               // feq / flt / fle / fleq / fltq: integer result
       set(true, true, true, FPOP); r.src1_fp = r.src2_fp = true; r.fp_cls = FP_C_MISC; break;
-    case 0x18: case 0x1c:    // fcvt.{w,wu,l,lu}.fmt, fmv.x.w / fmv.x.d / fclass: integer result
+    case 0x18: case 0x1c:    // fcvt.{w,wu,l,lu}.fmt, fcvtmod.w.d, fmv.x.{w,d}, fclass: integer result
       set(true, true, false, FPOP); r.src1_fp = true; r.fp_cls = FP_C_MISC; break;
-    case 0x1a: case 0x1e:    // fcvt.fmt.{w,wu,l,lu}, fmv.w.x / fmv.d.x: integer source
+    case 0x1a:               // fcvt.fmt.{w,wu,l,lu}: integer source
       set(true, true, false, FPOP); r.dest_fp = true; r.fp_cls = FP_C_I2F; break;
+    case 0x1e:               // fmv.{w,d}.x (integer source) / fli.{s,d} (rs2==1, no register source)
+      set(true, rb != 1u, false, FPOP); r.dest_fp = true; r.fp_cls = FP_C_I2F; break;
     default:
-      set(false, false, false, NOP); r.illegal = true; break;
+      set(false, false, false, NOP); r.src2_is_imm = true; r.illegal = true; break;
     }
     break;
   }

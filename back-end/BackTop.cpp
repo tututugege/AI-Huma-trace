@@ -90,6 +90,9 @@ void BackTop::init() {
   exu->init();
   rob->init();
   lsu->init();
+  hpm_bus = {};
+  hpm_recov_q = false;
+  hpm_recov_flush_q = false;
 }
 
 // ---------------------------------------------------------------------------------------------
