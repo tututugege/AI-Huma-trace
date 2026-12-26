@@ -530,24 +530,39 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
     const pc_t arr_rd_pc = mod_.io.regs.req_valid_r ? mod_.io.regs.req_pc_r : ci->fetch_address;
     const uint32_t arr_rd_idx = static_cast<uint32_t>((arr_rd_pc >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u));
     const bool arr_rd_b_need = (((arr_rd_pc >> 5) & 1u) != 0) && (((arr_rd_pc >> 6) & 0x3fu) != 0x3fu);
-    const bool dem_cur_rd = arr_rd_en && is_idle && !kill1 && (mod_.io.regs.req_valid_r || !dem_tag_rdy_);
-    const bool dem_pre_rd = !dem_cur_rd && is_idle && !kill1 && !mod_.io.regs.req_valid_r && !fb_rd_req && ci->pre_rd_valid;
+    const uint32_t arr_a_bk = arr_rd_idx & 1u;
+
+    const uint32_t pre_idx = static_cast<uint32_t>(ci->pre_rd_pc_lo >> 1) & (ICACHE_SET_NUM - 1u);
+    const bool pre_b_need = (((ci->pre_rd_pc_lo & 1u) != 0) && (((ci->pre_rd_pc_lo >> 1) & 0x3fu) != 0x3fu));
+    const uint32_t pre_a_bk = pre_idx & 1u;
+
+    // Break req_valid_r self-sustaining chain: only re-read current PC when !dem_tag_rdy_;
+    // when req_valid_r && dem_tag_rdy_, pre-read next ifu_head (or hold SRAM Q on L0 ITLB miss !ppn_valid).
+    const bool dem_cur_rd = arr_rd_en && is_idle && !kill1 && !dem_tag_rdy_;
+    const bool dem_pre_rd = !dem_cur_rd && is_idle && !kill1 && !fb_rd_req && ci->pre_rd_valid;
     const bool dem_rd_en = dem_cur_rd || dem_pre_rd;
-    const uint32_t dem_idx = dem_cur_rd ? arr_rd_idx : (static_cast<uint32_t>(ci->pre_rd_pc_lo >> 1) & (ICACHE_SET_NUM - 1u));
-    const bool dem_b_need = dem_cur_rd ? arr_rd_b_need
-                                       : (((ci->pre_rd_pc_lo & 1u) != 0) && (((ci->pre_rd_pc_lo >> 1) & 0x3fu) != 0x3fu));
+    const uint32_t dem_idx = dem_cur_rd ? arr_rd_idx : pre_idx;
+    const bool dem_b_need = dem_cur_rd ? arr_rd_b_need : pre_b_need;
     const uint32_t dem_a_bk = dem_idx & 1u;
     const uint32_t dem_a_row = dem_idx >> 1;
     const uint32_t dem_b_row = ((dem_idx + 1u) & (ICACHE_SET_NUM - 1u)) >> 1;
+    const bool hold_cur_tag = arr_rd_en && is_idle && !kill1 && dem_tag_rdy_ && !hin.ppn_valid;
+
+    bool cur_bk_used[2];
+    bool fdip_blk[2];
     bool dem_rd_req[2];
     uint32_t dem_rd_row[2];
     for (uint32_t bk = 0; bk < 2; ++bk) {
+      cur_bk_used[bk] = arr_rd_en && is_idle && !kill1 && ((arr_a_bk == bk) || arr_rd_b_need);
+      const bool pre_bk_used = is_idle && !kill1 && !fb_rd_req && ci->pre_rd_valid && ((pre_a_bk == bk) || pre_b_need);
+      // Pure-FF bank-busy mask for FDIP/FB arbitration (independent of 7-bit dem_tag_rdy compare!)
+      fdip_blk[bk] = cur_bk_used[bk] || pre_bk_used;
       dem_rd_req[bk] = dem_rd_en && ((dem_a_bk == bk) || dem_b_need);
       dem_rd_row[bk] = (dem_a_bk == bk) ? dem_a_row : dem_b_row;
     }
 
     const bool fb_rd_bank_req[2] = {fb_rd_req && (fb_bk == 0u), fb_rd_req && (fb_bk == 1u)};
-    const bool fb_rd_gnt = fb_rd_req && !tag_we[fb_bk] && !dem_rd_req[fb_bk];
+    const bool fb_rd_gnt = fb_rd_req && !tag_we[fb_bk] && !fdip_blk[fb_bk];
     if (fb_rd_gnt) {
       fdip_d_.fb_state = FbState::CMP;
     }
@@ -557,14 +572,19 @@ void ICacheTop::comb(ICacheIn *ci, ICacheOut *co) {
         fp_want_rd ? static_cast<uint32_t>((fdip_d_.q[fdip_d_.qh] >> ICACHE_OFFSET_BITS) & (ICACHE_SET_NUM - 1u)) : 0u;
     const uint32_t fp_bk = fp_vidx & 1u;
     const uint32_t fp_row = fp_vidx >> 1;
-    const bool fp_rd_gnt = fp_want_rd && !tag_we[fp_bk] && !dem_rd_req[fp_bk] && !fb_rd_bank_req[fp_bk];
+    const bool fp_rd_gnt =
+        fp_want_rd && !tag_we[fp_bk] && !fdip_blk[fp_bk] && !fb_rd_bank_req[fp_bk];
 
+    tag_rd_inv_d_ = ci->fence_i;
     for (uint32_t bk = 0; bk < 2; ++bk) {
+      const bool hold_bk = hold_cur_tag && cur_bk_used[bk];
+      const bool fb_bk_gnt = fb_rd_gnt && (fb_bk == bk);
       const bool fp_bk_gnt = fp_rd_gnt && (fp_bk == bk);
-      const bool bk_re = !tag_we[bk] && (dem_rd_req[bk] || fb_rd_bank_req[bk] || fp_bk_gnt);
-      const uint32_t bk_rrow = dem_rd_req[bk] ? dem_rd_row[bk] : (fb_rd_bank_req[bk] ? fb_row : fp_row);
-      tag_rd_v_d_[bk] = bk_re;
-      tag_rd_row_d_[bk] = bk_re ? bk_rrow : tag_rd_row_q_[bk];
+      const bool bk_re = !tag_we[bk] && !hold_bk && (dem_rd_req[bk] || fb_bk_gnt || fp_bk_gnt);
+      const uint32_t bk_rrow = dem_rd_req[bk] ? dem_rd_row[bk] : (fb_bk_gnt ? fb_row : fp_row);
+      tag_rd_we_d_[bk] = tag_we[bk];
+      tag_rd_re_d_[bk] = bk_re;
+      tag_rd_row_d_[bk] = bk_rrow;
     }
     tag_rd_d_valid_ = true;
 
@@ -683,10 +703,12 @@ void ICacheTop::seq() {
     for (int bk = 0; bk < 2; ++bk) {
       tag_rd_v_q_[bk] = false;
       tag_rd_row_q_[bk] = 0;
-      tag_rd_v_d_[bk] = false;
+      tag_rd_re_d_[bk] = false;
+      tag_rd_we_d_[bk] = false;
       tag_rd_row_d_[bk] = 0;
       for (uint32_t w = 0; w < ICACHE_WAY_NUM; ++w) tag_rd_data_q_[bk][w] = 0;
     }
+    tag_rd_inv_d_ = false;
     tag_rd_d_valid_ = false;
     dem_tag_rdy_ = false;
     fdip_pair_miss_en_q_ = false; fdip_pair_miss_va_q_ = 0;
@@ -730,11 +752,17 @@ void ICacheTop::seq() {
   }
   itlb.seq();   // (the kill step does not use the ITLB: a second seq would be a no-op)
   // S4a: latch synchronous 1RW Tag SRAM reads at posedge BEFORE writes (strictly mutually exclusive per bank!)
+  // When !re && !we && !inv_all (ME=0), SRAM holds Q and rd_v_q/rd_row_q hold their previous state (icache_tag_bank.sv).
   if (!edge_.reset && tag_rd_d_valid_) {
     for (uint32_t bk = 0; bk < 2; ++bk) {
-      tag_rd_v_q_[bk] = tag_rd_v_d_[bk];
-      tag_rd_row_q_[bk] = tag_rd_row_d_[bk];
-      if (tag_rd_v_d_[bk]) {
+      if (tag_rd_inv_d_) {
+        tag_rd_v_q_[bk] = false;
+        tag_rd_row_q_[bk] = 0;
+      } else if (tag_rd_we_d_[bk]) {
+        tag_rd_v_q_[bk] = false;
+      } else if (tag_rd_re_d_[bk]) {
+        tag_rd_v_q_[bk] = true;
+        tag_rd_row_q_[bk] = tag_rd_row_d_[bk];
         const uint32_t sidx = (tag_rd_row_d_[bk] << 1) | bk;
         const auto &tp = tags_.peek_row(sidx);
         for (uint32_t w = 0; w < ICACHE_WAY_NUM; ++w) tag_rd_data_q_[bk][w] = tp.chunks[w][0];

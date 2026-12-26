@@ -102,8 +102,10 @@ private:
   bool tag_rd_v_q_[2] = {false, false};
   uint32_t tag_rd_row_q_[2] = {0, 0};
   uint32_t tag_rd_data_q_[2][ICACHE_WAY_NUM] = {};
-  bool tag_rd_v_d_[2] = {false, false};
+  bool tag_rd_re_d_[2] = {false, false};
+  bool tag_rd_we_d_[2] = {false, false};
   uint32_t tag_rd_row_d_[2] = {0, 0};
+  bool tag_rd_inv_d_ = false;
   bool tag_rd_d_valid_ = false;
   bool dem_tag_rdy_ = false;
   bool fdip_pair_miss_en_ = false;
