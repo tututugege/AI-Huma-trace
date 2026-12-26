@@ -654,6 +654,7 @@ struct FtbAhRaw {
 struct FtbAhPipe {
   bool path_bit = false;
   bool valid = false;
+  bool aftb_valid = true;  // EXP-122: allows 1-bank u_aftb WrBuf drain on sc_patch without starving AFTB
   pc_t key_base = 0;
   uint16_t key_ex_fh[EX_FH_K][EX_TN] = {};
   FtbAhRaw raw{};
@@ -915,14 +916,15 @@ struct BpuFtb {
   S0GuessT s0_lookup_with_ah(pc_t base, pc_t bnd, const AhDirIttOut &ah_di,
                              uint8_t rcnt, target_addr_t rtop,
                              const FtbAhPipe *ah_src = nullptr,
-                             S0AftbInfo *info_out = nullptr) const {
+                             S0AftbInfo *info_out = nullptr,
+                             bool allow_uftb = true) const {
     S0GuessT g{};
     g.next = bnd;
     S0AftbInfo info{};
-    const FtbEnt *u_ptr = ftb0_.lookup_ptr(base, info.uftb_set, info.uftb_way);
+    const FtbEnt *u_ptr = allow_uftb ? ftb0_.lookup_ptr(base, info.uftb_set, info.uftb_way) : nullptr;
     info.uftb_hit = (u_ptr != nullptr);
     const FtbEnt *a_ptr = nullptr;
-    if (ah_src && ah_src->valid) {
+    if (ah_src && ah_src->valid && ah_src->aftb_valid) {
       a_ptr = aftb_.match_set_ptr(base, ah_src->aftb_ref, ah_src->aftb_tags, info.aftb_way, info.aftb_inv_v, info.aftb_inv_way);
       info.aftb_hit = (a_ptr != nullptr);
     }
@@ -936,6 +938,24 @@ struct BpuFtb {
     // BTB-X uFTB/AFTB stores exact compressed 106b/108b format (block carried + 3x19b off12 + 36b tgt20/FarHi-16)
     FtbEnt dec{};
     btbx_decode_ent(base, *raw_ent, dec);
+    bool dirs[FTB_SLOTS] = {};
+    bool unused_alt = false, unused_ualt = false;
+    for (int k = 0; k < FTB_SLOTS; k++) {
+      dirs[k] = ah_di.valid ? resolve_ah_dir(ah_di.s[k], dec.s[k].ctr, unused_alt, unused_ualt)
+                            : (dec.s[k].ctr >= 2);
+    }
+    eval_ent(base, bnd, dec, true, dirs, ah_di.valid && ah_di.itt_hit, ah_di.itt_tgt, rcnt, rtop, g);
+    return g;
+  }
+
+  template <class S0GuessT>
+  S0GuessT eval_aftb_ent_with_ah(pc_t base, pc_t bnd, const FtbEnt &raw_ent, const AhDirIttOut &ah_di,
+                                 uint8_t rcnt, target_addr_t rtop) const {
+    S0GuessT g{};
+    g.next = bnd;
+    g.hit = true;
+    FtbEnt dec{};
+    btbx_decode_ent(base, raw_ent, dec);
     bool dirs[FTB_SLOTS] = {};
     bool unused_alt = false, unused_ualt = false;
     for (int k = 0; k < FTB_SLOTS; k++) {

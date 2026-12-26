@@ -18,7 +18,9 @@ namespace bpuf {
 constexpr int BPU_S2_TAGE_BANKS = 8;  // ExBlockTage default bank count (the 2-Ahead instance passes its own)
 constexpr int BPU_AH1_BANKS     = 2;  // Ahead ITT: 2-bank 1RW
 
-inline uint32_t s2_bank_of_w(uint32_t w) { return (w ^ (w >> clog2(BPU_FTB1_SETS))) & uint32_t(BPU_FTB1_BANKS - 1); }
+// EXP-118 bk54: 0-gate wire permutation {set[10:6], set[3:0], set[5:4]} -> bank = set[5:4]
+inline uint32_t ftb1_bank_of_set(uint32_t set) { return (set >> 4) & uint32_t(BPU_FTB1_BANKS - 1); }
+inline uint32_t s2_bank_of_w(uint32_t w) { return ftb1_bank_of_set((w ^ (w >> clog2(BPU_FTB1_SETS))) & uint32_t(BPU_FTB1_SETS - 1)); }
 
 // 38-bit Sv39 VA target compression (stores pc[38:1], sign-extends bit 38 to [63:39], bit 0 = 0)
 inline uint64_t sv39_va_roundtrip(uint64_t pc) {

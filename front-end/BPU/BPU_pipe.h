@@ -152,10 +152,98 @@ struct MainOut {
   bool dir[FW] = {};
 };
 
+// Compact 78-bit pre-evaluated B0 redirect-recovery prediction (EXP-122 AAT-Lite, Seznec RR-2825 §6):
+//   valid(1) + base_tag(12) + taken(1) + next(38) + slot(4) + type(3) + rvc(1) + carried(1)
+//   + hbits(3) + pc_hbits(3) + cghr_n(3) + cghr_bits(4) + sc_br_bwd(4) = 78b.
+//   Fits inside existing u_rf_rec[256] 4 x sm12_hsrf_256x140 (463b live + 78b = 541b <= 560b, 0 extra macros!).
+struct AatPred {
+  bool valid = false;
+  uint16_t base_tag = 0;
+  bool taken = false;
+  pc_t next = 0;
+  uint8_t slot = 0;
+  uint8_t type = BR_NONCTL;
+  bool rvc = false;
+  bool carried = false;
+  uint8_t hbits = 0;
+  uint8_t pc_hbits = 0;
+  uint8_t cghr_n = 0;
+  uint8_t cghr_bits = 0;
+  uint8_t sc_br_bwd = 0;
+};
+
+inline uint16_t aat_base_tag(pc_t pc) {
+  const uint32_t w = static_cast<uint32_t>(pc >> SLOT_SHIFT);
+  return static_cast<uint16_t>((w ^ (w >> 12) ^ (w >> 24)) & 0xfffu);
+}
+
+inline S0Guess aat_pred_to_s0(pc_t base, pc_t bnd, const AatPred &p, uint8_t rcnt, target_addr_t rtop) {
+  S0Guess g{};
+  g.hit = true;
+  g.taken = p.taken;
+  g.slot = p.slot;
+  g.type = p.type;
+  g.rvc = p.rvc;
+  g.carried = p.carried;
+  g.cghr_n = p.cghr_n;
+  g.cghr_bits = p.cghr_bits;
+  g.sc_br_bwd = p.sc_br_bwd;
+  if (!p.taken) {
+    g.next = bnd;
+    g.nbits = 0;
+    g.bits = 0;
+    g.ras_op = 0;
+    g.ras_val = 0;
+    return g;
+  }
+  const pc_t bpc = (p.slot == 0 && p.carried)
+                       ? (base - SLOT_BYTES)
+                       : (base + static_cast<pc_t>(p.slot) * SLOT_BYTES);
+  g.nbits = HSYM_BITS;
+  if (p.type == BR_RET && rcnt > 0) {
+    g.next = rtop;
+    g.bits = static_cast<uint8_t>(p.pc_hbits ^ hist_sym(0, rtop));
+    g.ras_op = 2;
+    g.ras_val = 0;
+  } else {
+    g.next = sv39_va_roundtrip(p.next);
+    g.bits = p.hbits;
+    if (br_call(p.type)) { g.ras_op = 1; g.ras_val = bpc + ilen_of(p.rvc); }
+    else if (p.type == BR_RET) { g.ras_op = 2; g.ras_val = 0; }
+    else { g.ras_op = 0; g.ras_val = 0; }
+  }
+  return g;
+}
+
+template <class OutT>
+inline AatPred make_aat_pred(pc_t base, const OutT &o) {
+  AatPred p{};
+  p.valid = true;
+  p.base_tag = aat_base_tag(base);
+  p.taken = o.taken;
+  p.next = o.taken ? sv39_va_roundtrip(o.next) : 0;
+  p.slot = o.slot;
+  p.type = o.type;
+  p.rvc = o.rvc;
+  p.carried = o.carried;
+  p.hbits = o.taken ? o.bits : 0;
+  if (o.taken) {
+    const pc_t bpc = (o.slot == 0 && o.carried)
+                         ? (base - SLOT_BYTES)
+                         : (base + static_cast<pc_t>(o.slot) * SLOT_BYTES);
+    p.pc_hbits = hist_sym(bpc, 0);
+  }
+  p.cghr_n = o.cghr_n;
+  p.cghr_bits = o.cghr_bits;
+  p.sc_br_bwd = o.sc_br_bwd;
+  return p;
+}
+
 struct Blk {
   bool valid = false, sq = false;
-  bool ah_v = false, ah_hit = false;
+  bool ah_v = false, ah_hit = false, ah_aftb_v = true;
   bool s0_uftb_hit = false, s0_aftb_hit = false, s0_aftb_used = false, s0_g_hit = false;
+  bool s0_aat_used = false;
   uint8_t s0_aftb_way = 0;
   bool s0_aftb_inv_v = false;
   uint8_t s0_aftb_inv_way = 0;
@@ -170,21 +258,44 @@ struct Blk {
   uint16_t s0_blk_lht = 0;  // 10-bit pre-update blk_lht value (exact O(1) undo on S2/S3 ovr; 0 640b snapshots!)
 };
 
-struct RecP { Ckpt ck; pc_t base = 0; uint16_t id = 0; uint8_t epoch = 0; bool valid = false; };
+struct RecP {
+  Ckpt ck;
+  pc_t base = 0;
+  uint16_t id = 0;
+  uint8_t epoch = 0;
+  bool valid = false;
+  AatPred aat{};
+};
 
-// Registered output of S2-pureFF late evaluation -> pure-FF S3-patch & single-port u_rec write!
+// Registered output of S2-pureFF late evaluation -> pure-FF S3-patch & single-port u_rec / u_rf_rec write!
 struct S3Blk {
   bool valid = false, s3_ovr = false, ftb_hit = false, s2_out_taken = false, s2_ah_self0 = false;
   uint16_t rec_id = 0;
+  uint8_t epoch = 0;
   uint8_t sc_pred_mask = 0, sc_low_conf_mask = 0x0fu;
   uint16_t can_skip_mask = 0;
   Blk blk{};
   FtbEnt ftb_ent{};
   MainOut s3_out{};
+  MainOut s3_late_out{};
   BpuFtb::S2Meta s2_meta{};
   BpuFtb::AhMeta s2_ah_meta{};
   BackTage::Meta bt_meta{};
   LoopPredHw::S2Update lp_upd{};
+  bool use_r0_aat = false;
+  AatPred r0_aat{};
+};
+
+// S2 -> S3 pipelined AAT-Lite Stage 1+2 payload (Wall #1 cut)
+struct AatS3Pipe {
+  bool valid = false;
+  pc_t alt_pc = 0;
+  uint16_t alt_ex_fh[EX_FH_K][EX_TN] = {};
+  FtbEnt alt_ent{};
+  FtbAhPipe ah_m1{};
+  pc_t ob_base = 0;
+  uint8_t ob_ras_cnt = 0;
+  target_addr_t ob_ras_top = 0;
 };
 
 struct Decision {
@@ -331,6 +442,21 @@ class BpuPipe {
       bool kill_way = false;
       bool kill_car = false;
     } uftb_c1_q{};
+    // EXP-122 AAT-Lite & OVR_B1 pure-FF pipeline state (0 extra SRAM macros!)
+    bool ah_a1_hold_b1 = false;     // 1-FF hold of ah_a1_raw across B0 after s2_ovr so B1 stays 3-block ahead warm
+    bool ah_a0_preloaded = false;   // A0 already preloaded at cycle T (sc_patch), do not clobber on replay stall
+    AatPred rf_b0_pred_q{};         // Pure-FF latched AaT/AaN prediction for cold B0
+    bool s2_ah_m1_v = false;        // S1->S2 latched ah_m1 (A0 of M-1) for pure-FF S2 AAT-Lite eval
+    FtbAhPipe s2_ah_m1{};
+    // S2->S3 AAT-Lite pipeline register + 1-entry S4 u_rf_rec write buffer (Wall #1 cut)
+    AatS3Pipe aat_s3{};
+    bool s2_ovr_aat_en = false;
+    RecP r_s4_rf{};
+    // 32x2w (64-entry) pure-FF cold-B0 AAT cache for rf_s0_go (Wall #2A cut: 0 u_ftb0 on refetch!)
+    static constexpr int RF_CACHE_SETS = 16;
+    static constexpr int RF_CACHE_WAYS = 2;
+    AatPred rf_b0_cache[RF_CACHE_SETS][RF_CACHE_WAYS]{};
+    uint8_t rf_b0_lru[RF_CACHE_SETS]{};
   };
 
   struct Txn {
