@@ -371,6 +371,7 @@ void AXI_L2::init() {
   ext_pf_q_.clear();
   ext_pf_in_v_ = false;
   ext_pf_in_addr_ = 0;
+  bop_bingo_rr_ = false;
   pf_ev_trig_v_q_ = false;
   pf_ev_trig_pf_q_ = false;
   pf_ev_trig_bop_pf_q_ = false;
@@ -1121,7 +1122,39 @@ void AXI_L2::step_prefetchers() {
   bool bop_pop = false;
   bool bingo_pop = false;
 
-  // Dispatch at most 1 candidate per cycle: ext_pf_q_ (L1-directed L2 far / Berti LLC) > BOP > Bingo
+  // Dispatch at most 1 candidate per cycle: ext_pf_q_ (L1-directed L2 far / Berti LLC) > Fair-RR(BOP <-> Bingo)
+  auto try_dispatch_bop = [&]() -> bool {
+    if (!cfg_.pf_bop_enable || bop_.q_empty()) return false;
+    const uint64_t addr = static_cast<uint64_t>(bop_.q_head_line()) << 6;
+    Bank &bk = banks_[bank_of(addr)];
+    if (bk.snap_pf_cnt < cfg_.pf_q_depth) {
+      bool dup = false;
+      for (uint64_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
+      if (!dup) bk.pf_q.push_back(BankPfReq{addr, false});
+      bop_pop = true;
+      return true;
+    }
+    return false;
+  };
+  auto try_dispatch_bingo = [&]() -> bool {
+    if (!cfg_.pf_bingo_enable || bingo_.q_empty()) return false;
+    const uint64_t addr = static_cast<uint64_t>(bingo_.q_head_line()) << 6;
+    if (is_ram_line_ok(addr)) {
+      Bank &bk = banks_[bank_of(addr)];
+      if (bk.snap_pf_cnt < cfg_.pf_q_depth) {
+        bool dup = false;
+        for (uint64_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
+        if (!dup) bk.pf_q.push_back(BankPfReq{addr, true});
+        bingo_pop = true;
+        return true;
+      }
+      return false;
+    } else {
+      bingo_pop = true; // drop out-of-RAM line
+      return true;
+    }
+  };
+
   if (!ext_pf_q_.empty()) {
     const uint64_t addr = ext_pf_q_.front();
     Bank &bk = banks_[bank_of(addr)];
@@ -1131,38 +1164,22 @@ void AXI_L2::step_prefetchers() {
       if (!dup) bk.pf_q.push_back(BankPfReq{addr, false});
       ext_pf_q_.pop_front();
     }
-  } else if (cfg_.pf_bop_enable && !bop_.q_empty()) {
-    const uint64_t addr = static_cast<uint64_t>(bop_.q_head_line()) << 6;
-    Bank &bk = banks_[bank_of(addr)];
-    if (bk.snap_pf_cnt < cfg_.pf_q_depth) {
-      bool dup = false;
-      for (uint64_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
-      if (!dup) bk.pf_q.push_back(BankPfReq{addr, false});
-      bop_pop = true;
-    }
-  } else if (cfg_.pf_bingo_enable && !bingo_.q_empty()) {
-    const uint64_t addr = static_cast<uint64_t>(bingo_.q_head_line()) << 6;
-    if (is_ram_line_ok(addr)) {
-      Bank &bk = banks_[bank_of(addr)];
-      if (bk.snap_pf_cnt < cfg_.pf_q_depth) {
-        bool dup = false;
-        for (uint64_t ln : bk.snap_pf_lines) if (ln == addr) { dup = true; break; }
-        if (!dup) bk.pf_q.push_back(BankPfReq{addr, true});
-        bingo_pop = true;
-      }
-    } else {
-      bingo_pop = true; // drop out-of-RAM line
-    }
+  } else if (bop_bingo_rr_) {
+    if (try_dispatch_bingo()) bop_bingo_rr_ = false;
+    else if (try_dispatch_bop()) bop_bingo_rr_ = true;
+  } else {
+    if (try_dispatch_bop()) bop_bingo_rr_ = true;
+    else if (try_dispatch_bingo()) bop_bingo_rr_ = false;
   }
 
-  // Enqueue registered external L2 prefetch input AFTER pop (matches l2_pfq #(.N(16)) dedup & drop-oldest)
+  // Enqueue registered external L2 prefetch input AFTER pop (matches l2_cache ext_pfq[32] dedup & drop-oldest)
   if (ext_pf_in_v_) {
     if (enabled_ && is_ram_line_ok(ext_pf_in_addr_)) {
       const uint64_t pa = line_of(ext_pf_in_addr_);
       bool dup = false;
       for (uint64_t q : ext_pf_q_) if (q == pa) { dup = true; break; }
       if (!dup) {
-        if (ext_pf_q_.size() >= 16) ext_pf_q_.pop_front();
+        if (ext_pf_q_.size() >= size_t(L2_EXT_PF_Q_DEPTH)) ext_pf_q_.pop_front();
         ext_pf_q_.push_back(pa);
       }
     }

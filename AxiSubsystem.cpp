@@ -13,6 +13,9 @@ axi_interconnect::AXI_L2 *g_l2_pf_inst = nullptr;
 void l2_ext_pf_trampoline(bool valid, uint64_t line_addr) {
   if (g_l2_pf_inst) g_l2_pf_inst->set_ext_pf_in(valid, line_addr);
 }
+bool l2_ext_pf_full_trampoline() {
+  return g_l2_pf_inst ? g_l2_pf_inst->ext_pf_q_near_full() : false;
+}
 
 axi_interconnect::AXI_L3Config default_l3_config(bool pf_glob) {
   axi_interconnect::AXI_L3Config cfg;
@@ -70,6 +73,7 @@ void AxiSubsystem::init() {
   l2.init();
   g_l2_pf_inst = &l2;
   g_l2_ext_pf_in = l2_ext_pf_trampoline;
+  g_l2_ext_pf_full = l2_ext_pf_full_trampoline;
 
   l3.set_config(l3_cfg);
   l3.init();

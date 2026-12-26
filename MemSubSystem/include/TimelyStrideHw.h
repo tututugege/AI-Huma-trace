@@ -1,26 +1,31 @@
 #pragma once
 #include "PfStats.h"
+#include "config.h"
 #include <cstdint>
 
 // ---------------------------------------------------------------------------------------------------------------
 // Timely-Berti: Unified Hardware Timely-Stride Engine (dcache_pf_tstride.sv)
 //   * Shares BertiHw's latency infrastructure (infl/pfi+LATEFIX/pfl -> registered lat_fb_q), trnq, reqq, xq/xans
-//   * 3-stage hazard-free pipeline (S1: UniTab[32] CAM+stride+EWMA, S2: zero-divider tSteps+offsets, S3: HWM+launch)
-//   * Zero hardware divider: leading-one exponent + 3-bit mantissa 8-entry reciprocal LUT (11b x 5b -> shift)
-//   * Streaming 2-slot L1 Near + 2-slot L2 Far burst generators (no 32-entry candq CAM, 1 candidate/cycle/channel)
+//   * Separate 16x4w set-associative UniTab (64 entries, 3-bit Tree-PLRU, invertible RVC XOR hash + 27-bit PC tag)
+//   * 4-stage hazard-free pipeline (S1a: 4w PC lookup+PLRU, S1b: stride+EWMA, S2: zero-divider tSteps, S3: HWM+launch)
+//   * QOPT: MAX_LA=64, L2_MULT=3 (hi2 = end1 + 2*tSteps*stride)
+//   * Streaming 2-slot L1 Near + 2-slot L2 Far burst generators (1 candidate/cycle/channel)
 // ---------------------------------------------------------------------------------------------------------------
 class TimelyStrideHw {
  public:
-  static constexpr int UNIS = 32;
+  static constexpr int SETS = PF_TS_SETS;
+  static constexpr int WAYS = PF_TS_WAYS;
+  static constexpr int UNIS = SETS * WAYS;
   static constexpr int DEG_L1 = 4;
-  static constexpr int MAX_LA = 32;
+  static constexpr int MAX_LA = PF_TS_MAX_LA;
+  static constexpr int L2_MULT = PF_TS_L2_MULT;
   static constexpr int STRM_N = 2;
   static constexpr uint32_t CYC_MASK = (1u << 20) - 1u;
+  static_assert(SETS == 16 && WAYS == 4, "TimelyStrideHw matches RTL 16x4w set-associative UniTab");
 
   struct UniE {
     bool v = false;
-    uint32_t pc = 0;
-    uint8_t lru = 0;
+    uint32_t tag = 0;         // 27b: pc[31:5] (invertible with set = pc[4:1]^pc[8:5] for RVC pc[31:1])
     uint32_t last_vline = 0;
     int8_t stride = 0;        // signed 8b [-64..+64]
     uint8_t conf = 0;         // 3b [0..7]
@@ -60,8 +65,8 @@ class TimelyStrideHw {
     uint32_t pline = 0;
     bool vaneg = false;
     int8_t stride = 0;
-    uint8_t tsteps = 2;       // 6b [2..32]
-    int16_t ts_off = 0;       // 13b signed: tsteps * stride
+    uint8_t tsteps = 2;       // 7b [2..64]
+    int16_t ts_off = 0;       // 14b signed: tsteps * stride ([-4096..+4096])
     uint8_t pre = 1;          // 3b [1..4]
     int16_t pre_off = 0;      // 10b signed: pre * stride
     uint8_t l2_cap_j = 2;     // 4b [2..8]
@@ -73,7 +78,7 @@ class TimelyStrideHw {
     uint32_t end = 0;
     int8_t stride = 0;
     uint32_t trig_vpage = 0;  // 26b: trig_vline[31:6]
-    uint32_t trig_ppn = 0;    // 20b: trig_pline[25:6]
+    uint32_t trig_ppn = 0;    // 24b: trig_pline[29:6]
     bool vaneg = false;
     uint8_t left = 0;         // 6b [1..32]
   };
@@ -93,6 +98,7 @@ class TimelyStrideHw {
   };
 
   UniE uni[UNIS];
+  uint8_t plru[SETS] = {};
   uint16_t lat_avg = 64;
   Pipe1a p1a;
   Pipe1 p1;
@@ -104,6 +110,26 @@ class TimelyStrideHw {
 
   // Diagnostics (PF_STATS=1)
   uint64_t st_trig = 0, st_l1_gen = 0, st_l2_gen = 0, st_tsteps_sum = 0;
+
+  static inline int ts_set_of(uint32_t pc) { return int(((pc >> 1) ^ (pc >> 5)) & (SETS - 1)); }
+  static inline uint32_t ts_tag_of(uint32_t pc) { return (pc >> 5) & 0x07FFFFFFu; }
+
+  static inline int plru4_victim(uint8_t p) {
+    return int(((p & 1u) << 1) | (((p & 1u) ? (p >> 2) : (p >> 1)) & 1u));
+  }
+  static inline uint8_t plru4_touch(uint8_t p, int way) {
+    uint8_t n = p;
+    if (way < 2) {
+      n |= 1u;
+      if (way == 0) n |= 2u;
+      else          n &= uint8_t(~2u);
+    } else {
+      n &= uint8_t(~1u);
+      if (way == 2) n |= 4u;
+      else          n &= uint8_t(~4u);
+    }
+    return n;
+  }
 
   static uint8_t approx_tsteps(uint16_t lat, uint16_t per) {
     // Zero-divider leading-one exponent + 3-bit mantissa 8-entry reciprocal LUT
@@ -142,27 +168,30 @@ class TimelyStrideHw {
   StreamPeek peek_l2() const { return peek_stream(l2_q, l2_head, l2_cnt); }
 
   // Advance all 4 pipeline stages (S1a->S1b->S2->S3) + latency EWMA + stream queues on clock edge
-  // (matches dcache_pf_tstride.sv W5-D 1-cycle S1a->S1b cut)
+  // (matches dcache_pf_tstride.sv 16x4w set-assoc + 3b Tree-PLRU + QOPT)
   void step(uint32_t cyc, bool trn_v, uint32_t trn_pc, uint32_t trn_vline, uint32_t trn_pline, bool trn_vaneg,
             const LatFb &lat_fb, bool l1_ack, bool l2_ack) {
-    // --- Stage 1a combinational: UniTab[32] PC CAM + alloc/LRU ---
-    int s1a_hit_idx = -1;
-    for (int i = 0; i < UNIS; i++) {
-      if (uni[i].v && uni[i].pc == trn_pc) { s1a_hit_idx = i; break; }
+    // --- Stage 1a combinational: 16x4w set-assoc PC lookup + 3b Tree-PLRU victim ---
+    const int s1a_set = ts_set_of(trn_pc);
+    const uint32_t s1a_tag = ts_tag_of(trn_pc);
+    const int s1a_base = s1a_set * WAYS;
+    int s1a_hit_way = -1;
+    int s1a_inv_way = -1;
+    for (int w = 0; w < WAYS; ++w) {
+      if (uni[s1a_base + w].v) {
+        if (s1a_hit_way < 0 && uni[s1a_base + w].tag == s1a_tag) s1a_hit_way = w;
+      } else if (s1a_inv_way < 0) {
+        s1a_inv_way = w;
+      }
     }
-    int s1a_vic_idx = -1;
-    for (int i = 0; i < UNIS; i++) if (!uni[i].v) { s1a_vic_idx = i; break; }
-    if (s1a_vic_idx < 0) {
-      s1a_vic_idx = 0;
-      for (int i = 0; i < UNIS; i++) if (uni[i].lru == UNIS - 1) { s1a_vic_idx = i; break; }
-    }
-    const bool s1a_hit_any = (s1a_hit_idx >= 0);
-    const int s1a_e = s1a_hit_any ? s1a_hit_idx : s1a_vic_idx;
-    const uint8_t s1a_old_lru = s1a_hit_any ? uni[s1a_e].lru : uint8_t(UNIS - 1);
+    const bool s1a_hit_any = (s1a_hit_way >= 0);
+    const int s1a_vic_way = (s1a_inv_way >= 0) ? s1a_inv_way : plru4_victim(plru[s1a_set]);
+    const int s1a_way = s1a_hit_any ? s1a_hit_way : s1a_vic_way;
+    const int s1a_e = s1a_base + s1a_way;
     const bool s1a_alloc_new = trn_v && !s1a_hit_any;
     Pipe1a next_p1a;
     if (trn_v && s1a_hit_any) {
-      next_p1a = {true, uint8_t(s1a_hit_idx), trn_vline, trn_pline, trn_vaneg, cyc};
+      next_p1a = {true, uint8_t(s1a_e), trn_vline, trn_pline, trn_vaneg, cyc};
     }
 
     // --- Stage 1b combinational: stride match + Q4 period EWMA (from registered p1a) ---
@@ -264,7 +293,7 @@ class TimelyStrideHw {
       const int32_t win_lim = int32_t(abs_s << 5); // 32 * |s|
       const uint32_t base1 = p2.vline + uint32_t(int32_t(p2.ts_off));
       const uint32_t end1 = base1 + uint32_t((s32 << 1) + s32); // base1 + 3*s
-      const uint32_t hi2 = end1 + uint32_t(int32_t(p2.ts_off)); // end1 + tSteps*s (l2_mult=2)
+      const uint32_t hi2 = end1 + uint32_t(int32_t(p2.ts_off) * (L2_MULT - 1)); // L2_MULT=3 -> +2*ts_off
 
       // L1 Near HWM
       const UniE &u3 = uni[p2.idx];
@@ -316,8 +345,11 @@ class TimelyStrideHw {
       uint16_t na = uint16_t(lat_avg - (lat_avg >> 3) + (lc >> 3));
       if (na < 8u) na = 8u;
       lat_avg = na;
-      for (int i = 0; i < UNIS; i++) {
-        if (uni[i].v && uni[i].pc == lat_fb.pc) {
+      const int fb_base = ts_set_of(lat_fb.pc) * WAYS;
+      const uint32_t fb_tag = ts_tag_of(lat_fb.pc);
+      for (int w = 0; w < WAYS; ++w) {
+        const int i = fb_base + w;
+        if (uni[i].v && uni[i].tag == fb_tag) {
           if (uni[i].lat_ewma == 0) uni[i].lat_ewma = lc;
           else uni[i].lat_ewma = uint16_t(uni[i].lat_ewma - (uni[i].lat_ewma >> 2) + (lc >> 2));
         }
@@ -347,17 +379,13 @@ class TimelyStrideHw {
     }
     (void)s1b_ignore;
 
-    // 4. Stage 1a LRU & alloc commit (overrides lat_ewma/hwm/S1b on s1a_alloc_new)
+    // 4. Stage 1a PLRU & alloc commit (overrides lat_ewma/hwm/S1b on s1a_alloc_new)
     if (trn_v) {
-      for (int i = 0; i < UNIS; i++) {
-        if (uni[i].v && i != s1a_e && uni[i].lru < s1a_old_lru) uni[i].lru++;
-      }
-      uni[s1a_e].lru = 0;
+      plru[s1a_set] = plru4_touch(plru[s1a_set], s1a_way);
       if (s1a_alloc_new) {
         uni[s1a_e] = UniE{};
         uni[s1a_e].v = true;
-        uni[s1a_e].pc = trn_pc;
-        uni[s1a_e].lru = 0;
+        uni[s1a_e].tag = s1a_tag;
         uni[s1a_e].last_vline = trn_vline;
         uni[s1a_e].last_t = cyc;
       }
@@ -368,7 +396,7 @@ class TimelyStrideHw {
     p1 = next_p1;
     p2 = next_p2;
 
-    // 5. Update streaming burst queues (step head on ack, then push new launch)
+    // 6. Update streaming burst queues (step head on ack, then push new launch)
     auto upd_strm = [](StreamE *q, int &head, int &cnt, bool ack, bool launch, const StreamE &ns, uint64_t &stat_gen) {
       if (ack && cnt > 0) {
         stat_gen++;
@@ -398,4 +426,3 @@ class TimelyStrideHw {
     upd_strm(l2_q, l2_head, l2_cnt, l2_ack, l2_launch, l2_new, st_l2_gen);
   }
 };
-

@@ -158,21 +158,64 @@ void DataPrefetcher::seq_berti_hw() {
   // 0. Forward previous cycle's registered ext_pf output to AXI_L2 (matches posedge clk sampling in l2_cache)
   if (g_l2_ext_pf_in) g_l2_ext_pf_in(ext_pf_r_v_, static_cast<uint64_t>(ext_pf_r_line_) << 6);
 
-  // 1. Stage 1: pop srchq -> next_hist1 (must read hist before step 4 bertihw_.record() modifies hist)
-  bool has_next_hist1 = false;
-  BertiHw::HistStage1 next_hist1;
-  // Shared single hist_q read port: training dedup (tset) takes priority over search H1 (sset)
+  // 1. S4b 2-bank 1RW RF history scan: evaluate previous cycle's RF read pair (S2) & arbitrate next RF read vs write (S1)
+  //    Must read hist before step 4 commits hist_we!
+  bool pair_ok[2] = {false, false};
+  int8_t pair_d[2] = {0, 0};
+  const bool prev_rd_v = bertihw_.rd_v;
+  const uint8_t prev_rd_step = bertihw_.rd_step;
+  const bool prev_rd_last = bertihw_.rd_last;
+  const uint32_t prev_scan_pc = bertihw_.scan_ev.pc;
+  bertihw_.eval_rf_pair(pair_ok, pair_d);
+
   const bool trn_v_cur = (bertihw_.trnq_n > 0);
-  const bool hist_rd_ok =
-      !trn_v_cur || (BertiHw::hset(bertihw_.srchq[0].pc) == BertiHw::hset(bertihw_.trnq[0].pc));
-  if (!bertihw_.srch_pipe.v && !bertihw_.hist1_pipe.v && !bertihw_.tab1a_pipe.v &&
-      bertihw_.srchq_n > 0 && hist_rd_ok) {
-    BertiHw::SrchEv ev = bertihw_.srchq[0];
+  const bool hist_we = trn_v_cur && bertihw_.will_write_hist(bertihw_.trnq[0].pc, bertihw_.trnq[0].vline);
+  const bool srch_stall = bertihw_.srch_pipe.v || bertihw_.tab1a_pipe.v;
+  const bool scan_start = !bertihw_.scan_active && !bertihw_.rd_v && !bertihw_.hist1_pipe.v &&
+                          !srch_stall && (bertihw_.srchq_n > 0) && !hist_we;
+  const bool scan_cont  = bertihw_.scan_active && !hist_we;
+  const bool scan_rd_go = scan_start || scan_cont;
+
+  BertiHw::SrchEv next_scan_ev = bertihw_.scan_ev;
+  bool next_scan_active = bertihw_.scan_active;
+  uint8_t next_scan_step = bertihw_.scan_step;
+  bool next_rd_v = false;
+  uint8_t next_rd_step = 0;
+  bool next_rd_last = false;
+  bool next_rd_way_v[2] = {false, false};
+  BertiHw::H next_rd_he[2] = {};
+
+  if (scan_start) {
+    next_scan_ev = bertihw_.srchq[0];
     for (int i = 1; i < bertihw_.srchq_n; i++) bertihw_.srchq[i - 1] = bertihw_.srchq[i];
     bertihw_.srchq_n--;
-    next_hist1 = bertihw_.eval_hist_s1(ev);
-    has_next_hist1 = true;
+    const int s = BertiHw::hset(next_scan_ev.pc);
+    next_scan_active = true;
+    next_scan_step = 1;
+    next_rd_v = true;
+    next_rd_step = 0;
+    next_rd_last = false;
+    next_rd_way_v[0] = ((bertihw_.hist_vm[s] >> 0) & 1u) != 0;
+    next_rd_way_v[1] = ((bertihw_.hist_vm[s] >> 1) & 1u) != 0;
+    next_rd_he[0] = bertihw_.hist[s][0];
+    next_rd_he[1] = bertihw_.hist[s][1];
+  } else if (scan_cont) {
+    const int s = BertiHw::hset(bertihw_.scan_ev.pc);
+    const int w0 = int(bertihw_.scan_step) << 1;
+    next_rd_v = true;
+    next_rd_step = bertihw_.scan_step;
+    next_rd_last = (bertihw_.scan_step == 7);
+    next_rd_way_v[0] = ((bertihw_.hist_vm[s] >> w0) & 1u) != 0;
+    next_rd_way_v[1] = ((bertihw_.hist_vm[s] >> (w0 + 1)) & 1u) != 0;
+    next_rd_he[0] = bertihw_.hist[s][w0];
+    next_rd_he[1] = bertihw_.hist[s][w0 + 1];
+    if (bertihw_.scan_step == 7) {
+      next_scan_active = false;
+    } else {
+      next_scan_step = uint8_t(bertihw_.scan_step + 1);
+    }
   }
+  (void)scan_rd_go;
 
   // 2. Push previous cycle's registered L1 candidate to reqq; arbitrate 3 channels (L1 reqq, L2 ext_pf, xq)
   if (push_r_v_) push_candidate(push_r_line_, /*llc=*/false, push_r_vcolor_);
@@ -210,22 +253,23 @@ void DataPrefetcher::seq_berti_hw() {
     gen_l1_sp_win = true;
   }
 
-  // Channel B: L2 direct ext_pf (priority: xans[llc] > ts_l2[sp] > gen[sp & llc])
+  // Channel B: L2 direct ext_pf (priority: xans[llc] > ts_l2[sp] > gen[sp & llc], gated by QOPT ext_bp)
+  const bool ext_bp = g_l2_ext_pf_full && g_l2_ext_pf_full();
   bool next_ext_v = false;
   uint32_t next_ext_line = 0;
   bool ts_l2_sp_win = false, gen_l2_sp_win = false;
   if (xa_pop && xa_head.llc) {
     next_ext_v = true; next_ext_line = xa_head.line;
-  } else if (ts_l2.v && ts_l2.same_page) {
+  } else if (!ext_bp && ts_l2.v && ts_l2.same_page) {
     next_ext_v = true; next_ext_line = ts_l2.sp_line;
     ts_l2_sp_win = true;
-  } else if (gp.v && gp.same_page && gp.llc) {
+  } else if (!ext_bp && gp.v && gp.same_page && gp.llc) {
     next_ext_v = true; next_ext_line = gp.sp_line;
     gen_l2_sp_win = true;
   }
 
-  // Channel C: Cross-page xq (priority: ts_l1[xp] > gen[xp] > ts_l2[xp, drop if xq_n >= 6])
-  bool ts_l1_xp_win = false, gen_xp_win = false, ts_l2_xp_win = false, ts_l2_xp_drop = false;
+  // Channel C: Cross-page xq (priority: ts_l1[xp] > gen[xp] > ts_l2[xp, stall if xq_n >= PF_XQ_L2_LIM])
+  bool ts_l1_xp_win = false, gen_xp_win = false, ts_l2_xp_win = false;
   if (ts_l1.v && !ts_l1.same_page) {
     g_pf_xq.push({ts_l1.xp_va, false});
     ts_l1_xp_win = true;
@@ -233,16 +277,14 @@ void DataPrefetcher::seq_berti_hw() {
     g_pf_xq.push({gp.xp_va, gp.llc});
     gen_xp_win = true;
   } else if (ts_l2.v && !ts_l2.same_page) {
-    if (g_pf_xq.n < 6) {
+    if (g_pf_xq.n < PF_XQ_L2_LIM) {
       g_pf_xq.push({ts_l2.xp_va, true});
       ts_l2_xp_win = true;
-    } else {
-      ts_l2_xp_drop = true;
     }
   }
 
   const bool ts_l1_ack = ts_l1_sp_win || ts_l1_xp_win;
-  const bool ts_l2_ack = ts_l2_sp_win || ts_l2_xp_win || ts_l2_xp_drop;
+  const bool ts_l2_ack = ts_l2_sp_win || ts_l2_xp_win;
   const bool gen_ack   = gen_l1_sp_win || gen_l2_sp_win || gen_xp_win;
 
   push_r_v_ = next_push_v; push_r_line_ = next_push_line; push_r_llc_ = false; push_r_vcolor_ = next_push_vcolor;
@@ -301,7 +343,7 @@ void DataPrefetcher::seq_berti_hw() {
         pfl_rd_idx = i;
       }
     }
-    bertihw_.record(trn_ev.pc, trn_ev.vline);
+    bertihw_.record_1rw(trn_ev.pc, trn_ev.vline);
     trig_go = bertihw_.start_gen(trn_ev);
   }
   if (infl_fill_idx >= 0) bertihw_.clr_infl(infl_fill_idx);
@@ -352,8 +394,33 @@ void DataPrefetcher::seq_berti_hw() {
   else bertihw_.tab1a_pipe.v = false;
   if (bertihw_.hist1_pipe.v) bertihw_.srch_pipe = bertihw_.eval_hist_dedup(bertihw_.hist1_pipe);
   else bertihw_.srch_pipe.v = false;
-  if (has_next_hist1) bertihw_.hist1_pipe = next_hist1;
-  else bertihw_.hist1_pipe.v = false;
+  // Commit S4b 2-bank 1RW RF scan registers & H1 accumulator (matches dcache_pf_berti_hist.sv posedge)
+  bertihw_.scan_ev = next_scan_ev;
+  bertihw_.scan_active = next_scan_active;
+  bertihw_.scan_step = next_scan_step;
+  bertihw_.rd_v = next_rd_v;
+  bertihw_.rd_step = next_rd_step;
+  bertihw_.rd_last = next_rd_last;
+  bertihw_.rd_way_v[0] = next_rd_way_v[0];
+  bertihw_.rd_way_v[1] = next_rd_way_v[1];
+  bertihw_.rd_he[0] = next_rd_he[0];
+  bertihw_.rd_he[1] = next_rd_he[1];
+  if (scan_start) {
+    bertihw_.hist1_pipe.ok = 0;
+  }
+  if (prev_rd_v) {
+    const int w0 = int(prev_rd_step) << 1;
+    if (pair_ok[0]) bertihw_.hist1_pipe.ok |= uint16_t(1u << w0);
+    else            bertihw_.hist1_pipe.ok &= uint16_t(~(1u << w0));
+    if (pair_ok[1]) bertihw_.hist1_pipe.ok |= uint16_t(1u << (w0 + 1));
+    else            bertihw_.hist1_pipe.ok &= uint16_t(~(1u << (w0 + 1)));
+    bertihw_.hist1_pipe.d[w0]     = pair_d[0];
+    bertihw_.hist1_pipe.d[w0 + 1] = pair_d[1];
+    bertihw_.hist1_pipe.v  = prev_rd_last;
+    bertihw_.hist1_pipe.pc = prev_scan_pc;
+  } else {
+    bertihw_.hist1_pipe.v = false;
+  }
 
   // 5. Enqueue up to PF_TRAIN_PORTS new load miss/pf_hit events into trnq
   int taken = 0;

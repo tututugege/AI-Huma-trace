@@ -17,6 +17,7 @@ inline bool (*g_pf_translate)(uint64_t &pa, uint64_t va) = nullptr;
 
 // Timely-Berti: registered 1-line/cycle direct-to-L2 prefetch sideband (dcache_pf ext_pf_r_q -> l2_cache ext_pf_q).
 inline void (*g_l2_ext_pf_in)(bool valid, uint64_t line_addr) = nullptr;
+inline bool (*g_l2_ext_pf_full)() = nullptr;
 
 // Optional model-only report callback for alternate DSE prefetchers (e.g. PF_KIND=1 BOP).
 inline void (*g_pf_extra_report)() = nullptr;
@@ -41,7 +42,7 @@ inline PfWalkQ g_pf_walk;
 // EXP-048 PF_BERTI_XPORT=1 / Timely-Berti: cross-page candidates are translated on real DTLB ports.
 struct PfXReq { uint64_t va = 0; bool llc = false; };
 struct PfXQ {
-  static constexpr int N = 8;
+  static constexpr int N = PF_XQ_N;
   PfXReq q[N];
   int n = 0;
   uint64_t pushed = 0, dropped = 0, sent = 0, hit = 0, miss = 0, fault = 0;

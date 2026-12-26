@@ -116,6 +116,7 @@ public:
     ext_pf_in_v_ = valid;
     ext_pf_in_addr_ = line_addr;
   }
+  bool ext_pf_q_near_full() const { return ext_pf_q_.size() >= size_t(L2_EXT_PF_BP_THR); }
   // Strictly Moore: drive upstream master ports (accepted/ready/resp) & downstream AXI4 master outputs
   void comb_outputs();
   void comb_inputs() {}
@@ -436,6 +437,7 @@ private:
   std::deque<uint64_t> ext_pf_q_;
   bool ext_pf_in_v_ = false;
   uint64_t ext_pf_in_addr_ = 0;
+  bool bop_bingo_rr_ = false; // 1-FF Fair Bingo<->BOP RR arbitration
   // Per-cycle prefetcher event accumulators (captured into 1-cycle *_q_ FFs before BOP/Bingo)
   bool pf_ev_trig_v_ = false;
   bool pf_ev_trig_pf_ = false;

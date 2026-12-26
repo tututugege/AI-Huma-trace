@@ -888,4 +888,19 @@ constexpr int L2_PMP_PPT_TAGB  = 8;
 constexpr int L2_PMP_PPT_BLKS  = 32;    // 2-line coarsened relative blocks covering 64-line 4KB page
 constexpr int L2_PMP_PPT_CBITS = 4;     // 4-bit saturating PPT counters (max=15, halve on cnt[0]==15)
 
+// ---- Timely-Berti L1D / L2 Prefetcher (16x4w Set-Assoc DDELTAS=8 + S4b 2-Bank 1RW Hist RF + QOPT) ----
+constexpr int PF_BERTI_SETS = 16;       // Berti PC delta table sets (16 x 4w = 64 entries)
+constexpr int PF_BERTI_WAYS = 4;        // Berti PC delta table ways (3-bit Tree-PLRU)
+constexpr int PF_BERTI_DDELTAS = 8;     // Delta slots per Berti PC entry (trimmed 16 -> 8)
+constexpr int PF_BERTI_HSETS = 8;       // Berti history table sets (8 x 16w = 128 entries)
+constexpr int PF_BERTI_HWAYS = 16;      // Berti history table ways (2-bank 1RW RF, 2 ways/cyc)
+constexpr int PF_TS_SETS = 16;          // Timely-Stride table sets (16 x 4w = 64 entries)
+constexpr int PF_TS_WAYS = 4;           // Timely-Stride associativity (3-bit Tree-PLRU)
+constexpr int PF_TS_MAX_LA = 64;        // Timely-Stride max lookahead steps (QOPT: 32 -> 64)
+constexpr int PF_TS_L2_MULT = 3;        // Timely-Stride L2 Far lookahead multiplier (QOPT: 2 -> 3)
+constexpr int PF_XQ_N = 16;             // Shared cross-page DTLB translation queue depth (QOPT: 8 -> 16)
+constexpr int PF_XQ_L2_LIM = 14;        // L2 Far cross-page queue admission limit (QOPT: 6 -> 14)
+constexpr int L2_EXT_PF_Q_DEPTH = 32;   // L2 direct external prefetch queue depth (QOPT: 16 -> 32)
+constexpr int L2_EXT_PF_BP_THR = 28;    // L2 ext_pf_q near-full backpressure threshold (QOPT: >= 28)
+
 #include "types.h"
