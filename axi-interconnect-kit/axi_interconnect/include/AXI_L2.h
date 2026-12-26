@@ -24,8 +24,8 @@
  */
 
 #include "AXI_Interconnect_IO.h"
-#include "BingoHw.h"
 #include "BopHw.h"
+#include "PmpHw.h"
 #include "SimDDR_IO.h"
 #include "axi_mmio_map.h"
 #include <array>
@@ -430,9 +430,9 @@ private:
   uint32_t up_r_rr_ = 0;
   uint32_t up_rd_rr_ = 0;
 
-  // Embedded L2 prefetchers (BOP + Bingo 4KB)
+  // Embedded L2 prefetchers (BOP + MICRO'22 PMP-6.75K-Tagged 4KB spatial)
   BopHw bop_;
-  BingoHw bingo_;
+  PmpHw bingo_;
   std::deque<uint64_t> ext_pf_q_;
   bool ext_pf_in_v_ = false;
   uint64_t ext_pf_in_addr_ = 0;

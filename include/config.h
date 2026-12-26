@@ -879,4 +879,13 @@ constexpr int BPU_LOOP_TAGB = 14;       // 14-bit loop tag
 constexpr int BPU_LOOP_ITERB = 14;      // 14-bit loop iteration counter
 constexpr int BPU_LOOP_OVL_N = 16;      // 16-entry unique-loop speculative CAM overlay (O(1) clear)
 
+// ---- L2 Spatial Prefetcher (S4c: MICRO'22 PMP-6.75K-Tagged replacing Bingo PHT) ----
+constexpr int L2_PMP_OPT_N     = 64;    // 64 trigger-offset entries x 64 relative 5b counters (5 x sm12_hsrf_64x64_wm)
+constexpr int L2_PMP_OPT_CBITS = 5;     // 5-bit saturating OPT counters (max=31, halve on cnt[0]==31)
+constexpr int L2_PMP_PPT_SETS  = 128;   // 128 sets x 2 ways x (8b tag + 32 x 4b counters = 136b -> 2 x sm12_hsrf_128x136)
+constexpr int L2_PMP_PPT_WAYS  = 2;
+constexpr int L2_PMP_PPT_TAGB  = 8;
+constexpr int L2_PMP_PPT_BLKS  = 32;    // 2-line coarsened relative blocks covering 64-line 4KB page
+constexpr int L2_PMP_PPT_CBITS = 4;     // 4-bit saturating PPT counters (max=15, halve on cnt[0]==15)
+
 #include "types.h"
