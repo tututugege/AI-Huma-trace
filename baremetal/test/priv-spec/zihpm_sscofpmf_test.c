@@ -23,6 +23,13 @@ extern void fn_run_16_nops(void);
 extern void fn_mmode_wait_lcofi(void);
 extern void fn_smode_wait_lcofi(void);
 extern void fn_smode_enable_sie(void);
+extern void fn_hpm_en_dis_exact(uint64_t *out);
+extern void fn_hpm_inhibit_exact(uint64_t *out);
+extern void fn_hpm_minh_flip_exact(uint64_t *out);
+extern void fn_hpm_ovf_exact(uint64_t *out);
+extern void fn_hpm_wr_cnt_no_ovf(uint64_t *out);
+extern void fn_hpm_wr_ev_no_ovf(uint64_t *out);
+extern uint64_t fn_hpm_wide16_exact(void);
 
 #define HPM_OF   (1ULL << 63)
 #define HPM_MINH (1ULL << 62)
@@ -222,19 +229,19 @@ static void test_count_and_filter(void) {
     for (volatile int i = 0; i < 8; i++) {}
     if (CSRR(0xb03) != 0ULL || CSRR(0xb04) != 0ULL) ok = 0;
 
-    /* Run 16 nops in S-mode: counter 3 increments (>=16), counter 4 stays 0 */
+    /* Run 16 nops in S-mode: counter 3 increments by EXACTLY 16 (mret uses priv_before=M, ecall traps), counter 4 stays 0 */
     clear_trap_logs();
     run_in_mode(1, 0, fn_run_16_nops);
     if (g_mtrap_cnt != 1 || g_mcause != 9ULL) ok = 0;
     uint64_t s_c3 = CSRR(0xb03), s_c4 = CSRR(0xb04);
-    if (s_c3 < 16 || s_c4 != 0ULL) ok = 0;
+    if (s_c3 != 16ULL || s_c4 != 0ULL) ok = 0;
 
-    /* Run 16 nops in U-mode: counter 3 unchanged, counter 4 increments (>=16) */
+    /* Run 16 nops in U-mode: counter 3 unchanged (16), counter 4 increments by EXACTLY 16 */
     clear_trap_logs();
     run_in_mode(0, 0, fn_run_16_nops);
     if (g_mtrap_cnt != 1 || g_mcause != 8ULL) ok = 0;
     uint64_t u_c3 = CSRR(0xb03), u_c4 = CSRR(0xb04);
-    if (u_c3 != s_c3 || u_c4 < 16) ok = 0;
+    if (u_c3 != 16ULL || u_c4 != 16ULL) ok = 0;
 
     if (ok) report_pass("T03_HPM_COUNT", "Event counting, mcountinhibit & MINH/SINH/UINH filtering");
     else    report_fail("T03_HPM_COUNT", "HPM counting or privilege filter mismatch");
@@ -358,6 +365,47 @@ static void test_sscofpmf_overflow_and_lcofi(void) {
     else    report_fail("T05_SSCOFPMF", "Sscofpmf overflow or LCOFI IRQ #13 check failed");
 }
 
+/* ---- T06: Exact same-cycle semantics (0->EV, EV->0, inhibit, MINH/SINH/UINH, ~0+1 overflow & write priority) ---- */
+static void test_exact_cycle_semantics(void) {
+    int ok = 1;
+    uint64_t out[6];
+    reset_hpm();
+
+    /* 6a: Enable (0->EV_INSTRET) must NOT count self; disable (EV_INSTRET->0) MUST count self */
+    fn_hpm_en_dis_exact(out);
+    if (out[0] != 100ULL || out[1] != 105ULL) ok = 0;
+
+    /* 6b: mcountinhibit[3] 0->1 counts self; 1->0 does NOT count self */
+    fn_hpm_inhibit_exact(out);
+    if (out[0] != 201ULL || out[1] != 201ULL || out[2] != 203ULL) ok = 0;
+
+    /* 6c: MINH filter 0->1 counts self; 1->0 does NOT count self */
+    fn_hpm_minh_flip_exact(out);
+    if (out[0] != 301ULL || out[1] != 301ULL || out[2] != 303ULL) ok = 0;
+
+    /* 6d: Exact critical overflow ~0ULL + 1 -> 0, OF=1, scountovf[3]=1, mip.LCOFIP=1 */
+    fn_hpm_ovf_exact(out);
+    if (out[0] != EV_INSTRET || out[1] != 0ULL || out[2] != (HPM_OF | EV_INSTRET) ||
+        out[3] != (1ULL << 3) || (out[4] & IRQ_LCOFIP) == 0 || out[5] != 4ULL) ok = 0;
+
+    /* 6e: Same-cycle mhpmcounter write overrides ~0ULL + 1 wrap (no overflow, OF=0, LCOFIP=0) */
+    fn_hpm_wr_cnt_no_ovf(out);
+    if (out[0] != 0x1235ULL || out[1] != EV_INSTRET || out[2] != 0ULL ||
+        (out[3] & IRQ_LCOFIP) != 0) ok = 0;
+
+    /* 6f: Same-cycle mhpmevent write wraps counter (~0->0 via old sel) but suppresses OF=1 & LCOFIP=1 */
+    fn_hpm_wr_ev_no_ovf(out);
+    if (out[0] != 0ULL || out[1] != 0ULL || out[2] != 0ULL ||
+        (out[3] & IRQ_LCOFIP) != 0) ok = 0;
+
+    /* 6g: Wide multi-commit exact EV_INSTRET delta == 17 */
+    if (fn_hpm_wide16_exact() != 17ULL) ok = 0;
+
+    reset_hpm();
+    if (ok) report_pass("T06_HPM_EXACT", "Exact 0->EV/EV->0/inhibit/MINH/SINH/UINH/overflow/write-priority");
+    else    report_fail("T06_HPM_EXACT", "Exact HPM same-cycle semantics mismatch");
+}
+
 int main(void) {
     puts_uart("=== Zihpm + Sscofpmf Directed Test Suite ===\n");
     test_warl_and_ro();
@@ -365,6 +413,7 @@ int main(void) {
     test_count_and_filter();
     test_microarch_events();
     test_sscofpmf_overflow_and_lcofi();
+    test_exact_cycle_semantics();
 
     puts_uart("SUMMARY: PASS="); put_dec(g_pass_cnt);
     puts_uart(" FAIL="); put_dec(g_fail_cnt);
