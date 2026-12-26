@@ -32,6 +32,23 @@ public:
       return eval_blks || s3_ovr || rmw_enq || bt_wb_enq || s0_idle || s0_busy || s0_issued;
     }
   } bpu_s3_stats;
+  struct LsuS3Stats {
+    uint64_t cam_lookups = 0;
+    uint64_t cam_true_hits = 0;
+    uint64_t cam_s1_hits = 0;
+    uint64_t cam_false_alias = 0;
+    uint64_t cam_false_single = 0;
+    uint64_t cam_false_multi = 0;
+    uint64_t cam_false_hidden_true = 0;
+    uint64_t l2b_replays = 0;
+    uint64_t l2b_ppn_hold = 0;
+    uint64_t rawq_checks = 0;
+    uint64_t rawq_true_vios = 0;
+    uint64_t rawq_false_vios = 0;
+    uint64_t rawq_false_vios_byte = 0;
+    uint64_t rawq_false_vios_ppn = 0;
+    bool any() const { return cam_lookups || rawq_checks || l2b_replays; }
+  } lsu_s3_stats;
   Pmu pmu;  // event counters + analysis (PMU=1)
   PerfCount() { pmu.init_from_env(); }
 
@@ -42,6 +59,7 @@ public:
     commit_load_num = 0;
     commit_store_num = 0;
     bpu_s3_stats = {};
+    lsu_s3_stats = {};
     pmu.reset();
   }
 
@@ -81,6 +99,21 @@ public:
                (unsigned long long)s.aftb_wr_conflict, (unsigned long long)s.aftb_wr_drop,
                (unsigned long long)s.aftb_ff_enq, (unsigned long long)s.aftb_cm_enq);
       }
+    }
+    if (lsu_s3_stats.any()) {
+      const auto &s = lsu_s3_stats;
+      printf("LSU_S3_STATS cam_lookups=%llu cam_true_hits=%llu cam_s1_hits=%llu "
+             "cam_false_alias=%llu cam_false_single=%llu cam_false_multi=%llu cam_false_hidden_true=%llu "
+             "l2b_replays=%llu l2b_ppn_hold=%llu "
+             "rawq_checks=%llu rawq_true_vios=%llu rawq_false_vios=%llu "
+             "rawq_false_vios_byte=%llu rawq_false_vios_ppn=%llu\n",
+             (unsigned long long)s.cam_lookups, (unsigned long long)s.cam_true_hits,
+             (unsigned long long)s.cam_s1_hits, (unsigned long long)s.cam_false_alias,
+             (unsigned long long)s.cam_false_single, (unsigned long long)s.cam_false_multi,
+             (unsigned long long)s.cam_false_hidden_true, (unsigned long long)s.l2b_replays,
+             (unsigned long long)s.l2b_ppn_hold, (unsigned long long)s.rawq_checks,
+             (unsigned long long)s.rawq_true_vios, (unsigned long long)s.rawq_false_vios,
+             (unsigned long long)s.rawq_false_vios_byte, (unsigned long long)s.rawq_false_vios_ppn);
     }
     pmu.report(commit_num);
   }

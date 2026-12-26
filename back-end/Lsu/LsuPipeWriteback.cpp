@@ -124,14 +124,40 @@ void RealLsu::l2_decide() {
     const uint32_t j = sb.cand;
     const PStq &s = pq_.stq.q(j);
     const uint32_t rank = stq_rank(j, pcur.stq_head);
-    const Conf cf = stlf_confirm(er, s, rank < pcur.stq_count);
+    const bool alive_j = rank < pcur.stq_count;
+    const Conf cf = stlf_confirm(er, s, alive_j);
     if (pq_.ldq.q(sb.ldq).mdp_blk && cf != CF_NOADDR) {
       if (cf == CF_REPLAY) g_pmu_back.mdp_false_wait++;
       mdp_.set_fb(sb.ldq, cf != CF_REPLAY);
       pq_.ldq.w(sb.ldq).mdp_blk = 0;
     }
+    bool ppn_hold = false;
+    if ((cf == CF_REPLAY) && alive_j && !s.suppress && s.va_v && s.pa_v) {
+      // S3a Stage-2 alias guard: park in RC_HOLD iff this store would re-collide in Stage 1 (VA[11:3] + byte-mask + 6b PPN hash)
+      const uint64_t lpa = static_cast<uint64_t>(er.paddr) & ((1ULL << PA_BITS) - 1ULL);
+      const uint64_t spa = static_cast<uint64_t>(s.paddr) & ((1ULL << PA_BITS) - 1ULL);
+      const uint32_t l_off9 = static_cast<uint32_t>((lpa >> 3) & 0x1FFu);
+      const uint32_t s_off9 = static_cast<uint32_t>((spa >> 3) & 0x1FFu);
+      const uint8_t l_bm8 = s3_byte_mask8(static_cast<uint32_t>(lpa & 7u), er.uop().func3);
+      const uint16_t s_bm15 = s3_byte_mask15(static_cast<uint32_t>(spa & 7u), s.func3);
+      const bool eq0_c0 = (s_off9 == l_off9) && ((l_bm8 & (s_bm15 & 0xFFu)) != 0);
+      const bool ls1_cm = (l_off9 != 0) && (s_off9 == ((l_off9 - 1u) & 0x1FFu)) &&
+                          (((l_bm8 & 0x7Fu) & ((s_bm15 >> 8) & 0x7Fu)) != 0);
+      const uint32_t lppn = static_cast<uint32_t>((lpa >> 12) & ((1ULL << PPN_BITS) - 1ULL));
+      const uint32_t sppn = static_cast<uint32_t>((spa >> 12) & ((1ULL << PPN_BITS) - 1ULL));
+      ppn_hold = (eq0_c0 && (s3a_ppn_h6(lppn) == s3a_ppn_h6(sppn))) || ls1_cm;
+    }
+#ifdef S3_STATS_PRINT
+    if (cf == CF_REPLAY) {
+      ctx->perf.lsu_s3_stats.l2b_replays++;
+      if (ppn_hold) ctx->perf.lsu_s3_stats.l2b_ppn_hold++;
+    }
+#endif
     switch (cf) {
-    case CF_REPLAY: pq_.ldq.w(sb.ldq).st = L_RDY; break;
+    case CF_REPLAY:
+      if (ppn_hold) park(pq_.ldq.w(sb.ldq), RC_HOLD, j, 0);
+      else pq_.ldq.w(sb.ldq).st = L_RDY;
+      break;
     case CF_NOADDR: park(pq_.ldq.w(sb.ldq), RC_ADDR, j, 0); break;
     case CF_HOLD: park(pq_.ldq.w(sb.ldq), RC_HOLD, j, 0); break;
     case CF_DATA: park(pq_.ldq.w(sb.ldq), RC_DATA, j, 0); break;
@@ -218,7 +244,11 @@ void RealLsu::l2_decide() {
     if (owns_rawq) pw.rawq_l2a_reuse |= 1ULL << e.rawq_idx;
     const int rawq_slot = owns_rawq ? int(e.rawq_idx) : (rawq_free_v[i] ? rawq_free_idx[i] : -1);
     const bool can_spec = !e.lrsc && (rawq_slot >= 0);
-    const CamRes c = stq_cam_simd(pcur, pq_.stq, stq_soa_, e, /*spec_ok=*/can_spec);
+#ifdef S3_STATS_PRINT
+    const CamRes c = stq_cam_s3(pcur, pq_.stq, stq_soa_, e, /*spec_ok=*/can_spec, &ctx->perf.lsu_s3_stats);
+#else
+    const CamRes c = stq_cam_s3(pcur, pq_.stq, stq_soa_, e, /*spec_ok=*/can_spec, nullptr);
+#endif
     e.spec = c.unk;
     e.spec_lo_tag = c.lo_tag;
     e.mdp_blk = c.mdp_blk;
@@ -492,11 +522,33 @@ void RealLsu::lsu2exe() {
         const uint32_t older = std::min<uint32_t>((b + 2 * STQ_SIZE - h) % (2 * STQ_SIZE), pcur.stq_count);
         const uint32_t lo_diff = (uint32_t(rc.spec_lo_tag) + 2 * STQ_SIZE - h) % (2 * STQ_SIZE);
         const uint32_t spec_lo = (lo_diff >= STQ_SIZE) ? 0u : lo_diff;
-        const uint32_t lw = ld_width(rc.func3);
+        const uint32_t l_h18 = s3b_rawq_hash18(rc.paddr);
+        const uint8_t l_bm8 = s3_byte_mask8(static_cast<uint32_t>(uint64_t(rc.paddr) & 7u), rc.func3);
         for (int k = 0; k < STA; k++) {
           if (!sc_v[k] || sc_rank[k] < spec_lo || sc_rank[k] >= older) continue;
           const PStaChk &sc = pcur.sta_chk[k];
-          if (range_rel(rc.paddr, lw, sc.paddr, ld_width(sc.func3), PA_BITS) == DISJOINT) continue;
+          const uint32_t s_h18 = s3b_rawq_hash18(sc.paddr);
+          const uint8_t s_bm8 = s3_byte_mask8(static_cast<uint32_t>(uint64_t(sc.paddr) & 7u), sc.func3);
+          const bool eff_ovl = (l_h18 == s_h18) && ((l_bm8 & s_bm8) != 0);
+#ifdef S3_STATS_PRINT
+          const bool true_ovl = (range_rel(rc.paddr, ld_width(rc.func3), sc.paddr, ld_width(sc.func3), PA_BITS) != DISJOINT);
+          if (__builtin_expect(true_ovl && !eff_ovl, 0)) {
+            std::fprintf(stderr, "FATAL: S3b false negative! lpa=%llx lf=%u spa=%llx sf=%u\n",
+                         (unsigned long long)rc.paddr, (unsigned)rc.func3, (unsigned long long)sc.paddr, (unsigned)sc.func3);
+            std::abort();
+          }
+          ctx->perf.lsu_s3_stats.rawq_checks++;
+          if (true_ovl) {
+            ctx->perf.lsu_s3_stats.rawq_true_vios++;
+          } else if (eff_ovl) {
+            ctx->perf.lsu_s3_stats.rawq_false_vios++;
+            if ((uint64_t(rc.paddr) >> 3) == (uint64_t(sc.paddr) >> 3))
+              ctx->perf.lsu_s3_stats.rawq_false_vios_byte++;
+            else
+              ctx->perf.lsu_s3_stats.rawq_false_vios_ppn++;
+          }
+#endif
+          if (!eff_ovl) continue;
           PRawEnt &rn = pq_.rawq.w(r);
           rn.vio = 1;
           rn.vio_smdp = sc.mdp;

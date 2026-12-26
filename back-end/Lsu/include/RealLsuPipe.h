@@ -350,8 +350,12 @@ struct StqCamSoa {
   alignas(32) uint32_t pa_hi_b[STQ_SIZE] = {};
   alignas(32) uint16_t va_lo[STQ_SIZE] = {};
   alignas(32) uint16_t va_hi[STQ_SIZE] = {};
+  alignas(32) uint16_t all_va_lo[STQ_SIZE] = {};
+  alignas(32) uint16_t all_va_hi[STQ_SIZE] = {};
+  alignas(32) uint32_t ppn24[STQ_SIZE] = {};
   alignas(32) uint8_t ssid[STQ_SIZE] = {};
   alignas(32) uint8_t va_bidx[STQ_SIZE] = {};
+  uint64_t all_va_mask = 0;
 };
 
 }  // namespace lp

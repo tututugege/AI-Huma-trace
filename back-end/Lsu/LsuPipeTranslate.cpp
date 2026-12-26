@@ -319,13 +319,15 @@ void RealLsu::tlb_in_stq() {
       s.paddr = resp.paddr;
       s.mmio = lsu_is_mmio_addr(resp.paddr);
       if (s.data_v && !s.wbp && !s.wbd) s.wbp = 1;
-      pnxt.sta_chk[k].v = 1;
-      pnxt.sta_chk[k].stq = s1.stq;
-      pnxt.sta_chk[k].rob_idx = s.rob_idx;
-      pnxt.sta_chk[k].rob_flag = s.rob_flag;
-      pnxt.sta_chk[k].paddr = resp.paddr;
-      pnxt.sta_chk[k].func3 = s.func3;
-      pnxt.sta_chk[k].mdp = s.mdp;
+      if (!s.mmio) {
+        pnxt.sta_chk[k].v = 1;
+        pnxt.sta_chk[k].stq = s1.stq;
+        pnxt.sta_chk[k].rob_idx = s.rob_idx;
+        pnxt.sta_chk[k].rob_flag = s.rob_flag;
+        pnxt.sta_chk[k].paddr = resp.paddr;
+        pnxt.sta_chk[k].func3 = s.func3;
+        pnxt.sta_chk[k].mdp = s.mdp;
+      }
     } else {  // page fault: completes without data, raised at commit
       s.pf = 1;
       nxt.lrsc_unit.reserve_valid = false;
