@@ -33,10 +33,19 @@ void Ren::init() {
 void Ren::comb_rename() {
   const Regs &q = q_;
   fp_freelist_sanity(q);
+  for (int i = 0; i < COMMIT_WIDTH; i++) {
+    out.ren2prf.reclaim_valid[i] = q.reclaim_q_valid[i];
+    out.ren2prf.reclaim_preg[i] = q.reclaim_q_preg[i];
+  }
   out.ren2rob.walking = q.walk_active;
   int left[2] = {dse_free(q.x.free_count() - (PRF_NUM - g_dse.prf), 0), dse_free(q.f.free_count() - (FPRF_NUM - g_dse.fprf), 0)};
   int next[2] = {q.x.head, q.f.head};
   int log_left = ROB_NUM - q.ren_log_used;
+  const int hi_free = in.prf2ren->hi_free_cnt;
+  int hi_int_budget = DECODE_WIDTH;
+  if (PRF_HI_THRESH > 0 && hi_free < PRF_HI_THRESH) {
+    hi_int_budget = (q.ren_log_used > 0) ? 0 : std::max(0, hi_free);
+  }
   bool stall = q.walk_active;
   bool stall_rob = false, stall_preg = false;
   bool any_valid = false;
@@ -49,7 +58,8 @@ void Ren::comb_rename() {
     if (!q.inst_valid[i]) continue;
     any_valid = true;
     if (!stall) {
-      if (log_left > 0) {
+      const bool log_ok_i = q.hi_replay_1 ? (i == 0 && q.ren_log_used == 0) : (log_left > 0);
+      if (log_ok_i) {
         log_left--;
       } else {
         stall = true;
@@ -68,10 +78,12 @@ void Ren::comb_rename() {
     } else {
       const int fp = us.dest_fp ? 1 : 0;
       if (!stall) {
-        if (left[fp] > 0) {
+        const bool hi_ok = (fp != 0) || (hi_int_budget > 0);
+        if (left[fp] > 0 && hi_ok) {
           alloc_reg_[i] = fp ? q.f.free_list[next[1]] : q.x.free_list[next[0]];
           next[fp] = (next[fp] + 1) % (fp ? FPRF_NUM : PRF_NUM);
           left[fp]--;
+          if (fp == 0) hi_int_budget--;
           out.ren2dis.valid[i] = true;
         } else {
           stall = true;
@@ -214,6 +226,9 @@ void Ren::seq() {
       d.ckpt_count--;
     }
   }
+  // S6a: livelock-free 1-uop serialize latch after Hi-pool overflow flush_self
+  if (in.rob_bcast->hi_ovf_flush) d.hi_replay_1 = true;
+  else if (flush || (commit_cnt > 0 && !interrupt)) d.hi_replay_1 = false;
 
   // 2. Speculative state transition: flush > mispred > walk > normal rename fire
   if (flush) {

@@ -157,6 +157,16 @@ struct PrfAwakeIO {
   WakeInfo wake[LSU_LOAD_WB_WIDTH] = {};
 };
 
+// S6a: Bit-partitioned INT PRF <-> Rename / ROB interfaces
+struct PrfRenIO {
+  int hi_free_cnt = PRF_HI_REACH_NUM;  // pure-FF min_b(loc_free_cnt[b]) + sh_free_cnt (0..PRF_HI_REACH_NUM)
+};
+
+struct RenPrfIO {
+  wire<1> reclaim_valid[COMMIT_WIDTH] = {};
+  wire<PRF_IDX_WIDTH> reclaim_preg[COMMIT_WIDTH] = {};
+};
+
 // wake-up channels of the issue-queue bus: the ones of config.h (MAX_WAKEUP_PORTS) + the LSU channels (3 per load port: [p] L1 spec, [LD+p] L3, [2*LD+p] L2b STLF / L2a fallback, +2 V2 WBP [3*LD..3*LD+1])
 constexpr int LSU_EARLY_WAKE_PORTS = 3 * LSU_LOAD_WB_WIDTH + 2;
 constexpr int WAKE_CH_ALL = MAX_WAKEUP_PORTS + LSU_EARLY_WAKE_PORTS;
@@ -207,6 +217,7 @@ struct RobBroadcastIO {
 
   wire<1> flush = {};
   wire<1> flush_now = {};   // the flush decided in this cycle, also when `flush` is delayed (CFG_FLUSH_REG): the qualifier of this cycle's commit
+  wire<1> hi_ovf_flush = {}; // S6a: registered flush_self caused by PRF Hi-pool overflow (triggers 1-uop replay in Ren -> zero livelock)
   wire<1> mret = {};
   wire<1> sret = {};
   wire<1> ecall = {};
@@ -259,6 +270,10 @@ struct LsuVioReq {
   wire<1> valid = {};
   wire<ROB_IDX_WIDTH> rob_idx = {};
   wire<1> rob_flag = {};
+};
+
+struct PrfRobIO {
+  LsuVioReq hi_ovf_vio{};  // oldest INT WB lane that overflowed the shared Hi pool (triggers ROB flush_self)
 };
 
 struct ExuRobIO {

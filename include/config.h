@@ -244,6 +244,18 @@ constexpr int ARF_NUM = 32;
 constexpr int PRF_NUM = CFG_PRF_NUM;
 constexpr int PRF_BANK_NUM = 4;       // 4-bank INT PRF (bank = preg[1:0], 64 regs/bank)
 constexpr int PRF_BANK_RD_PORTS = 4;  // 4 read ports per bank (4 x 4 = 16 64:1 muxes, Wave 4E IPC recovery: Rec-F)
+// S6a: RV64+Sv39 Bit-Partitioned INT PRF (256x40b Lo + 4B x 20 Local + 12 Shared = 92x24b Hi pool).
+// Every bank reaches L+S = 32 > 31 architectural GPRs (exact 5b hi_idx, 32:1 Hi read mux, mathematically deadlock-free).
+constexpr int PRF_LO_BITS = 40;        // narrow Lo width (covers all 32b signed/unsigned & all Sv39 user/kernel VAs)
+constexpr int PRF_HI_LOCAL_NUM = 20;   // bank-local Hi entries per bank (4 x 20 = 80 local)
+constexpr int PRF_HI_SHARED_NUM = 12;  // shared overflow spill Hi entries across all 4 banks
+constexpr int PRF_HI_REACH_NUM = PRF_HI_LOCAL_NUM + PRF_HI_SHARED_NUM;  // 32 reachable Hi slots/bank (5b hi_idx)
+constexpr int PRF_HI_POOL_NUM = PRF_BANK_NUM * PRF_HI_LOCAL_NUM + PRF_HI_SHARED_NUM;  // 92 total Hi entries
+constexpr int PRF_HI_BWR_PORTS = 2;    // max local wide INT writes allocated per bank per cycle
+constexpr int PRF_HI_SWR_PORTS = 2;    // max shared overflow wide INT writes allocated per cycle
+constexpr int PRF_HI_THRESH = 8;       // conservative Rename INT throttle threshold (min_reach_free < 8 & backend non-empty)
+static_assert(PRF_HI_REACH_NUM >= ARF_NUM && is_power_of_two_u64(PRF_HI_REACH_NUM),
+              "PRF_HI_LOCAL_NUM + PRF_HI_SHARED_NUM must be a power of two >= 32 for 5b hi_idx & zero deadlock");
 // F/D (FP=1): a separate FP physical register file.  In the model the physical-register tags are one number space: integer tags
 // 0..PRF_NUM-1, FP tags FP_TAG_BASE.. (the issue queues, the busy table and the wake-up buses stay unchanged); the RTL has two
 // register files and a domain bit.
@@ -723,6 +735,16 @@ static_assert(DECODE_WIDTH == ROB_BANK_NUM,
               "DECODE_WIDTH must be <= ROB_BANK_NUM for ROB row enqueue");
 static_assert(PRF_NUM >= ARF_NUM,
               "PRF_NUM must be greater than or equal to ARF_NUM");
+static_assert(PRF_LO_BITS >= 32 && PRF_LO_BITS < XLEN,
+              "PRF_LO_BITS must be in [32, XLEN)");
+static_assert(PRF_HI_POOL_NUM > ARF_NUM && PRF_HI_REACH_NUM >= ARF_NUM,
+              "PRF_HI_POOL_NUM and PRF_HI_REACH_NUM must support all architectural GPRs for deadlock freedom");
+static_assert(PRF_HI_BWR_PORTS >= 1 && PRF_HI_BWR_PORTS <= ALU_NUM + LSU_LOAD_WB_WIDTH + 1,
+              "PRF_HI_BWR_PORTS must be in [1, INT_WB_LANES]");
+static_assert(PRF_HI_SWR_PORTS >= 1 && PRF_HI_SWR_PORTS <= ALU_NUM + LSU_LOAD_WB_WIDTH + 1,
+              "PRF_HI_SWR_PORTS must be in [1, INT_WB_LANES]");
+static_assert(PRF_HI_THRESH >= 0 && PRF_HI_THRESH <= PRF_HI_REACH_NUM,
+              "PRF_HI_THRESH must be in [0, PRF_HI_REACH_NUM]");
 static_assert(COMMIT_WIDTH == DECODE_WIDTH,
               "COMMIT_WIDTH must be <= DECODE_WIDTH");
 static_assert(MAX_BR_PER_CYCLE > 0, "MAX_BR_PER_CYCLE must be positive");

@@ -26,6 +26,7 @@ void BackTop::init() {
   lsu = std::make_unique<RealLsu>(ctx);
 
   exu->ftq = pre.get();
+  exu->rob = rob.get();
   rob->ftq = pre.get();
   // the modules' outputs that are the back end's interface (kept here)
   pre->out.ftq_train = &out.ftq_train;
@@ -45,6 +46,7 @@ void BackTop::init() {
   rename->in.dec2ren = &idu->out.dec2ren;
   rename->in.dec_bcast = &idu->out.dec_bcast;
   rename->in.dis2ren = &dis->out.dis2ren;
+  rename->in.prf2ren = &exu->out.prf2ren;
   rename->in.rob_bcast = &rob->out.rob_bcast_d;
   rename->in.rob_commit = &rob->out.rob_commit;
   dis->in.dec_bcast = &idu->out.dec_bcast;
@@ -65,12 +67,14 @@ void BackTop::init() {
   exu->in.iss2prf = &isu->out.iss2prf;
   exu->in.lsu_awake = &lsu->out.lsu_awake;
   exu->in.lsu2exe = &lsu->out.lsu2exe;
+  exu->in.ren2prf = &rename->out.ren2prf;
   exu->in.rob_bcast = &rob->out.rob_bcast_d;
   rob->in.dec_bcast = &idu->out.dec_bcast;
   rob->in.dis2rob = &dis->out.dis2rob;
   rob->in.exu2rob = &exu->out.exu2rob;
   rob->in.top_in = &in;
   rob->in.lsu2rob = &lsu->out.lsu2rob;
+  rob->in.prf2rob = &exu->out.prf2rob;
   rob->in.pre2front = &pre->out.pre2front;
   rob->in.idu_br_latch = &idu->q().br_latch;
   rob->in.ren2rob = &rename->out.ren2rob;

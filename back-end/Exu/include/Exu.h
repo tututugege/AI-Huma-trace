@@ -42,10 +42,12 @@ struct FuUnit {
 
 // Execution units. Contract (checked by scripts/comb/comb_graph.py against the code): the signals each phase reads (in)
 // and writes (out), and the outputs only this module drives.
+//   CONTRACT comb_hi_state  in: in.dec_bcast  out: out.prf2ren out.prf2rob
 //   CONTRACT comb_exec  in: in.dec_bcast in.rob_bcast  out: out.exe2iss out.exe2lsu out.exu2id out.exu2rob out.prf_awake
 class Exu {
 public:
-  void comb_exec();  // late load wakeup, the FUs, the port readiness for issue
+  void comb_hi_state();  // S6a: pure-FF shared Hi pool free count -> Ren & WB overflow -> ROB flush_self
+  void comb_exec();      // late load wakeup, the FUs, the port readiness for issue
   Exu(SimContext *ctx);
 
   SimContext *ctx;
@@ -63,6 +65,8 @@ public:
     ExuIdIO exu2id;
     ExuRobIO exu2rob;
     PrfAwakeIO prf_awake;
+    PrfRenIO prf2ren;
+    PrfRobIO prf2rob;
   } out;
   // Inputs: the signals this module reads (const: it cannot write them), bound by BackTop::init.
   struct In {
@@ -70,10 +74,12 @@ public:
     const IssPrfIO *iss2prf = nullptr;
     const LsuAwakeIO *lsu_awake = nullptr;  // used only in seq() to cancel unverified L1-spec ops in rr_q
     const LsuExeIO *lsu2exe = nullptr;
+    const RenPrfIO *ren2prf = nullptr;      // used only in seq() to reclaim committed old_dest_preg Hi slots
     const RobBroadcastIO *rob_bcast = nullptr;
   } in;
 
   const class FtqIbuf *ftq = nullptr;
+  const class Rob *rob = nullptr;
 
 private:
   // phases of one cycle, run in the order of the methods above
@@ -101,6 +107,10 @@ private:
   struct WbPipeEntry {
     bool wen = false;
     uint16_t preg = 0;
+    bool is_wide = false;
+    uint16_t rob_idx = 0;
+    bool rob_flag = false;
+    uint64_t val = 0;
   };
   // registers: q_ (read in comb through const Regs &q) and d (written by comb); seq: q_ = d. (The FU state in `units`
   // is still updated in place in comb: not yet under the contract.)
@@ -112,6 +122,22 @@ private:
     WbPipeEntry wb_pipe_q[INT_WB_LANES] = {};    // [0..ALU-1]: ALU/BRU ports, [ALU..ALU+LD-1]: LSU LD, [ALU+LD]: FP_LAST
     WbPipeEntry wb_fp_pipe_q[FP_WB_LANES] = {};  // [0..4]: FPU/I2F ports, [5..5+LD-1]: LSU LD FP writes
     IssPrfIO rr_q{};  // ISS -> RR pipeline stage register
+    // S6a: RV64+Sv39 bit-partitioned INT PRF (256x40b Lo + 4B x 20 Local + 12 Shared = 92x24b Hi pool)
+    bool hi_meta_valid[PRF_NUM] = {};
+    uint8_t hi_meta_idx[PRF_NUM] = {};  // 0..PRF_HI_LOCAL_NUM-1: local[preg&3], PRF_HI_LOCAL_NUM..31: shared
+    bool loc_free[PRF_BANK_NUM][PRF_HI_LOCAL_NUM] = {};
+    bool loc_spec[PRF_BANK_NUM][PRF_HI_LOCAL_NUM] = {};
+    uint16_t loc_rob_idx[PRF_BANK_NUM][PRF_HI_LOCAL_NUM] = {};
+    bool loc_rob_flag[PRF_BANK_NUM][PRF_HI_LOCAL_NUM] = {};
+    bool sh_free[PRF_HI_SHARED_NUM] = {};
+    bool sh_spec[PRF_HI_SHARED_NUM] = {};
+    uint16_t sh_rob_idx[PRF_HI_SHARED_NUM] = {};
+    bool sh_rob_flag[PRF_HI_SHARED_NUM] = {};
+    int hi_free_cnt = PRF_HI_REACH_NUM;  // min_b(loc_free_cnt[b]) + sh_free_cnt (0..32)
+    bool rob_flush_q = false;
+    bool rob_flush_keep_head_q = false;
+    uint16_t rob_flush_head_idx_q = 0;
+    bool rob_flush_head_flag_q = false;
   };
   Regs q_;
   WbPipeEntry wb_exu_cur_[ALU_NUM + 1] = {};          // scratch populated in exec() for ALU ports 0..5 + FP_LAST, latched in seq()
