@@ -1,11 +1,11 @@
 # trace-model
 
 AI-Huma 项目(function-model + trace-model + rtl)的时序模型与架构探索平台。
-它是 cycle-accurate、RTL 风格的乱序 RISC-V 处理器核模型（`rv64gc` + `Sv39` + `Zicond`）。想法先在这里测量（周期、IPC、SPEC06、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。核心配置概览：
+它是 cycle-accurate、RTL 风格的乱序 RISC-V 处理器核模型（`rv64gc` + `Sv39`/`PA36` + `Zicond` + `Zfa` + `Zfhmin` + `Zihpm(N=8)` + `Sscofpmf`）。想法先在这里测量（周期、IPC、SPEC06、经 PMU 的 TMA），再搬到 RTL；合入 `main` 时 RTL 必须逐程序复现本模型的周期数。核心配置概览：
 
-- **前端**：块级取指（同页跨行 2-Fetch）、精简 2-Slot `uFTB-256`（`32×8w`）+ 3-Block Ahead FTB（4K 项 `512×8w`）+ 8K 主 FTB + 分层 TAGE-SC-L（前级 Skew-TAGE + 后级 4 表长历史 TAGE + 统计校正器 SC + 64 项循环预测器）+ ITT。
-- **后端**：8 宽译码/提交、256 项 ROB、256 项 INT PRF（`4B×4R`）、16 项 `DisBuf`、稀疏 `K=4` 重命名检查点。
-- **访存与 Cache**：分级 LSU（`64 ldmeta` / `24 RQ` / `64 RawQ` / `64 STQ`）+ 后提交 `4×64B` 写合并缓冲（WCB）+ 512 项 Store Sets + L1 推测唤醒；统一 2048 项 L2 STLB（`4w`, `8 SP`, `32 PWC`）；三级纯 1RW Cache 层次——64 KiB L1D（1 store port, `SWB=4`）+ 自研 Timely-Berti 统一预取器（基于 Berti 延迟量测扩展）/ 1 MiB 4-bank L2（BOP + Bingo）/ 16 MiB 4-slice SRRIP L3（32 项 Stream 预取）+ DRAMsim3 DDR4-3200。
+- **前端**：块级取指（同页跨行 2-Fetch）、64 KiB 4 路 I-Cache（**`S4a`** 偶/奇 2-Bank 1RW Tag SRAM + F0 预发 + FDIP）、精简 2-Slot `uFTB-256`（`32×8w`）+ 3-Block Ahead FTB（4K 项 `512×8w`）+ 8K 主 FTB + **`S1a`** Folded 2-Slot 2-Bank Write-Wins ExTAGE + **`E1-V2.4`**（`EXP-118` `bk54`+`full_wbp` + 流水化 `EXP-122` AAT-Lite + `16×2w` `rf_b0_cache`）+ 分层 BackTAGE / SC / LoopPred + ITT。
+- **后端**：8 宽译码/提交、256 项 ROB、**`S6a`** 混合窄/宽 INT PRF（`256×40b Lo + 92×24b Hi`、`4B×4R`）、**`FPRF=160`**（`2B×4R` 读 / `4B×2W_sh_2fpu` 写）、16 项 `DisBuf`、稀疏 `K=4` 重命名检查点。
+- **访存与 Cache**：分级 LSU（`64 ldmeta` / `24 RQ` / **`S3`** 18b 旋转哈希 `64 RawQ` / `64 STQ` 2 级部分地址 15b CAM + **`LP-AMO`** Post-STQ 2-uop AMO.RMW）+ 后提交 `4×64B` 写合并缓冲（WCB）+ 512 项 Store Sets + L1 推测唤醒；统一 2048 项 L2 STLB（`4w`, `8 SP`, `32 PWC`, PA36 24b PPN）；三级纯 1RW Cache 层次——64 KiB L1D（1 store port, `SWB=4`）+ 自研 Timely-Berti 统一预取器（**`PF-SetAssoc` `sep_16x4_d8` + `S4b`** 2-Bank 1RW hist RF）/ 1 MiB 4-bank L2（**`BOP + PMP-6.75K-Tagged` (`S4c`)**）/ 16 MiB 4-slice SRRIP L3（32 项 Stream 预取）+ DRAMsim3 DDR4-3200。
 
 模型不计算值。分支方向/目标、地址、store 数据和 CSR 写数据来自 trace bridge(`bridge/TraceBridge.*`)提供的 fact;
 bridge 背后是跟随模型 dispatch 流(含错误路径)的功能 core(同级的 `function-model` 仓库,编成 `librefcpu`;
@@ -70,7 +70,7 @@ make LTO=1 -j4 LDFLAGS="-lz"                          # 开启 ThinLTO / LTO aut
 make check                                            # 跑 comb 契约检查、环境变量文档校验与 VIPT C++ 单测
 ```
 
-function-model(`librefcpu`)由 Makefile 自己构建:取 `../function-model` 仓库里固定的版本 `FM_REV`(当前 `375e7c3`, `git archive`,与那个 checkout
+function-model(`librefcpu`)由 Makefile 自己构建:取 `../function-model` 仓库里固定的版本 `FM_REV`(当前 `a31854b`, `git archive`,与那个 checkout
 当前在哪个分支无关),用本次构建相同的 `XLEN` / `RVC`(FP=1)编进 `$(BUILD_DIR)/fm-<rev>-x<XLEN>c<RVC>/`。所以不会再链到一份旧的、
 配置不同的共享库(2026-11-19 之前常见的错误:门禁大面积失败或周期悄悄不对)。模型需要更新的 function-model 时,有意识地改 `FM_REV`
 (rtl 的 `scripts/env.sh` 里同名变量一起改)。`REFCPU_LIB` / `REFCPU_INC` 仍可显式指定(服务器上的静态构建),这时由使用者保证配置一致。
