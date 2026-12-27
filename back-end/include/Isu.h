@@ -37,9 +37,8 @@ struct FastSpecEntry {
   wire<1> rob_flag = 0;
 };
 
-// Tracked WB / FP-WB reservation made by an unverified L1-spec grant (released on LSU cancel;
-// RF-bank-cancelled grants conservatively hold their WB/FP-WB slot for 1 cycle to break
-// iss_rr -> prf_bank_arb(rf_cancel) -> isu_wb_gate/isu_fp_gate -> IQ select -> fast_wake).
+// Tracked WB / FP-WB reservation (both L1-spec and FP RF-bank-parked release sequentially at T+1 seq
+// to keep isu_wb_gate/isu_fp_gate pure-FF at t=0 and decouple cancel_valid/rf_cancel from IQ select).
 struct SpecWbRes {
   wire<1> valid = 0;
   uint8_t spec_mask = 0;
@@ -158,8 +157,6 @@ private:
     for (auto &e : q_.fp_wake_slots) f(e);
     for (auto &e : q_.fast_spec_q) f(e);
   }
-  bool div_busy_eff_ = false;
-  int fdiv_cnt_eff_ = 0;
 
 private:
   // Completion-cycle table of the issue ports (EXP-034): a port completes one uop per cycle (one ROB / write-back entry), so the

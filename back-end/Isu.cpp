@@ -54,8 +54,6 @@ void Isu::init() {
   iqs.clear();
   configs.clear();
   clear_wake_state();
-  div_busy_eff_ = false;
-  fdiv_cnt_eff_ = 0;
   for (int i = 0; i < IQ_NUM; i++) {
     const auto &iq = GLOBAL_IQ_CONFIG[i];
     IssueQueueConfig cfg;
@@ -87,10 +85,10 @@ void Isu::init() {
 bool Isu::presel_ok(const Uop &u, int port) const {
   const UopType t = decode_uop_type(u.op);
   if (port == 1) {
-    if (t == UOP_DIV) return !div_busy_eff_;
+    if (t == UOP_DIV) return !q_.div_busy;
     return !in.exe2iss->div_wb_in2;
   }
-  if (t == UOP_FDIV && fdiv_cnt_eff_ > 0) return false;
+  if (t == UOP_FDIV && q_.fdiv_cnt > 0) return false;
   const int lat = get_latency(t, u->func7, u->is_word);
   return wb_busy_.free(port, (t == UOP_FDIV) ? lat + 1 : lat);
 }
@@ -219,10 +217,8 @@ void Isu::issue() {
       cn_port_mask |= static_cast<uint8_t>(1u << p);
     }
   const uint32_t rf_cn = in.exe2iss->rf_cancel_mask;
-  // Decouple div_busy_eff_ from RR-stage rf_cancel (breaks prf_bank_arb -> div_busy_eff -> IQ_INT0 select -> fast_wake);
-  // div_rf_park && rf_cancel[1] still clears div_busy at the clock edge in calc_latency_next() so DIV cannot deadlock.
-  div_busy_eff_ = q_.div_busy && ((q_.div_spec_mask & cn_port_mask) == 0);
-  fdiv_cnt_eff_ = (q_.fdiv_cnt > 0 && (q_.fdiv_spec_mask & cn_port_mask) != 0) ? 0 : q_.fdiv_cnt;
+  // Pure-FF div_busy / fdiv_cnt / wb_busy_ / fp_wb_busy_ in issue(): both L1-spec cancel_valid and
+  // RR-stage rf_cancel release multi-cycle reservations sequentially at T+1 in calc_latency_next().
   if (cn_port_mask != 0 || rf_cn != 0) {
     if (uint32_t fsm = fast_spec_mask_) {
       do {
@@ -239,18 +235,6 @@ void Isu::issue() {
         out.iss_awake.cancel[a].valid = true;
         out.iss_awake.cancel[a].preg = fs.dest_preg;
       } while (fsm);
-    }
-    if (!in.rob_bcast->flush && cn_port_mask != 0) {
-      if (uint32_t wbm = wb_spec_mask_) {
-        do {
-          const int p = __builtin_ctz(wbm);
-          wbm &= wbm - 1;
-          const auto &w = q_.wb_spec_q[p];
-          if (!w.valid || ((w.spec_mask & cn_port_mask) == 0)) continue;
-          if (w.has_wb) wb_busy_.busy[p][w.wb_slot] = 0;
-          if (w.has_fpwb) fp_wb_busy_.release(w.wb_slot);
-        } while (wbm);
-      }
     }
   }
   for (int qi : ORDER) {
@@ -300,14 +284,16 @@ void Isu::calc_latency_next() {
 
   const auto &g1 = out.iss2prf.iss_entry[1];
   const bool div_iss = g1.valid && decode_uop_type(g1.uop.op) == UOP_DIV;
-  Assert(!(div_busy_eff_ && div_iss));
+  const bool div_spec_cn = (d.div_spec_mask & cn_port_mask) != 0;
+  const bool div_rf_cn = d.div_rf_park && ((rf_cn & (1u << 1)) != 0);
+  Assert(!(d.div_busy && div_iss));
   if (div_iss) {
     d.div_busy = 1;
     d.div_rob_idx = g1.uop->rob_idx;
     d.div_rob_flag = g1.uop->rob_flag;
     d.div_spec_mask = g1.spec_mask;
     d.div_rf_park = g1.rf_park;
-  } else if (div_busy_eff_ && !(d.div_rf_park && ((rf_cn & (1u << 1)) != 0)) && !in.exe2iss->div_wb_in2) {
+  } else if (d.div_busy && !div_spec_cn && !div_rf_cn && !in.exe2iss->div_wb_in2) {
     d.div_busy = 1;
     d.div_spec_mask = 0;
     d.div_rf_park = false;
@@ -321,15 +307,17 @@ void Isu::calc_latency_next() {
   const int fp_last = ISSUE_WIDTH - 1;
   const auto &gf = out.iss2prf.iss_entry[fp_last];
   const bool fdiv_iss = gf.valid && decode_uop_type(gf.uop.op) == UOP_FDIV;
-  Assert(!(fdiv_cnt_eff_ > 0 && fdiv_iss));
+  const bool fdiv_spec_cn = (d.fdiv_spec_mask & cn_port_mask) != 0;
+  const bool fdiv_rf_cn = d.fdiv_rf_park && ((rf_cn & (1u << fp_last)) != 0);
+  Assert(!(d.fdiv_cnt > 0 && fdiv_iss));
   if (fdiv_iss) {
     d.fdiv_cnt = get_latency(UOP_FDIV, gf.uop->func7, gf.uop->is_word);
     d.fdiv_rob_idx = gf.uop->rob_idx;
     d.fdiv_rob_flag = gf.uop->rob_flag;
     d.fdiv_spec_mask = gf.spec_mask;
     d.fdiv_rf_park = gf.rf_park;
-  } else if (fdiv_cnt_eff_ > 1 && !(d.fdiv_rf_park && ((rf_cn & (1u << fp_last)) != 0))) {
-    d.fdiv_cnt = fdiv_cnt_eff_ - 1;
+  } else if (d.fdiv_cnt > 1 && !fdiv_spec_cn && !fdiv_rf_cn) {
+    d.fdiv_cnt = d.fdiv_cnt - 1;
     d.fdiv_spec_mask = 0;
     d.fdiv_rf_park = false;
   } else {
@@ -374,6 +362,11 @@ void Isu::calc_latency_next() {
     do {
       const int p = __builtin_ctz(wbm);
       wbm &= wbm - 1;
+      const auto &w = d.wb_spec_q[p];
+      if (!in.rob_bcast->flush && w.valid && ((w.spec_mask & cn_port_mask) != 0)) {
+        if (w.has_wb) wb_busy_.busy[p][w.wb_slot] = 0;
+        if (w.has_fpwb) fp_wb_busy_.release(w.wb_slot);
+      }
       d.wb_spec_q[p] = {};
     } while (wbm);
     wb_spec_mask_ = 0;
