@@ -343,6 +343,7 @@ class BpuPipe {
     uint8_t pq_h = 0, pq_n = 0;
     uint16_t blk_seq = 0;
     uint8_t epoch = 0;
+    uint8_t a2_gen = 0;
     sring<Blk, MAIN_LAT> R{};
     S3Blk R_s3{};
     // S0-launched 1RW SRAM outputs latched in S1 (pure FF) -> consumed in S2-pureFF via 0-copy ShiftRing!
@@ -574,7 +575,7 @@ class BpuPipe {
   State *const stp_ = &st_;
   BpuFtb ftb_;
   FtbBlkRec ftb_rec_[FTB_REC_N];
-  RecP rec_[256];
+  RecP rec_[FTB_RF_REC_N];
 
   static pc_t block_bnd(pc_t base) {
     const pc_t mask = ~static_cast<pc_t>(4096u - 1u);

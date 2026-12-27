@@ -1,4 +1,5 @@
 #include "BPU_pipe.h"
+#include "FtqIbuf.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -13,7 +14,7 @@ inline uint32_t rf_cache_set(pc_t pc) {
 }  // namespace
 
 bool BpuPipe::repair_blk(const InputPayload &in, State &n) const {
-  const RecP &rc = rec_[in.rf_blk & 255];
+  const RecP &rc = rec_[in.rf_blk & (FTB_RF_REC_N - 1)];
   if (!rc.valid || rc.id != in.rf_blk || rc.epoch != n.epoch) return false;
   const bool carried = (in.rf_pc + SLOT_BYTES == rc.base);
   if (!carried) {
@@ -473,11 +474,14 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
   }
 
   if (d.valid) {
+    const uint16_t rec_id_cur = ftq
+        ? static_cast<uint16_t>(((n.a2_gen & 0xfu) << 6) | (ftq->s2_idx() & (FTQ_SIZE - 1u)))
+        : seq0;
     if (n.pq_n < PQ) { n.pq[(n.pq_h + n.pq_n) % PQ] = d.blk->ck; n.pq_n++; }
     out.PTAB_write_enable = true;
     out.out_pred_base_pc = d.blk->base;
     for (int i = 0; i < FW; i++) out.out_pred_dir[i] = d.out.dir[i];
-    out.out_blk_id = seq0;
+    out.out_blk_id = rec_id_cur;
     out.predict_next_fetch_address = d.out.next;
     if (d.s2_meta.ftb.hit && (!d.blk->s0_g_hit || (d.blk->s0_aat_used && !d.blk->s0_uftb_hit && d.ovr)) && d.out.taken) {
       t.do_fast_ftb0 = true;
@@ -511,6 +515,9 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       }
     }
     n.blk_seq = static_cast<uint16_t>((seq0 + 1u) & 0x3ffu);
+    if (ftq && ((ftq->s2_idx() & (FTQ_SIZE - 1u)) == (FTQ_SIZE - 1u))) {
+      n.a2_gen = static_cast<uint8_t>((n.a2_gen + 1u) & 0xfu);
+    }
   }
 
   if (!in.refetch) {
@@ -558,7 +565,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     n.R_s3.ftb_hit = s2_ftb_hit;
     n.R_s3.s2_out_taken = d.out.taken;
     n.R_s3.s2_ah_self0 = d.s2_ah_self0;
-    n.R_s3.rec_id = seq0;
+    n.R_s3.rec_id = ftq ? out.out_blk_id : seq0;
     n.R_s3.epoch = epoch0;
     const bool use_r0 = (d.ovr && !d.sc_ovr && n.R[0].valid && n.R[0].g.hit);
     n.R_s3.use_r0_aat = use_r0;
@@ -582,7 +589,8 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
   auto clear_R = [&] { for (int i = 0; i < MAIN_LAT; i++) n.R[i].valid = false; };
   bool rf_s0_go = false;
   if (in.refetch) {
-    // EXP-118 full_wbp (C2a+ 256-entry pure-FF {head, r} shadow): same-cycle refetch S0 issue whenever !refetch_pd & no u_ftb1 WB bank clash!
+    n.a2_gen = static_cast<uint8_t>((n.a2_gen + 1u) & 0xfu);
+    // EXP-118 full_wbp (C2a+ 64-entry pure-FF {head, r} shadow): same-cycle refetch S0 issue whenever !refetch_pd & no u_ftb1 WB bank clash!
     const bool rf_wb_conflict = n.ftb1_wb.valid &&
         (ftb1_bank_of_set(n.ftb1_wb.set) == ftb1_bank_of_set(ftb_.ftb1_.index(in.refetch_address)));
     rf_s0_go = !in.refetch_pd && !rf_wb_conflict && in.icache_read_ready;
@@ -606,7 +614,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       hp("PDFIX", 0, 0, in.pd.nbits, in.pd.bits);
       push_bits(in.pd.nbits, in.pd.bits, in.pd.ras_op, in.pd.ras_val, n.spec, n.sras);
     } else if (in.rf_valid && repair_blk(in, n)) {
-      n.rf_b0_pred_q = rec_[in.rf_blk & 255].aat;
+      n.rf_b0_pred_q = rec_[in.rf_blk & (FTB_RF_REC_N - 1)].aat;
     } else {
       hp("RARCH", in.rf_pc, in.refetch_address, 0, 0);
       n.spec = n.arch; n.sras = RasQ::from_commit(n.aras);
@@ -978,19 +986,13 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       ft.brq_n++;
     }
   }
-  // 2-bank (even/odd) 1RW u_rec pre-read for next cycle's T0 handoff (write-priority on S3 ftb_rec_v)
-  if (ft.brq_n > 0) {
-    const uint16_t next_id = ft.brq[ft.brq_h].blk_id;
-    const bool conflict = t.ftb_rec_v && ((next_id & 1u) == (t.ftb_rec.id & 1u));
-    n.brq_rd_v = !conflict;
-  } else {
-    n.brq_rd_v = false;
-  }
+  // 64-entry true 1R1W u_rec (2prf_64x64_wm) -> zero S3/T0 bank conflicts!
+  n.brq_rd_v = (ft.brq_n > 0);
 }
 
 void BpuPipe::commit(const Txn &t, bool next_rf_valid, S3StatDelta &sd) {
-  // Pure 1RW read-priority u_rf_rec[256] + single-write-port 2-bank 1RW u_rec[512]
-  if (t.rec_v && !next_rf_valid) rec_[t.rec.id & 255] = t.rec;
+  // Pure 1RW read-priority u_rf_rec[64] + true 1R1W u_rec[64] (ftq_idx[5:0])
+  if (t.rec_v && !next_rf_valid) rec_[t.rec.id & (FTB_RF_REC_N - 1)] = t.rec;
   if (t.ftb_rec_v) ftb_rec_[t.ftb_rec.id & (FTB_REC_N - 1)] = t.ftb_rec;
   if (t.st_eval) sd.eval_blks++;
   if (t.st_s3_ovr) sd.s3_ovr++;

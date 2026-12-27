@@ -141,7 +141,7 @@ public:
 private:
   static constexpr uint32_t kBankRdQDepth = 8;
   static constexpr uint32_t kBankWrQDepth = 4;
-  static constexpr uint32_t kBankROutQDepth = 16;
+  static constexpr uint32_t kBankROutQDepth = 8;
   static constexpr uint32_t kUpRQDepth = 32;
   static constexpr uint32_t kUpBQDepth = 16;
   static constexpr uint32_t kMaxWaiters = 8;
