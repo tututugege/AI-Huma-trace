@@ -108,6 +108,7 @@ struct PLdq {
   wire<LSU_MDP_BITS> vio_smdp = 0;  // violating store PC hash index into ssit_st
   wire<1> second = 0;         // second pass (completion write-back or re-execution): no further speculation, no wake-up
   wire<1> no_l1_spec = 0;     // parked on doomed polling replay (RC_TLB / MSHR miss): skip L1 spec wake until filled
+  wire<1> utag_replayed = 0;  // Scheme A: 1 after a utag way-mispredict replay -> bypass utag on retry (0 livelock!)
   wire<1> rawq_v = 0;         // LSU_RAWQ: currently owns a RawQueue entry
   uint8_t rawq_idx = 0;       // LSU_RAWQ: index into rawq[]
 };
@@ -155,18 +156,33 @@ struct MsStq {                // what the trace says the store writes (captured 
   uint8_t off = 0, sz = 0;    // byte lane inside the unit
 };
 
-// L1 -> L2a pipeline register (one per load port)
+// L1 -> L2a pipeline register (one per load port; Scheme A: carries vaddr/phys for pure-FF Cycle-2 DTLB)
 struct PL12 {
   wire<1> v = 0;
   wire<LDQ_IDX_WIDTH> ldq = 0;
   wire<EPOCH_W> epoch = 0;
-  wire<2> tlb = 0;            // 0 hit, 1 miss / no response, 2 page fault
-  wire<1> mmio = 0;
+  wire<1> need_tlb = 0;       // 1 = needs Cycle-2 DTLB translation on port `phys`
+  wire<3> phys = 0;           // pre-assigned physical DTLB port [0..LSU_AGU_COUNT-1]
+  wire<XLEN> vaddr = 0;       // full VA for pure-FF Cycle-2 DTLB
+  wire<1> pa_v = 0;           // 1 = replay load already had PA at C1 (allows S3a PPN-hash in L2a CAM)
+  wire<PA_BITS> paddr_reg = 0;// registered PA when pa_v == 1
+  wire<1> mmio_reg = 0;       // registered MMIO bit when pa_v == 1
+  wire<1> ma = 0;             // misaligned load (traps cause=4 in C2 without DTLB)
   wire<1> dcblk = 0;          // DCache request not launched: the port has a pending hidden retry -> short replay
-  wire<1> bloom = 0;          // DCache request suppressed by 256-bit STQ word bloom filter (first pass only)
   wire<1> replay = 0;         // request entered L1 from replay register (pcur.rp)
   wire<1> spec_w = 0;         // L1 speculative wakeup fired
   wire<PRF_IDX_WIDTH> spec_preg = 0;
+};
+// Scheme A: STA L1 -> L2 pipeline register (moves STA DTLB translation to Cycle 2 in sync with 5-port DTLB)
+struct PS12 {
+  wire<1> v = 0;
+  wire<STQ_IDX_WIDTH> stq = 0;
+  wire<3> phys = 0;           // pre-assigned physical DTLB port [0..LSU_AGU_COUNT-1]
+  wire<1> replay = 0;
+  wire<XLEN> vaddr = 0;
+  wire<1> ma = 0;
+  wire<ROB_IDX_WIDTH> rob_idx = 0;
+  wire<1> rob_flag = 0;
 };
 // L2a -> L2b pipeline register (STLF & Micro-WCB full-cover forward)
 struct PL2B {
@@ -177,11 +193,31 @@ struct PL2B {
   wire<1> wcb_fwd = 0;        // 1 = 4-entry Micro-WCB full-cover forward (uses wcb_slot)
   wire<2> wcb_slot = 0;       // Micro-WCB slot index [0..LSU_WCB_ENTRIES-1]
 };
-// L2/L3 register (cut a): the direct completion decided at L2 of load port p
+// L2/L3 register (cut a): the direct completion decided at L2 of load port p (A1-v2: C3 verify metadata)
 struct PL3 {
   wire<1> v = 0;
   wire<LDQ_IDX_WIDTH> ldq = 0;
-  wire<1> sw = 0;   // speculatively woken at L2 (LP_L2[3])
+  wire<EPOCH_W> epoch = 0;
+  wire<1> sw = 0;              // speculatively woken (L1 spec or L2a/L2b)
+  wire<1> from_dc = 0;         // 1 = speculative 3c DCache load requiring C3 verify
+  wire<1> fp_defer = 0;        // 1 = FP write-bank throttled in C2 -> L_WBP if C3 verify passes
+  wire<1> syn_nopa = 0;        // 1 = older 4K-offset diff-va_h6 store had !pa_v -> C3 replay
+  uint32_t syn_ppnh5_mask = 0; // 32-bit PPN-hash5 mask of older 4K-offset diff-va_h6 stores
+};
+// A1-v2: C2->C3 sidecar for loads that did NOT enter l3_q (utag miss / bank conflict / dcblk)
+struct PS3Pend {
+  wire<1> v = 0;
+  wire<LDQ_IDX_WIDTH> ldq = 0;
+  wire<EPOCH_W> epoch = 0;
+  wire<1> from_dcblk = 0;
+  wire<1> syn_nopa = 0;
+  uint32_t syn_ppnh5_mask = 0;
+};
+// A1-v2: 1-entry shadow of WCB line drained to SWB at C2->C3 (guards C3 WCB lookup vs C2 drain)
+struct PWcbDrainPrev {
+  bool valid = false;
+  uint32_t line = 0;
+  uint64_t byte_mask = 0;
 };
 struct PCn {
   wire<1> v = 0;
@@ -242,6 +278,8 @@ struct PWcbE {
   uint8_t rtype = 0;
   uint8_t rwait = 0;
   uint8_t vcolor = 0;           // VIPT VA[13:12]: forbid coalescing same-PA different-vcolor stores
+  uint16_t utag = 0;            // Scheme A: 10-bit ASID-mixed utag for store-miss MSHR fill
+  bool utag_valid = false;
   uint32_t line = 0;            // PA_LINE_BITS-bit PA[PA_BITS-1:6]
   uint64_t byte_mask = 0;       // 64-bit dirty byte mask
 };
@@ -254,14 +292,16 @@ struct LsuPipeState {
   wire<STQ_IDX_WIDTH + 1> stq_ccount = 0;  // committed, not yet retired
   wire<STQ_IDX_WIDTH> stq_commit = 0;      // head + ccount
   PL12 l12[LD];
+  PS12 s12[STA];                            // Scheme A: STA Cycle-1 -> Cycle-2 DTLB pipeline register
   PL2B l2b[LD];
   PL3 l3[LD];
+  PS3Pend s3_pend[LD];                      // A1-v2: C2->C3 sidecar for non-l3 loads (DTLB/WCB/synonym)
+  PWcbDrainPrev wcb_drain_prev;             // A1-v2: 1-cycle shadow of drained WCB slot (C3 WCB race guard)
   PCn cn[LD];
   PRp rp[RP_MAX];
   PRp srp;                                  // STA replay register (stq index)
   wire<STQ_IDX_WIDTH> srp_ptr = 0;          // round-robin start of the STA replay register pick (fairness: no starvation of walk owners)
   wire<LSU_RQ_IDX_WIDTH> rp_ptr = 0;        // round-robin start of the RDY find-first over ReplayQueue[24]
-  uint64_t stq_bloom[4] = {};               // 256-bit registered bloom filter of STQ vaddr[10:3] (suppresses useless STLF DCache launches)
   uint8_t l1_hit_pred[256] = {};            // 256x2b PC-indexed L1D hit confidence predictor (init 2, spec wake iff >= 2)
   PL1Train l1_train[LD];                    // 1-cycle delayed training payload into l1_hit_pred
   wire<1> sc_req_v = 0;                     // V2: 1-cycle pre-registered pending SC request
@@ -339,8 +379,23 @@ struct PSta {
 struct PCycle {
   PL1 l1[LD];
   PSta s1[STA];
+  // Scheme A: Cycle-2 DTLB results computed in comb_dtlb() from pure-FF pcur_.l12, consumed in comb_writeback()
+  uint8_t l2_tlb[LD] = {};       // 0 hit, 1 miss/retry, 2 fault/misalign
+  bool l2_hit[LD] = {};
+  bool l2_mmio[LD] = {};
+  uint64_t l2_paddr[LD] = {};
   bool wbd_v[LD] = {};           // L2 direct completion on load port p
   uint8_t wbd_ldq[LD] = {};
+  uint8_t wbd_epoch[LD] = {};
+  bool wbd_from_dc[LD] = {};
+  bool wbd_fp_defer[LD] = {};
+  bool wbd_syn_nopa[LD] = {};
+  uint32_t wbd_syn_mask[LD] = {};
+  bool l2a_dcw[LD] = {};         // L2a sent load to L_DCW this cycle
+  uint8_t l2a_ldq[LD] = {};
+  uint8_t l2a_ep[LD] = {};
+  bool l2a_syn_nopa[LD] = {};
+  uint32_t l2a_syn_mask[LD] = {};
   bool spec_w[LD] = {};          // L2/L1 speculative wake-up tracking this cycle
   uint8_t spec_ldq[LD] = {};
   uint16_t spec_preg[LD] = {};
@@ -385,6 +440,8 @@ struct StqCamSoa {
   alignas(32) uint32_t ppn24[STQ_SIZE] = {};
   alignas(32) uint8_t ssid[STQ_SIZE] = {};
   alignas(32) uint8_t va_bidx[STQ_SIZE] = {};
+  alignas(32) uint8_t va_h6[STQ_SIZE] = {};
+  alignas(32) uint8_t ppn_h5[STQ_SIZE] = {};
   uint64_t all_va_mask = 0;
 };
 

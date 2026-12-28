@@ -18,6 +18,7 @@ void MemSubsystem::init() {
   // Route LSU/PTW/ICache requests through MemRouteBlock and capture raw
   // DCache responses before routing them back to their owners.
   dcache_.in.lsu2dcache = &dcache_req_mux_;
+  dcache_.in.dtlb_s2 = dtlb_s2;
   dcache_.out.dcache2route = &dcache_resp_route_;
 
   // Internal MSHR ↔ DCache wires: RealDcache reads/writes MSHR IO structs

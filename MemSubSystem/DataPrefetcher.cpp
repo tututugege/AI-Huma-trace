@@ -218,7 +218,7 @@ void DataPrefetcher::seq_berti_hw() {
   (void)scan_rd_go;
 
   // 2. Push previous cycle's registered L1 candidate to reqq; arbitrate 3 channels (L1 reqq, L2 ext_pf, xq)
-  if (push_r_v_) push_candidate(push_r_line_, /*llc=*/false, push_r_vcolor_);
+  if (push_r_v_) push_candidate(push_r_line_, /*llc=*/false, push_r_vcolor_, push_r_utag_, push_r_utag_v_);
 
   // W4-4: 1-cycle registered pf_xans input buffer (xans_r_) -> xa_q_ (matches dcache_pf xans_r_*_q)
   for (int q = 0; q < xans_r_n_; q++) {
@@ -242,14 +242,19 @@ void DataPrefetcher::seq_berti_hw() {
   bool next_push_v = false;
   uint32_t next_push_line = 0;
   uint8_t next_push_vcolor = 0;
+  uint16_t next_push_utag = 0;
+  bool next_push_utag_v = false;
   bool ts_l1_sp_win = false, gen_l1_sp_win = false;
   if (xa_pop && !xa_head.llc) {
     next_push_v = true; next_push_line = xa_head.line; next_push_vcolor = xa_head.vcolor;
+    next_push_utag = xa_head.utag; next_push_utag_v = xa_head.utag_valid;
   } else if (ts_l1.v && ts_l1.same_page) {
     next_push_v = true; next_push_line = ts_l1.sp_line; next_push_vcolor = ts_l1.vcolor;
+    next_push_utag = dcache_utag_hash10(ts_l1.xp_va, cur_asid); next_push_utag_v = true;
     ts_l1_sp_win = true;
   } else if (gp.v && gp.same_page && !gp.llc) {
     next_push_v = true; next_push_line = gp.sp_line; next_push_vcolor = gp.vcolor;
+    next_push_utag = dcache_utag_hash10(gp.xp_va, cur_asid); next_push_utag_v = true;
     gen_l1_sp_win = true;
   }
 
@@ -288,6 +293,7 @@ void DataPrefetcher::seq_berti_hw() {
   const bool gen_ack   = gen_l1_sp_win || gen_l2_sp_win || gen_xp_win;
 
   push_r_v_ = next_push_v; push_r_line_ = next_push_line; push_r_llc_ = false; push_r_vcolor_ = next_push_vcolor;
+  push_r_utag_ = next_push_utag; push_r_utag_v_ = next_push_utag_v;
   ext_pf_r_v_ = next_ext_v; ext_pf_r_line_ = next_ext_line;
 
   // 3. Stage F1: pfi/infl fill CAM match (from 1-cycle registered fill_r_q_); W5-D F1->F2 pipeline cut
@@ -537,11 +543,13 @@ void DataPrefetcher::berti_train(const PfAccess &a) {
   }
 }
 
-void DataPrefetcher::push_candidate(uint32_t line, bool llc, uint8_t vcolor) {
+void DataPrefetcher::push_candidate(uint32_t line, bool llc, uint8_t vcolor, uint16_t utag, bool utag_v) {
   const bool dup = reqq.contains([&](const PfReqE &x) { return x.line == line; }, PF_LINE_BITS);
   if (dup) { g_pf_stats.q_dup++; return; }
   if (reqq.count() == PF_QUEUE) g_pf_stats.q_full++; else g_pf_stats.q_push++;
   PfReqE e; e.line = line; e.llc = llc; e.vcolor = vcolor & 3u;
+  e.utag = utag & static_cast<uint16_t>((1u << DCACHE_UTAG_BITS) - 1u);
+  e.utag_v = utag_v ? 1u : 0u;
   reqq.push(e);   // a full queue drops the candidate
 }
 

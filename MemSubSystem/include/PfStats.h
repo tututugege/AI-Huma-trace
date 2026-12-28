@@ -56,7 +56,7 @@ struct PfXQ {
 };
 inline PfXQ g_pf_xq;
 
-struct PfXAns { uint32_t line = 0; bool llc = false; uint8_t vcolor = 0; };
+struct PfXAns { uint32_t line = 0; bool llc = false; uint8_t vcolor = 0; uint16_t utag = 0; bool utag_valid = false; };
 inline PfXAns g_pf_xans[8];
 inline int g_pf_xans_n = 0;
 
@@ -84,6 +84,21 @@ struct PfStats {  // model-only counters, not hardware
 };
 inline PfStats g_pf_stats;
 
+// A1-v2: 15-bit ASID-mixed linear-address micro-tag (utag) hash: folds Sv39 VA[38:14] (25b) + 16b eff_asid
+// Exact 16b/way ({uvalid, utag[14:0]}) = 64b/set in existing 4 x 256x64 1RW HS RF SRAM macros (0 extra area, 32x lower collision!)
+inline uint16_t dcache_utag_hash(uint64_t va, uint16_t eff_asid) {
+  const uint32_t v0 = static_cast<uint32_t>((va >> 14) & 0x7FFFu);  // VA[28:14]
+  const uint32_t v1 = static_cast<uint32_t>((va >> 29) & 0x3FFu);   // VA[38:29]
+  const uint32_t a0 = static_cast<uint32_t>(eff_asid & 0x7FFFu);
+  const uint32_t a1 = static_cast<uint32_t>((eff_asid >> 15) & 1u) << 14;
+  constexpr uint32_t kMask = (1u << DCACHE_UTAG_BITS) - 1u;
+  return static_cast<uint16_t>((v0 ^ v1 ^ a0 ^ a1) & kMask);
+}
+// Keep alias for any callers during transition
+inline uint16_t dcache_utag_hash10(uint64_t va, uint16_t eff_asid) {
+  return dcache_utag_hash(va, eff_asid);
+}
+
 // One load access seen at stage 2 of the L1D pipeline.
 struct PfAccess {
   bool valid = false;
@@ -92,6 +107,7 @@ struct PfAccess {
   bool pf_hit = false;   // hit on a line brought in by a prefetch and not used before
   uint32_t pc = 0;       // load PC
   uint64_t va = 0;       // load virtual address
+  uint16_t asid = 0;     // effective Sv39 ASID (0 in bare/M-mode)
 };
 
 // One line written into the L1D.

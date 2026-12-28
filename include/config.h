@@ -228,6 +228,7 @@ constexpr int DCACHE_SWB_ENTRIES = 4;
 
 constexpr int DCACHE_WAY_BITS = clog2(DCACHE_WAYS_NUM);
 constexpr int DCACHE_SET_BITS = clog2(DCACHE_SETS_NUM);
+constexpr int DCACHE_UTAG_BITS = 15;   // A1-v2: 15-bit ASID-mixed linear-address micro-tag ({uvalid, utag[14:0]} = 16b/way in 256x64 SRAM)
 
 constexpr int DCACHE_BANK_NUM = 16;
 constexpr int DCACHE_BANK_BITS = clog2(DCACHE_BANK_NUM);

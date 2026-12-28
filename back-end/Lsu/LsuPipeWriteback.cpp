@@ -86,15 +86,14 @@ void RealLsu::dcache2lsu_ldq() {
 //     7% STLF hits latch into pnxt.l2b[i] for next cycle's L2b confirm (decoupling lp_cam from stlf_confirm + lp_wk).
 void RealLsu::l2_decide() {
   const lp::LsuPipeState &pcur = pcur_;
-  // W4-6A: precompute pure-FF L2a fallback speculative wakeup eligibility so L2a has priority over L2b on
-  // wake port [2*LD + i], decoupling wk_preg[2*LD + i] from late wbd_l2b_ep (matches RTL lp_wake.sv).
+  // W4-6A + Scheme A: precompute pure-FF L2a fallback speculative wakeup eligibility (ZERO DTLB dependency!)
   bool l2a_sw_base[LD] = {};
   for (int i = 0; i < LD; i++) {
     const PL12 &sl = pcur.l12[i];
     if (!sl.v || sl.spec_w) continue;
     const PLdq &el = pq_.ldq.q(sl.ldq);
     if (el.st == L_PIPE && el.epoch == sl.epoch &&
-        sl.tlb == 0 && !sl.mmio && !sl.dcblk && !sl.bloom && el.uop().dest_preg != 0) {
+        !sl.ma && !sl.dcblk && el.uop().dest_preg != 0) {
       l2a_sw_base[i] = true;
     }
   }
@@ -110,8 +109,23 @@ void RealLsu::l2_decide() {
   for (int i = 0; i < LD; i++) {
     const PL2B &sb = pcur.l2b[i];
     if (!sb.v) continue;
-    const PLdq &er = pq_.ldq.d(sb.ldq);
-    if (!(er.st == L_PIPE && er.epoch == sb.epoch)) continue;  // killed after L2a
+    const PLdq &er = pq_.ldq.q(sb.ldq);  // A1-v2: pure-FF Cycle-2 DTLB result registered at C2->C3!
+    if (!(pq_.ldq.d(sb.ldq).st == L_PIPE && pq_.ldq.d(sb.ldq).epoch == sb.epoch)) continue;  // killed after L2a
+    // Check C2 DTLB fault / miss / MMIO from pure FFs before STLF/WCB confirm (ZERO DTLB in L2a!)
+    if (er.pf) {
+      pq_.ldq.w(sb.ldq).st = L_WBP;
+      continue;
+    }
+    if (!er.pa_v) {
+      PLdq &e = pq_.ldq.w(sb.ldq);
+      e.no_l1_spec = 1;
+      e.st = L_RDY;
+      continue;
+    }
+    if (er.mmio) {
+      pq_.ldq.w(sb.ldq).st = L_MMW;
+      continue;
+    }
     if (sb.wcb_fwd) {
       if (!fp_l3_try_admit(er)) {
         pq_.ldq.w(sb.ldq).st = L_WBP;
@@ -120,6 +134,8 @@ void RealLsu::l2_decide() {
       pw.fp_l2b_admitted[i] = true;
       pw.wbd_v[i] = true;
       pw.wbd_ldq[i] = sb.ldq;
+      pw.wbd_epoch[i] = sb.epoch;
+      pw.wbd_from_dc[i] = false;
       if (!l2a_sw_base[i] && !er.second && er.uop().dest_preg != 0 && !in.rob_bcast->flush &&
           !(in.dec_bcast->mispred && is_younger_rob(er.uop().rob_idx, er.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
         out.lsu_awake.wake[2 * LD + i].valid = true;
@@ -177,6 +193,8 @@ void RealLsu::l2_decide() {
       pw.fp_l2b_admitted[i] = true;
       pw.wbd_v[i] = true;
       pw.wbd_ldq[i] = sb.ldq;
+      pw.wbd_epoch[i] = sb.epoch;
+      pw.wbd_from_dc[i] = false;
       if (!l2a_sw_base[i] && !er.second && er.uop().dest_preg != 0 && !in.rob_bcast->flush &&
           !(in.dec_bcast->mispred && is_younger_rob(er.uop().rob_idx, er.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
         out.lsu_awake.wake[2 * LD + i].valid = true;
@@ -186,7 +204,7 @@ void RealLsu::l2_decide() {
       break;
     }
   }
-  // 2. L2a: page fault, DTLB miss, MMIO, STQ CAM -> fast-path DCache or latch into L2b
+  // 2. L2a (A1-v2: 100% ZERO DTLB in L2a! Misaligned -> L3; pure-FF STQ CAM w/ va_h6 + 32b syn mask; WCB moved to C3!)
   // Precompute 64->4 lowest free RawQueue indices from registered state (matches RTL lp_pickn)
   bool rawq_free_v[LD] = {};
   int rawq_free_idx[LD] = {};
@@ -223,26 +241,18 @@ void RealLsu::l2_decide() {
         pw.spec_preg[i] = er.uop().dest_preg;
       }
     }
-    if (sl.tlb == 2) {  // page fault: reported through the load write-back
+    if (sl.ma) {  // misaligned load (pure FF from C1, zero DTLB): reported through load write-back
       if (pw.wbd_v[i]) {
         pq_.ldq.w(sl.ldq).st = L_WBP;
       } else {
         pw.wbd_v[i] = true;
         pw.wbd_ldq[i] = sl.ldq;
+        pw.wbd_epoch[i] = sl.epoch;
+        pw.wbd_from_dc[i] = false;
       }
       continue;
     }
-    if (sl.tlb == 1) {
-      PLdq &e = pq_.ldq.w(sl.ldq);
-      e.no_l1_spec = 1;
-      e.st = L_RDY;
-      continue;
-    }
-    if (sl.mmio) {
-      pq_.ldq.w(sl.ldq).st = L_MMW;
-      continue;
-    }
-    // L2a STQ CAM (registered STQ + registered paddr, parallel with DCache response)
+    // L2a STQ CAM (registered STQ + pure-FF VA[11:0]+va_h6 / registered paddr when sl.pa_v==1; ZERO DTLB on L2a!)
     PLdq &e = pq_.ldq.w(sl.ldq);
     const bool owns_rawq = e.rawq_v && pq_.rawq.q(e.rawq_idx).v &&
                            pq_.rawq.q(e.rawq_idx).rob_idx == e.uop().rob_idx &&
@@ -252,14 +262,16 @@ void RealLsu::l2_decide() {
     const int rawq_slot = owns_rawq ? int(e.rawq_idx) : (rawq_free_v[i] ? rawq_free_idx[i] : -1);
     const bool can_spec = !e.lrsc && (rawq_slot >= 0);
 #ifdef S3_STATS_PRINT
-    const CamRes c = stq_cam_s3(pcur, pq_.stq, stq_soa_, e, /*spec_ok=*/can_spec, &ctx->perf.lsu_s3_stats);
+    const CamRes c = stq_cam_s3(pcur, pq_.stq, stq_soa_, e, /*spec_ok=*/can_spec, &ctx->perf.lsu_s3_stats, static_cast<bool>(sl.pa_v));
 #else
-    const CamRes c = stq_cam_s3(pcur, pq_.stq, stq_soa_, e, /*spec_ok=*/can_spec, nullptr);
+    const CamRes c = stq_cam_s3(pcur, pq_.stq, stq_soa_, e, /*spec_ok=*/can_spec, nullptr, static_cast<bool>(sl.pa_v));
 #endif
     e.spec = c.unk;
     e.spec_lo_tag = c.lo_tag;
     e.mdp_blk = c.mdp_blk;
-    if (c.unk) {
+    // RawQueue entry latches C2 DTLB PA & valid strictly at C2->C3 FF D-pin (ZERO comb after tlb_mmu!)
+    const bool tlb_ok_ff_d = (pw.l2_tlb[i] == 0 && !pw.l2_mmio[i]);
+    if (c.unk && tlb_ok_ff_d) {
       Assert(rawq_slot >= 0);
       if (!(owns_rawq && pq_.rawq.q(rawq_slot).vio)) {
         PRawEnt &re = pq_.rawq.w(rawq_slot);
@@ -267,7 +279,7 @@ void RealLsu::l2_decide() {
         re.v = 1;
         re.rob_idx = e.uop().rob_idx;
         re.rob_flag = e.uop().rob_flag;
-        re.paddr = e.paddr;
+        re.paddr = pw.l2_paddr[i];
         re.func3 = e.uop().func3;
         re.snap_idx = e.snap_idx;
         re.snap_flag = e.snap_flag;
@@ -285,37 +297,26 @@ void RealLsu::l2_decide() {
     ms_ldq_[sl.ldq].skip = c.skip;
     {
       xlen_t sv = 0;
-      ms_ldq_[sl.ldq].cam_ok = !c.v && ms_load_value(pcur, pq_.stq.q_data(), ms_stq_, e, ms_ldq_[sl.ldq], /*apply_skip=*/true, sv);
+      ms_ldq_[sl.ldq].cam_ok = !c.v && tlb_ok_ff_d && ms_load_value(pcur, pq_.stq.q_data(), ms_stq_, e, ms_ldq_[sl.ldq], /*apply_skip=*/true, sv);
       ms_ldq_[sl.ldq].cam_val = sv;
-    }
-    if (!c.v) {
-      int wcb_slot = -1;
-      const WcbHit wh = wcb_lookup(pq_.wcb, e.paddr, ld_width(e.uop().func3), wcb_slot);
-      if (wh == WCB_PARTIAL) {
-        const uint32_t blk_slot = (wcb_slot >= 0) ? static_cast<uint32_t>(wcb_slot) : static_cast<uint32_t>(LSU_WCB_ENTRIES);
-        park(e, RC_SBUF, blk_slot, 0);
-        continue;
-      }
-      if (wh == WCB_COVER) {
-        pnxt.l2b[i].v = 1;
-        pnxt.l2b[i].ldq = sl.ldq;
-        pnxt.l2b[i].epoch = sl.epoch;
-        pnxt.l2b[i].cand = 0;
-        pnxt.l2b[i].wcb_fwd = 1;
-        pnxt.l2b[i].wcb_slot = static_cast<uint8_t>(wcb_slot);
-        continue;
-      }
     }
     if (!c.v && sl.dcblk) {  // not launched (hidden retry owns the port): replay like a bank conflict
       park(e, RC_DC, 0, replay_wait(ReplayType::CONFLICT));
+      pnxt.s3_pend[i].v = 1;
+      pnxt.s3_pend[i].ldq = sl.ldq;
+      pnxt.s3_pend[i].epoch = sl.epoch;
+      pnxt.s3_pend[i].from_dcblk = 1;
+      pnxt.s3_pend[i].syn_nopa = c.syn_nopa ? 1 : 0;
+      pnxt.s3_pend[i].syn_ppnh5_mask = c.syn_ppnh5_mask;
       continue;
     }
-    if (!c.v && sl.bloom) {  // rare bloom false positive: immediate replay (next pass has replay=1 and launches DCache)
-      e.st = L_RDY;
-      continue;
-    }
-    if (!c.v) {  // no conflicting older store: the DCache read of L1 decides in this same cycle (0 extra cycles)
+    if (!c.v) {  // no conflicting older store: C2 Track-1 fast utag hit decides in this same cycle (WCB/PA verified in C3!)
       e.st = L_DCW;
+      pw.l2a_dcw[i] = true;
+      pw.l2a_ldq[i] = sl.ldq;
+      pw.l2a_ep[i] = sl.epoch;
+      pw.l2a_syn_nopa[i] = c.syn_nopa;
+      pw.l2a_syn_mask[i] = c.syn_ppnh5_mask;
       continue;
     }
     // STLF candidate found: latch into L2b register for next cycle's confirm (leaves e.st == L_PIPE)
@@ -326,44 +327,134 @@ void RealLsu::l2_decide() {
   }
 }
 
-// the DCache's load responses (same port as the request, also late bank-conflict retries): a hit completes, a replay parks the load
+// A1-v2: Cycle-2 Track 1 fast utag hits + Cycle-3 Track 2 pure-FF verify/s3_pend + Cycle-4 wb_fwd_q
 void RealLsu::dcache_load_responses() {
   const DcacheLsuIO &dc = in.top_in->dcache2lsu;
-  for (int i = 0; i < LD; i++) {  // DCache responses (same port as the request, also late bank-conflict retries)
+  auto wcb_prev_overlap = [&](uint64_t paddr, uint32_t width) -> bool {
+    const auto &dp = pcur_.wcb_drain_prev;
+    if (!dp.valid) return false;
+    const uint32_t line = static_cast<uint32_t>(paddr >> 6);
+    const uint32_t off = static_cast<uint32_t>(paddr & 63u);
+    const uint64_t ld_mask = wcb_byte_mask(paddr, width);
+    if (off + width > 64u) {
+      const uint64_t ld_mask_hi = (1ULL << (off + width - 64u)) - 1ULL;
+      return (dp.line == line && (dp.byte_mask & ld_mask) != 0) ||
+             (dp.line == line + 1 && (dp.byte_mask & ld_mask_hi) != 0);
+    }
+    return (dp.line == line) && ((dp.byte_mask & ld_mask) != 0);
+  };
+
+  // 1. Cycle-2 Track-1 fast utag hits (ZERO DTLB!) + P3 displacement CONFLICT
+  for (int i = 0; i < LD; i++) {
     const auto &r = dc.resp_ports.load_resps[i];
     if (!r.valid || (r.req_id & (1u << 31))) continue;
     const uint32_t idx = r.req_id & kLsuReqIdIdxMask;
     if (idx >= LSU_RQ_SIZE) continue;
     const uint32_t ep = (r.req_id >> LDQ_IDX_WIDTH) & ((1u << EPOCH_W) - 1);
     const PLdq &er = pq_.ldq.d(idx);
-    if (!(er.st == L_DCW && er.epoch == ep)) continue;   // request of a load that forwarded / replayed / was killed
+    if (!(er.st == L_DCW && er.epoch == ep)) continue;
     PLdq &e = pq_.ldq.w(idx);
-    e.rtype = (uint8_t)r.replay;
     if (r.replay == ReplayType::HIT) {
       if (pq_.ldq.q(idx).st == L_DCW && e.spec) {
         xlen_t sv = 0;
         ms_ldq_[idx].cam_ok = ms_load_value(pcur_, pq_.stq.q_data(), ms_stq_, e, ms_ldq_[idx], /*apply_skip=*/true, sv);
         ms_ldq_[idx].cam_val = sv;
       }
-      if (pw.wbd_v[i]) {
-        e.st = L_WBP;
-      } else {
+      if (!pw.wbd_v[i]) {
         pw.wbd_v[i] = true;
         pw.wbd_ldq[i] = idx;
+        pw.wbd_epoch[i] = ep;
+        pw.wbd_from_dc[i] = true;
+        if (pw.l2a_dcw[i] && pw.l2a_ldq[i] == idx) {
+          pw.wbd_syn_nopa[i] = pw.l2a_syn_nopa[i];
+          pw.wbd_syn_mask[i] = pw.l2a_syn_mask[i];
+        } else {
+          pw.wbd_syn_nopa[i] = false;
+          pw.wbd_syn_mask[i] = 0;
+        }
       }
+      // If L2b already claimed port i this cycle, keep e.st == L_DCW; C3 s3_resps[i] promotes to L_WBP cleanly!
     } else {
+      // Only reached on MemRouteBlock P3 displacement CONFLICT on port LD-1
       e.miss = 1;
-      if (r.replay != ReplayType::CONFLICT) e.no_l1_spec = 1;
+      e.rtype = (uint8_t)r.replay;
       park(e, RC_DC, 0, replay_wait(r.replay));
     }
   }
-  // Post-STQ lp_amo DCache load response on port 0 (req_id idx == 63 >= LSU_RQ_SIZE)
-  if (pcur_.amo_st == AMO_RD_WAIT && !pcur_.amo_mmio) {
-    const auto &r = dc.resp_ports.load_resps[0];
-    if (r.valid && !(r.req_id & (1u << 31)) &&
-        ((r.req_id & kLsuReqIdIdxMask) == 63u) &&
-        (((r.req_id >> LDQ_IDX_WIDTH) & ((1u << EPOCH_W) - 1)) == pcur_.amo_ep)) {
-      if (r.replay == ReplayType::HIT) {
+
+  // 2. Cycle-3 pure-FF s3_pend checks (C2 loads that did NOT enter l3_q: utag miss / bank conflict / dcblk)
+  for (int i = 0; i < LD; i++) {
+    const PS3Pend &sp = pcur_.s3_pend[i];
+    if (!sp.v) continue;
+    const PLdq &eq = pq_.ldq.q(sp.ldq);
+    const PLdq &ed = pq_.ldq.d(sp.ldq);
+    if (ed.epoch != sp.epoch) continue;
+    const bool live_dcblk = sp.from_dcblk && (ed.st == L_RPW);
+    const bool live_dcw = !sp.from_dcblk && (ed.st == L_DCW);
+    if (!live_dcblk && !live_dcw) continue;
+    if (eq.pf) {
+      pq_.ldq.w(sp.ldq).st = L_WBP;
+      continue;
+    }
+    if (!eq.pa_v) {
+      PLdq &e = pq_.ldq.w(sp.ldq);
+      e.no_l1_spec = 1;
+      e.st = L_RDY;
+      continue;
+    }
+    if (eq.mmio) {
+      pq_.ldq.w(sp.ldq).st = L_MMW;
+      continue;
+    }
+    if (live_dcw) {
+      const uint32_t lw = ld_width(eq.uop().func3);
+      if (wcb_prev_overlap(eq.paddr, lw)) {
+        pq_.ldq.w(sp.ldq).st = L_RDY;
+        continue;
+      }
+      int wcb_slot = -1;
+      const WcbHit wh = wcb_lookup(pq_.wcb, eq.paddr, lw, wcb_slot);
+      if (wh == WCB_PARTIAL) {
+        const uint32_t blk_slot = (wcb_slot >= 0) ? static_cast<uint32_t>(wcb_slot) : static_cast<uint32_t>(LSU_WCB_ENTRIES);
+        park(pq_.ldq.w(sp.ldq), RC_SBUF, blk_slot, 0);
+        continue;
+      }
+      if (wh == WCB_COVER) {
+        pq_.ldq.w(sp.ldq).st = L_WBP;
+        continue;
+      }
+      const uint32_t lppn = static_cast<uint32_t>((uint64_t(eq.paddr) >> 12) & ((1ULL << PPN_BITS) - 1ULL));
+      if (sp.syn_nopa || ((sp.syn_ppnh5_mask >> s3a_ppn_h5(lppn)) & 1u)) {
+        pq_.ldq.w(sp.ldq).st = L_RDY;
+        continue;
+      }
+    }
+  }
+
+  // 3. Cycle-3 dcache_s3_ld responses for L_DCW loads (utag miss / L2b-collided fast hit / hidden retry) & AMO
+  for (int i = 0; i < LD; i++) {
+    const auto &sr = dc.s3_resps[i];
+    if (!sr.valid || (sr.req_id & (1u << 31))) continue;
+    const uint32_t idx = sr.req_id & kLsuReqIdIdxMask;
+    const uint32_t ep = (sr.req_id >> LDQ_IDX_WIDTH) & ((1u << EPOCH_W) - 1);
+    if (idx < LSU_RQ_SIZE) {
+      const PLdq &er = pq_.ldq.d(idx);
+      if (!(er.st == L_DCW && er.epoch == ep)) continue;
+      PLdq &e = pq_.ldq.w(idx);
+      if (!sr.verify_fail) {
+        e.rtype = (uint8_t)ReplayType::HIT;
+        e.st = L_WBP;
+      } else if (sr.wb_fwd) {
+        // Stay L_DCW; wb_fwd_q delivers to L_WBP next cycle
+      } else if (!sr.tlb_cancel) {
+        e.miss = 1;
+        e.rtype = (uint8_t)sr.replay;
+        if (sr.utag_misp) e.utag_replayed = 1;
+        if (sr.replay != ReplayType::CONFLICT) e.no_l1_spec = 1;
+        park(e, RC_DC, 0, replay_wait(sr.replay));
+      }
+    } else if (i == 0 && idx == 63u && pcur_.amo_st == AMO_RD_WAIT && !pcur_.amo_mmio && ep == pcur_.amo_ep) {
+      if (!sr.verify_fail) {
         uint64_t amo_old = 0;
         const MsStq &ms = ms_stq_[pcur_.amo_stq];
         if (ms.v && ms.amo) {
@@ -376,11 +467,46 @@ void RealLsu::dcache_load_responses() {
         if (pcur_.amo_is_w) amo_old = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(amo_old)));
         pnxt.amo_old = amo_old;
         pnxt.amo_st = AMO_COMP;
+      } else if (sr.wb_fwd) {
+        // Stay AMO_RD_WAIT; wb_fwd_q completes next cycle
       } else {
-        pnxt.amo_rtype = static_cast<uint8_t>(r.replay);
-        pnxt.amo_rwait = replay_wait(r.replay);
+        pnxt.amo_rtype = static_cast<uint8_t>(sr.replay);
+        pnxt.amo_rwait = replay_wait(sr.replay);
         pnxt.amo_st = AMO_RD;
       }
+    }
+  }
+
+  // 4. Cycle-4 registered WriteBuffer / fr_word forwarding sideband (pure FF -> L_WBP, off 3c fast data path)
+  for (int i = 0; i < LD; i++) {
+    const auto &wf = dc.wb_fwd[i];
+    if (!wf.valid || (wf.req_id & (1u << 31))) continue;
+    const uint32_t idx = wf.req_id & kLsuReqIdIdxMask;
+    const uint32_t ep = (wf.req_id >> LDQ_IDX_WIDTH) & ((1u << EPOCH_W) - 1);
+    if (idx < LSU_RQ_SIZE) {
+      const PLdq &er = pq_.ldq.d(idx);
+      if (!(er.st == L_DCW && er.epoch == ep)) continue;
+      PLdq &e = pq_.ldq.w(idx);
+      e.rtype = (uint8_t)ReplayType::HIT;
+      if (pq_.ldq.q(idx).st == L_DCW && e.spec) {
+        xlen_t sv = 0;
+        ms_ldq_[idx].cam_ok = ms_load_value(pcur_, pq_.stq.q_data(), ms_stq_, e, ms_ldq_[idx], /*apply_skip=*/true, sv);
+        ms_ldq_[idx].cam_val = sv;
+      }
+      e.st = L_WBP;
+    } else if (i == 0 && idx == 63u && pcur_.amo_st == AMO_RD_WAIT && !pcur_.amo_mmio && ep == pcur_.amo_ep) {
+      uint64_t amo_old = 0;
+      const MsStq &ms = ms_stq_[pcur_.amo_stq];
+      if (ms.v && ms.amo) {
+        amo_old = ms.old_ >> (8u * ms.off);
+      } else {
+        const uint64_t pa_w = pcur_.amo_paddr & ~7ULL;
+        const uint64_t dw = uint64_t(tbhook::mem_read(pa_w)) | (uint64_t(tbhook::mem_read(pa_w + 4)) << 32);
+        amo_old = dw >> (8u * (pcur_.amo_paddr & 7u));
+      }
+      if (pcur_.amo_is_w) amo_old = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(amo_old)));
+      pnxt.amo_old = amo_old;
+      pnxt.amo_st = AMO_COMP;
     }
   }
 }
@@ -397,7 +523,9 @@ void RealLsu::l3_register() {
       if (cnt > 0) cnt--;
     }
   }
-  // EXP-121 4B x 2W_sh_2fpu FP write-bank throttling on L3 admission (defer excess FP loads to L_WBP; cancels L1/L2a spec cleanly)
+  // EXP-121 4B x 2W_sh_2fpu FP write-bank throttling on L3 admission:
+  //   - For from_dc==1 (speculative 3c DCache load): set wbd_fp_defer=1 so C3 verifies PA first, then moves to L_WBP!
+  //   - For from_dc==0 (L2b confirmed STLF/WCB): defer directly to L_WBP.
   for (int i = 0; i < LD; i++) {
     if (!pw.wbd_v[i] || pw.fp_l2b_admitted[i]) continue;
     const PLdq &er = pq_.ldq.d(pw.wbd_ldq[i]);
@@ -406,28 +534,39 @@ void RealLsu::l3_register() {
     const int bcap = std::max(0, FPRF_WR_BANK_PORTS - int(fpu_due_next_bank_[b]));
     if (int(pw.fp_l3_bank_used[b]) < bcap) {
       pw.fp_l3_bank_used[b]++;
+    } else if (pw.wbd_from_dc[i]) {
+      pw.wbd_fp_defer[i] = true;
     } else {
       pq_.ldq.w(pw.wbd_ldq[i]).st = L_WBP;
       pw.wbd_v[i] = false;
     }
   }
-  // a: the direct completions go through the L3 register (written back in the next cycle)
+  // a: the direct completions go through the L3 register (ZERO DTLB in C2; C3 verifies PA/WCB/synonym!)
   for (int i = 0; i < LD; i++) {
     pnxt.l1_train[i] = {};
-    const bool hit_direct = pw.wbd_v[i] && pw.wbd_ldq[i] == pw.spec_ldq[i] && pcur_.l12[i].tlb == 0;
+    const bool l2a_took_l3 = pw.wbd_v[i] && pw.wbd_from_dc[i] && pw.l2a_dcw[i] && (pw.wbd_ldq[i] == pw.l2a_ldq[i]);
+    if (pw.l2a_dcw[i] && !l2a_took_l3) {
+      pnxt.s3_pend[i].v = 1;
+      pnxt.s3_pend[i].ldq = pw.l2a_ldq[i];
+      pnxt.s3_pend[i].epoch = pw.l2a_ep[i];
+      pnxt.s3_pend[i].from_dcblk = 0;
+      pnxt.s3_pend[i].syn_nopa = pw.l2a_syn_nopa[i] ? 1 : 0;
+      pnxt.s3_pend[i].syn_ppnh5_mask = pw.l2a_syn_mask[i];
+    }
+    const bool hit_direct = pw.wbd_v[i] && pw.wbd_from_dc[i] && !pw.wbd_fp_defer[i] && (pw.wbd_ldq[i] == pw.spec_ldq[i]);
     if (pw.spec_w[i] && !hit_direct) {
       pnxt.cn[i].v = 1;
       pnxt.cn[i].preg = pw.spec_preg[i];
     }
     {  // Capture L1D hit confidence predictor training for next cycle (+1 / -1) on non-replay, non-dcblk L1 passes
       const PL12 &sl = pcur_.l12[i];
-      if (sl.v && !sl.replay && !sl.dcblk) {
+      if (sl.v && !sl.replay && !sl.dcblk && !sl.ma) {
         const PLdq &e = pq_.ldq.d(sl.ldq);
         if (e.st != L_EMPTY && e.epoch == sl.epoch && !e.second && e.uop().dest_preg != 0 &&
             !in.rob_bcast->flush &&
             !(in.dec_bcast->mispred && is_younger_rob(e.uop().rob_idx, e.uop().rob_flag,
                                                       in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
-          const bool direct_ok = pw.wbd_v[i] && pw.wbd_ldq[i] == sl.ldq && sl.tlb == 0;
+          const bool direct_ok = pw.wbd_v[i] && pw.wbd_from_dc[i] && !pw.wbd_fp_defer[i] && (pw.wbd_ldq[i] == sl.ldq);
           pnxt.l1_train[i].v = 1;
           pnxt.l1_train[i].hit = direct_ok ? 1 : 0;
           pnxt.l1_train[i].pc8 = (e.pc() >> 1) & 0xFFu;
@@ -437,7 +576,12 @@ void RealLsu::l3_register() {
     if (!pw.wbd_v[i]) continue;
     pnxt.l3[i].v = 1;
     pnxt.l3[i].ldq = pw.wbd_ldq[i];
-    pnxt.l3[i].sw = (pw.spec_w[i] && hit_direct) || pw.l2b_w[i];
+    pnxt.l3[i].epoch = pw.wbd_epoch[i];
+    pnxt.l3[i].sw = (!pw.wbd_fp_defer[i] && ((pw.spec_w[i] && hit_direct) || pw.l2b_w[i])) ? 1 : 0;
+    pnxt.l3[i].from_dc = pw.wbd_from_dc[i] ? 1 : 0;
+    pnxt.l3[i].fp_defer = pw.wbd_fp_defer[i] ? 1 : 0;
+    pnxt.l3[i].syn_nopa = pw.wbd_syn_nopa[i] ? 1 : 0;
+    pnxt.l3[i].syn_ppnh5_mask = pw.wbd_syn_mask[i];
     pq_.ldq.w(pw.wbd_ldq[i]).st = L_WB3;
     pw.wbd_v[i] = false;
   }
@@ -468,6 +612,7 @@ void RealLsu::dcache2lsu_stq() {
     if (r.replay == ReplayType::HIT) {
       pw.wcb_drain_hit = true;
       pw.wcb_drain_hit_mask |= static_cast<uint8_t>(1u << r.req_id);
+      pnxt.wcb_drain_prev = {true, e.line, e.byte_mask};
       e.st = WCB_INVALID;
       e.rtype = 0;
       e.rwait = 0;
@@ -620,14 +765,101 @@ void RealLsu::lsu2exe() {
   }
   bool busy[LD] = {};
   int fp_now_bank[FPRF_WR_BANK_NUM] = {};
-  for (int p = 0; p < LD; p++) {  // 1. the completions registered in L3 own their load port
-    if (pcur.l3[p].v && pq_.ldq.d(pcur.l3[p].ldq).st == L_WB3) {
-      const PLdq &el = pq_.ldq.d(pcur.l3[p].ldq);
-      if (!el.pf && !el.ma && el.uop().dest_preg >= FP_TAG_BASE) {
-        fp_now_bank[(el.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+  const DcacheLsuIO &dc = in.top_in->dcache2lsu;
+  auto wcb_prev_overlap = [&](uint64_t paddr, uint32_t width) -> bool {
+    const auto &dp = pcur.wcb_drain_prev;
+    if (!dp.valid) return false;
+    const uint32_t line = static_cast<uint32_t>(paddr >> 6);
+    const uint32_t off = static_cast<uint32_t>(paddr & 63u);
+    const uint64_t ld_mask = wcb_byte_mask(paddr, width);
+    if (off + width > 64u) {
+      const uint64_t ld_mask_hi = (1ULL << (off + width - 64u)) - 1ULL;
+      return (dp.line == line && (dp.byte_mask & ld_mask) != 0) ||
+             (dp.line == line + 1 && (dp.byte_mask & ld_mask_hi) != 0);
+    }
+    return (dp.line == line) && ((dp.byte_mask & ld_mask) != 0);
+  };
+  for (int p = 0; p < LD; p++) {  // 1. the completions registered in L3 own their load port (A1-v2: C3 late-verify gate!)
+    if (!pcur.l3[p].v) continue;
+    const int idx = pcur.l3[p].ldq;
+    if (pq_.ldq.d(idx).st != L_WB3) continue;
+    const PLdq &eq = pq_.ldq.q(idx);  // pure-FF C2 DTLB result registered at C2->C3!
+    if (!pcur.l3[p].from_dc) {
+      if (!eq.pf && !eq.ma && eq.uop().dest_preg >= FP_TAG_BASE) {
+        fp_now_bank[(eq.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
       }
       busy[p] = true;
-      lp_emit_load_wb(p, pcur.l3[p].ldq, true, pcur.l3[p].sw, -1);
+      lp_emit_load_wb(p, idx, true, pcur.l3[p].sw, -1);
+      continue;
+    }
+    // Speculative 3c DCache load: verify pure-FF DTLB + WCB + 32b synonym mask + dcache_s3_ld in Cycle 3!
+    const bool dtlb_pf = static_cast<bool>(eq.pf);
+    const bool dtlb_miss = !static_cast<bool>(eq.pa_v) && !dtlb_pf;
+    const bool dtlb_mmio = static_cast<bool>(eq.pa_v) && static_cast<bool>(eq.mmio);
+    const uint32_t lw = ld_width(eq.uop().func3);
+    bool wcb_prev_hit = false;
+    WcbHit wcb_wh = WCB_MISS;
+    int wcb_slot = -1;
+    bool syn_fail = false;
+    if (eq.pa_v && !eq.mmio) {
+      wcb_prev_hit = wcb_prev_overlap(eq.paddr, lw);
+      if (!wcb_prev_hit) wcb_wh = wcb_lookup(pq_.wcb, eq.paddr, lw, wcb_slot);
+      const uint32_t lppn = static_cast<uint32_t>((uint64_t(eq.paddr) >> 12) & ((1ULL << PPN_BITS) - 1ULL));
+      syn_fail = static_cast<bool>(pcur.l3[p].syn_nopa) ||
+                 (((pcur.l3[p].syn_ppnh5_mask >> s3a_ppn_h5(lppn)) & 1u) != 0u);
+    }
+    const auto &sr = dc.s3_resps[p];
+    const bool dc_s3_match = sr.valid && !(sr.req_id & (1u << 31)) &&
+                             ((sr.req_id & kLsuReqIdIdxMask) == static_cast<uint32_t>(idx)) &&
+                             (((sr.req_id >> LDQ_IDX_WIDTH) & ((1u << EPOCH_W) - 1)) == static_cast<uint32_t>(pcur.l3[p].epoch));
+    const bool dc_fail = !dc_s3_match || static_cast<bool>(sr.verify_fail);
+    const bool s3_fail = dtlb_pf || dtlb_miss || dtlb_mmio || wcb_prev_hit || (wcb_wh != WCB_MISS) || syn_fail || dc_fail;
+    busy[p] = !static_cast<bool>(pcur.l3[p].fp_defer);  // pure-FF port reservation (decouples WBP/SC from s3_fail!)
+    if (!s3_fail) {
+      if (pcur.l3[p].fp_defer) {
+        pq_.ldq.w(idx).st = L_WBP;
+      } else {
+        if (!eq.pf && !eq.ma && eq.uop().dest_preg >= FP_TAG_BASE) {
+          fp_now_bank[(eq.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+        }
+        lp_emit_load_wb(p, idx, true, pcur.l3[p].sw, -1);
+      }
+    } else {
+      // Rare Cycle-3 late-verify recovery: suppress wb_req[p], fire Cycle-3 lsu_awake.cancel[p], replay in LDQ!
+      if (pcur.l3[p].sw && eq.uop().dest_preg != 0 && !in.rob_bcast->flush &&
+          !(in.dec_bcast->mispred && is_younger_rob(eq.uop().rob_idx, eq.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
+        Assert(!out.lsu_awake.cancel[p].valid && "C2 cn_q and C3 s3_fail cancel collided on same port!");
+        out.lsu_awake.cancel[p].valid = true;
+        out.lsu_awake.cancel[p].preg = eq.uop().dest_preg;
+      }
+      PLdq &e = pq_.ldq.w(idx);
+      if (dtlb_pf) {
+        e.st = L_WBP;
+      } else if (dtlb_miss) {
+        e.no_l1_spec = 1;
+        e.st = L_RDY;
+      } else if (dtlb_mmio) {
+        e.st = L_MMW;
+      } else if (wcb_prev_hit) {
+        e.st = L_RDY;
+      } else if (wcb_wh == WCB_COVER) {
+        e.st = L_WBP;
+      } else if (wcb_wh == WCB_PARTIAL) {
+        const uint32_t blk_slot = (wcb_slot >= 0) ? static_cast<uint32_t>(wcb_slot) : static_cast<uint32_t>(LSU_WCB_ENTRIES);
+        park(e, RC_SBUF, blk_slot, 0);
+      } else if (syn_fail) {
+        e.st = L_RDY;
+      } else if (dc_s3_match && sr.wb_fwd) {
+        e.st = L_DCW;
+      } else if (dc_s3_match) {
+        e.miss = 1;
+        e.rtype = (uint8_t)sr.replay;
+        if (sr.utag_misp) e.utag_replayed = 1;
+        if (sr.replay != ReplayType::CONFLICT) e.no_l1_spec = 1;
+        park(e, RC_DC, 0, replay_wait(sr.replay));
+      } else {
+        e.st = L_RDY;
+      }
     }
   }
 

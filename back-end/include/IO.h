@@ -449,7 +449,10 @@ struct LoadReq {
   wire<1> replay;
   wire<32> pc = 0;   // EXP-048: the load's PC (L1D prefetcher training, Berti)
   wire<XLEN> vaddr = 0;   // EXP-048: the load's virtual address (Berti & VIPT S1 indexing)
-  wire<1> tlb_ok = true;  // VIPT S2 qualification (registered pl12_q tlb_hit && !mmio; S1 never reads it)
+  wire<1> pa_known = true;    // Scheme A: 1 if addr is already known in C1 (P3 probe / AMO / replay pa_v); 0 = C2 DTLB supplies PA
+  uint16_t utag = 0;          // Scheme A: 10-bit ASID-mixed linear-address micro-tag
+  wire<1> utag_valid = false; // Scheme A: utag is valid for fast-path prediction & MSHR/fill install
+  wire<1> utag_bypass = false;// Scheme A: bypass utag (P3 probe / AMO / utag_replayed_q anti-ping-pong)
 };
 
 struct StoreReq {
@@ -459,6 +462,8 @@ struct StoreReq {
   wire<1> replay;
   wire<2> vcolor = 0;      // VIPT VA[13:12] carried from Micro-WCB
   wire<8> wmask = 0;       // 8-bit 8B word-bank dirty mask (from 64-bit byte_mask)
+  uint16_t utag = 0;       // Scheme A: 10-bit utag carried from Micro-WCB for store-miss MSHR fill
+  wire<1> utag_valid = false;
   uint64_t dbg_bmask = 0;  // Shadow data-coherence verifier payload (VIPT_DATA_CHECK=1 only)
   const uint8_t *dbg_data = nullptr;
 };
@@ -470,7 +475,32 @@ struct LoadResp {
   wire<32> req_id;
   wire<1> retry;
   wire<1> bank_conflict;
+  wire<1> utag_misp = false; // Scheme A: PA hit in L1D but utag mispredicted -> set utag_replayed_q=1
   ReplayType replay;
+};
+
+// A1-v2: Cycle-3 pure-FF load verification response from dcache_s3_ld -> LSU (0.00 ns dtlb comb in C2!)
+struct LoadS3Resp {
+  wire<1> valid = false;
+  wire<32> req_id = 0;
+  wire<1> verify_fail = false;
+  wire<1> wb_fwd = false;
+  wire<1> tlb_cancel = false;
+  wire<1> utag_misp = false;
+  ReplayType replay = ReplayType::HIT;
+};
+
+// Scheme A: 1-cycle registered WriteBuffer / fr_word forwarding sideband (off 3c fast data path -> L_WBP)
+struct WbFwdResp {
+  wire<1> valid = false;
+  wire<32> req_id = 0;
+};
+
+// Scheme A: Cycle-2 DTLB sideband from LSU to DCache/WB/MSHR (parallel with u_utag fast data track)
+struct LsuDtlbS2IO {
+  wire<1> tlb_ok[LSU_LDU_COUNT] = {};
+  wire<PA_BITS> paddr[LSU_LDU_COUNT] = {};
+  uint16_t eff_asid = 0;  // pure-FF effective Sv39 ASID (0 in bare/M-mode) -> dcache_pf same-page utag
 };
 
 // store response
@@ -524,6 +554,8 @@ struct LsuDcacheIO {
 
 struct DcacheLsuIO {
   DCacheRespPorts resp_ports;
+  LoadS3Resp s3_resps[LSU_LDU_COUNT];
+  WbFwdResp wb_fwd[LSU_LDU_COUNT];
   wire<1> mshr_fill;
   wire<PA_BITS> mshr_fill_addr;
   // per load port: a hidden bank-conflict retry is latched in the DCache (registered bit). The LSU must leave the port idle,
@@ -540,6 +572,8 @@ struct DcacheLsuIO {
   // no response this cycle: the response valids and the stand-alone signals (mshr_fill, the retry-busy bits)
   void clear_valid() {
     resp_ports.clear();
+    for (auto &s : s3_resps) s = {};
+    for (auto &w : wb_fwd) w = {};
     mshr_fill = false;
     for (auto &b : load_retry_busy) b = false;
     for (auto &b : store_retry_busy) b = false;

@@ -194,25 +194,35 @@ struct Harness {
         for (int i = 0; i < n; ++i) tick(empty);
     }
 
-    // Issue a demand load until it returns HIT (verifying ViptDataChecker oracle!)
+    // Issue a demand load until it returns verified HIT (or wb_fwd HIT), verifying ViptDataChecker oracle!
     void run_load_to_hit(uint32_t pa, uint8_t vcolor, uint32_t req_id) {
         bool hit = false;
+        bool need_issue = true;
         for (int step = 0; step < 300; ++step) {
             LsuDcacheIO req = empty_req();
-            if (step == 0 || (dcache_resp.resp_ports.load_resps[0].valid &&
-                              dcache_resp.resp_ports.load_resps[0].replay != ReplayType::HIT)) {
+            if (need_issue) {
                 req.req_ports.load_ports[0].valid = true;
                 req.req_ports.load_ports[0].addr = pa;
                 req.req_ports.load_ports[0].vaddr = (uint64_t(vcolor) << 12) | (pa & 0xFFFu);
-                req.req_ports.load_ports[0].tlb_ok = true;
+                req.req_ports.load_ports[0].pa_known = true;
+                req.req_ports.load_ports[0].utag_bypass = true;
                 req.req_ports.load_ports[0].req_id = req_id;
+                need_issue = false;
             }
             tick(req);
-            if (dcache_resp.resp_ports.load_resps[0].valid &&
-                dcache_resp.resp_ports.load_resps[0].req_id == req_id &&
-                dcache_resp.resp_ports.load_resps[0].replay == ReplayType::HIT) {
+            if ((dcache_resp.s3_resps[0].valid &&
+                 dcache_resp.s3_resps[0].req_id == req_id &&
+                 !dcache_resp.s3_resps[0].verify_fail) ||
+                (dcache_resp.wb_fwd[0].valid &&
+                 dcache_resp.wb_fwd[0].req_id == req_id)) {
                 hit = true;
                 break;
+            }
+            if (dcache_resp.s3_resps[0].valid &&
+                dcache_resp.s3_resps[0].req_id == req_id &&
+                dcache_resp.s3_resps[0].verify_fail &&
+                !dcache_resp.s3_resps[0].wb_fwd) {
+                need_issue = true;
             }
         }
         assert(hit && "Load failed to hit within 300 cycles!");

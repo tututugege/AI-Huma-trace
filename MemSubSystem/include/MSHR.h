@@ -23,6 +23,8 @@ struct MSHREntry {
     bool no_fill;
     uint16_t pc_hash;
     uint8_t vcolor = 0;     // VIPT target virtual color VA[13:12] for L1D fill
+    uint16_t utag = 0;      // Scheme A: 10-bit ASID-mixed micro-tag
+    bool utag_valid = false;
     bool probe_done = false;// 3-Color Tag Probe completed (single-color invariant verified)
     bool syn_wait_wb = false;  // dirty synonym (or normal dirty evict) in WB; wait for WB drain + spec discard before re-issue
     bool discard_spec = false; // speculative AXI AR in flight must be discarded when its R response arrives
@@ -44,7 +46,7 @@ struct MSHRState{
 
 struct MSHRIn{
     DcacheMSHRIO* dcache2mshr;          // this cycle's DCache requests (mshr_req, fill_resp)
-    const DcacheS1Reg* s1_q = nullptr;  // the stage-1 lookups of the last cycle (find_req)
+    const DcacheS1Reg* s1_q = nullptr;  // pure-FF C3 s2s3_q load & C2 store/P3 lookups (ZERO dtlb_s2!)
     const axi_interconnect::ReadMasterPort_t *axi = nullptr;  // the DCACHE_R port: req.accepted / resp (interconnect side)
 };
 struct MSHROut{

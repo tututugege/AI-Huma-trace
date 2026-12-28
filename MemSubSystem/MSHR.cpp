@@ -69,10 +69,9 @@ void MSHR::comb_outputs_dcache()
 
     for(int i=0;i<LSU_LDU_COUNT + DCACHE_STORE_PORTS;i++){
         bool hit = false;
-        if (in.s1_q->find_req[i].valid && (live_vm != 0 || pipe_resv > 0)) {
-            const uint64_t find_addr =
-                get_addr(in.s1_q->find_req[i].set_idx,
-                         in.s1_q->find_req[i].tag, 0);
+        const MSHRFindReq &fr = in.s1_q->find_req[i];
+        if (fr.valid && (live_vm != 0 || pipe_resv > 0)) {
+            const uint64_t find_addr = get_addr(fr.set_idx, fr.tag, 0);
             const uint32_t find_line = static_cast<uint32_t>(find_addr >> 6);
             if (live_vm != 0) {
                 static_assert(DCACHE_MSHR_ENTRIES == 16, "MSHR SIMD assumes 16 entries");
@@ -81,17 +80,23 @@ void MSHR::comb_outputs_dcache()
                     const int j = __builtin_ctz(hm);
                     const MSHREntry &er = entries_.d(j);
                     hit = true;
-                    if (er.is_prefetch && !in.s1_q->find_req[i].is_prefetch) {
+                    if (er.is_prefetch && !fr.is_prefetch) {
                         MSHREntry &e = entries_.w(j);
-                        // a demand request (load/store) merges into an in-flight prefetch: it must now fill the L1D,
-                        // otherwise an LLC-only prefetch would be dropped and the demand request would wait forever
                         if (e.no_fill) {
-                            e.vcolor = static_cast<uint8_t>(in.s1_q->find_req[i].vcolor);
+                            e.vcolor = static_cast<uint8_t>(fr.vcolor);
                             e.probe_done = false;
+                        }
+                        if (!e.utag_valid && fr.utag_valid) {
+                            e.utag = fr.utag;
+                            e.utag_valid = true;
                         }
                         e.is_prefetch = false;
                         e.no_fill = false;
                         g_pf_stats.late++;
+                    } else if (!er.utag_valid && !fr.is_prefetch && fr.utag_valid) {
+                        MSHREntry &e = entries_.w(j);
+                        e.utag = fr.utag;
+                        e.utag_valid = true;
                     }
                 }
             }
@@ -101,13 +106,20 @@ void MSHR::comb_outputs_dcache()
                     const AddrFields pf = decode(d.pipe_req[p].addr);
                     if (get_addr(pf.set_idx, pf.tag, 0) == find_addr) {
                         hit = true;
-                        if (d.pipe_req[p].is_prefetch && !in.s1_q->find_req[i].is_prefetch) {
+                        if (d.pipe_req[p].is_prefetch && !fr.is_prefetch) {
                             if (d.pipe_req[p].no_fill) {
-                                d.pipe_req[p].vcolor = static_cast<uint8_t>(in.s1_q->find_req[i].vcolor);
+                                d.pipe_req[p].vcolor = static_cast<uint8_t>(fr.vcolor);
+                            }
+                            if (!d.pipe_req[p].utag_valid && fr.utag_valid) {
+                                d.pipe_req[p].utag = fr.utag;
+                                d.pipe_req[p].utag_valid = true;
                             }
                             d.pipe_req[p].is_prefetch = false;
                             d.pipe_req[p].no_fill = false;
                             g_pf_stats.late++;
+                        } else if (!d.pipe_req[p].utag_valid && !fr.is_prefetch && fr.utag_valid) {
+                            d.pipe_req[p].utag = fr.utag;
+                            d.pipe_req[p].utag_valid = true;
                         }
                         break;
                     }
@@ -116,6 +128,27 @@ void MSHR::comb_outputs_dcache()
         }
         out.mshr2dcache->find_resp[i].valid = hit;
         out.mshr2dcache->find_resp[i].hit = hit;
+    }
+    // Cycle-2 pure-FF P3 ICache/PTW coherent probe MSHR presence check (lookup-only, never promotes)
+    {
+        bool p3_hit = false;
+        const MSHRFindReq &p3 = in.s1_q->p3_find_req;
+        if (p3.valid && (live_vm != 0 || pipe_resv > 0)) {
+            const uint64_t find_addr = get_addr(p3.set_idx, p3.tag, 0);
+            const uint32_t find_line = static_cast<uint32_t>(find_addr >> 6);
+            if (live_vm != 0 && (live_vm & simd::eq_u32_16(live_lines, find_line))) {
+                p3_hit = true;
+            }
+            if (!p3_hit && pipe_resv > 0) {
+                for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
+                    if (!d.pipe_req[p].valid) continue;
+                    const AddrFields pf = decode(d.pipe_req[p].addr);
+                    if (get_addr(pf.set_idx, pf.tag, 0) == find_addr) { p3_hit = true; break; }
+                }
+            }
+        }
+        out.mshr2dcache->p3_find_resp.valid = p3_hit;
+        out.mshr2dcache->p3_find_resp.hit = p3_hit;
     }
 
     bool pipe_match_hold = false;
@@ -162,6 +195,8 @@ void MSHR::comb_outputs_dcache()
         out.mshr2dcache->fill_req.lsu_origin = e.lsu_origin;
         out.mshr2dcache->fill_req.is_prefetch = e.is_prefetch;
         out.mshr2dcache->fill_req.vcolor = e.vcolor;
+        out.mshr2dcache->fill_req.utag = e.utag;
+        out.mshr2dcache->fill_req.utag_valid = e.utag_valid;
     } else {
         out.mshr2dcache->fill_req.valid = false;
         out.mshr2dcache->fill_req.id = 0;
@@ -171,6 +206,8 @@ void MSHR::comb_outputs_dcache()
         out.mshr2dcache->fill_req.way_idx = 0;
         out.mshr2dcache->fill_req.addr = 0;
         out.mshr2dcache->fill_req.vcolor = 0;
+        out.mshr2dcache->fill_req.utag = 0;
+        out.mshr2dcache->fill_req.utag_valid = false;
     }
 }
 void MSHR::comb_outputs_axi()
@@ -235,6 +272,8 @@ void MSHR::comb_inputs_dcache()
                         ne.no_fill = req_src[i].no_fill;
                         ne.pc_hash = req_src[i].pc_hash;
                         ne.vcolor = req_src[i].vcolor;
+                        ne.utag = req_src[i].utag;
+                        ne.utag_valid = req_src[i].utag_valid;
                         ne.dirty_evict_seen = req_src[i].dirty_evict_seen;
                         ne.syn_wait_wb = req_src[i].dirty_evict_seen;
                         ne.probe_done = req_src[i].no_fill && !req_src[i].dirty_evict_seen;
@@ -253,9 +292,17 @@ void MSHR::comb_inputs_dcache()
                         me.vcolor = req_src[i].vcolor;
                         me.probe_done = false;
                     }
+                    if (!me.utag_valid && req_src[i].utag_valid) {
+                        me.utag = req_src[i].utag;
+                        me.utag_valid = true;
+                    }
                     me.is_prefetch = false;  // a demand request caught up with the prefetch
                     me.no_fill = false;      // ... and now it fills the L1D like a demand miss
                     g_pf_stats.late++;
+                } else if (!entries_.d(entry_idx).utag_valid && req_src[i].utag_valid) {
+                    MSHREntry &me = entries_.w(entry_idx);
+                    me.utag = req_src[i].utag;
+                    me.utag_valid = true;
                 }
                 if (req_src[i].is_store) {
                     merge_store_into_entry(entries_.w(entry_idx), req_src[i]);
@@ -286,6 +333,8 @@ void MSHR::comb_inputs_dcache()
             he.is_prefetch = false;
             he.no_fill = false;
             he.vcolor = 0;
+            he.utag = 0;
+            he.utag_valid = false;
             he.probe_done = false;
             he.syn_wait_wb = false;
             he.discard_spec = false;

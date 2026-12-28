@@ -21,7 +21,7 @@ struct WBState {
 
 struct WBIn {
     DcacheWBIO *dcache2wb;              // this cycle's DCache requests (dirty_info)
-    const DcacheS1Reg *s1_q = nullptr;  // the stage-1 lookups of the last cycle (bypass_req, merge_req)
+    const DcacheS1Reg *s1_q = nullptr;  // pure-FF C3 s2s3_q load & C2 store/P3 lookups (ZERO dtlb_s2!)
     const axi_interconnect::WriteMasterPort_t *axi = nullptr;  // the DCACHE_W port: req.accepted / resp (interconnect side)
 };
 struct WBOut {

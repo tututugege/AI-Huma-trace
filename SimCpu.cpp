@@ -57,6 +57,7 @@ void SimCpu::init() {
 
 
   mem_subsystem.lsu2dcache = &back.out.lsu2dcache;
+  mem_subsystem.dtlb_s2 = &back.lsu->out.dtlb_s2;
   mem_subsystem.dcache2lsu = &back.in.dcache2lsu;
 
   mem_subsystem.icache_req = &icache_req;
@@ -144,20 +145,22 @@ void SimCpu::cycle() {
   front.core->checker.comb();
   front.core->icache.comb_invalidate();
   front.core->ctrl.finish();
+  back.lsu->comb_outputs();
   f2b.comb();
   back.pre->comb_accept_front();
   back.pre->comb_train();
   back.idu->comb_decode();
   back.exu->comb_hi_state();
   back.rename->comb_rename();
+  back.rob->comb_commit();
+  back.lsu->comb_dtlb();
+  back.dis->comb_alloc();
   mem_subsystem.wb_.comb_axi_to_dcache();
   mem_subsystem.mshr_.comb_axi_to_dcache();
   mem_subsystem.dcache_.comb_stage2();
   mem_subsystem.mem_route_block.comb_response();
-  back.lsu->comb_outputs();
-  back.rob->comb_commit();
+  mem_subsystem.ptw_block.comb_request();
   back.lsu->comb_writeback();
-  back.dis->comb_alloc();
   back.exu->comb_exec();
   back.lsu->comb_translate();
   back.rob->comb_redirect();
@@ -167,7 +170,6 @@ void SimCpu::cycle() {
   back.idu->comb_fire();
   back.lsu->comb_requests();
   back.lsu->comb_commit_store();
-  mem_subsystem.ptw_block.comb_request();
   mem_subsystem.mem_route_block.comb_request();
   mem_subsystem.dcache_.comb_stage1();
   mem_subsystem.wb_.comb_dcache_to_axi();

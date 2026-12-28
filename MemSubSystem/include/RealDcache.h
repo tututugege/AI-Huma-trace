@@ -31,7 +31,10 @@ struct S1S2Reg {
         reg<1>    pf_llc = false;    // ... whose line only goes to the LLC
         reg<32>   pc = 0;            // EXP-048: the load's PC (prefetcher training)
         reg<64>   va = 0;            // EXP-048: the load's virtual address
-        reg<1>    tlb_ok = true;     // VIPT S2 qualification from registered pl12_q
+        reg<1>    pa_known = true;   // Scheme A: 1 if addr is registered (P3/PF/AMO/replay); 0 = C2 DTLB supplies PA
+        uint16_t  utag = 0;          // Scheme A: 10-bit ASID-mixed linear-address micro-tag
+        reg<1>    utag_valid = false;
+        reg<1>    utag_bypass = false;
     } loads[LSU_LDU_COUNT];
 
     // Store slots (64B line writes from Micro-WCB; pruned to DCACHE_STORE_PORTS = 1)
@@ -44,11 +47,13 @@ struct S1S2Reg {
         reg<1>     perf_replay = false;
         reg<2>     vcolor = 0;       // VIPT VA[13:12]
         reg<8>     wmask = 0;        // 8-bit 8B word-bank mask
+        uint16_t   utag = 0;         // Scheme A: 10-bit utag for store-miss MSHR fill
+        reg<1>     utag_valid = false;
         uint64_t   dbg_bmask = 0;
     } stores[DCACHE_STORE_PORTS];
 };
 // Comb phases in this block's own ports (MemSubsystem::init binds them; scripts/comb/modules.py checks them):
-//   CONTRACT comb_stage2  in: in.mshr2dcache in.wb2dcache out.dcache2mshr out.dcache2route  out: out.dcache2mshr out.dcache2route out.dcache2wb
+//   CONTRACT comb_stage2  in: in.dtlb_s2 in.mshr2dcache in.wb2dcache out.dcache2mshr out.dcache2route  out: out.dcache2mshr out.dcache2route out.dcache2wb
 //   CONTRACT comb_stage1  in: in.lsu2dcache in.mshr2dcache out.dcache2mshr out.dcache2route  out: out.dcache2mshr out.dcache2wb
 class RealDcache {
 public:
@@ -77,17 +82,68 @@ public:
     bool store_retry_pending(int i) const { return q_.bank_retry.stores[i].valid; }
     uint8_t pmu_dc_ld_hit_q() const { return pmu_dc_ld_hit_q_; }
     uint8_t pmu_dc_ld_miss_q() const { return pmu_dc_ld_miss_q_; }
+    void reset_utag_stats() { utag_stats_ = {}; }
+    void print_utag_stats() const;
 
 private:
+    struct UtagStats {
+        uint64_t ld_probed = 0;
+        uint64_t ld_pa_hit = 0;
+        uint64_t ld_pa_miss = 0;
+        uint64_t ld_wb_fwd = 0;
+        uint64_t ld_fr_fwd = 0;
+        uint64_t utag_ok = 0;
+        uint64_t utag_wrong_way = 0;
+        uint64_t utag_miss_pa_hit = 0;
+        uint64_t utag_bypass_hit = 0;
+        uint64_t s3_late_fail_wrong = 0;
+        uint64_t s3_late_fail_miss = 0;
+        uint64_t s3_late_fail_dtlb = 0;
+        uint64_t s3_late_fail_wbfwd = 0;
+        uint64_t rep_writes = 0;
+        uint64_t rep_stale_drop = 0;
+    };
+    struct S2S3LoadSlot {
+        bool valid = false;
+        bool pf = false;
+        bool pf_llc = false;
+        bool perf_replay = false;
+        bool replayed = false;
+        bool bank_conflict = false;
+        bool dtlb_ok = false;
+        bool fast_hit = false;
+        bool utag_valid = false;
+        bool utag_bypass = false;
+        uint8_t utag_hit_oh = 0;
+        uint16_t utag = 0;
+        uint32_t req_id = 0;
+        uint32_t pc = 0;
+        uint64_t va = 0;
+        uint64_t pa = 0;
+        bool rd_valid[DCACHE_WAYS_NUM] = {};
+        bool rd_pf[DCACHE_WAYS_NUM] = {};
+        uint32_t rd_tag[DCACHE_WAYS_NUM] = {};
+    };
+    struct UtagRepReg {
+        bool valid = false;
+        uint16_t set_idx = 0;
+        uint8_t way_oh = 0;
+        uint8_t clr_oh = 0;
+        uint16_t utag = 0;
+    };
     struct FillReqMerge {
         wire<1> valid = false;
     };
     struct BankRetryLoad {
         reg<1> valid = false;
+        reg<1> pa_known = true;
         reg<PA_BITS> addr = 0;
         reg<32> req_id = 0;
         reg<32> pc = 0;
         reg<64> va = 0;
+        uint16_t utag = 0;
+        reg<1> utag_valid = false;
+        reg<1> utag_bypass = false;
     };
     struct BankRetryStore {
         reg<1> valid = false;
@@ -95,6 +151,8 @@ private:
         reg<32> req_id = 0;
         reg<2> vcolor = 0;
         reg<8> wmask = 0;
+        uint16_t utag = 0;
+        reg<1> utag_valid = false;
         uint64_t dbg_bmask = 0;
     };
     struct BankRetryState {
@@ -160,10 +218,24 @@ private:
     };
     struct Regs {
         S1S2Reg s1s2;               // the stage-1 -> stage-2 pipeline register
+        S2S3LoadSlot s2s3[LSU_LDU_COUNT]; // A1-v2: Cycle 2 -> Cycle 3 pure-FF Track 2 PA verify register
+        bool prev_fill_v = false;   // A1-v2: 1-cycle shadow of Cycle-2 fill_write_ (guards C2->C3 MSHR race)
+        uint64_t prev_fill_line = 0;
         BankRetryState bank_retry;  // per-port hidden retry latches for LSU bank conflicts
         ProbeRegs probe;            // Scheme B 3-Color Tag Probe & Synonym Evict FSM
+        UtagRepReg utag_rep;        // Scheme A: 1-entry pure-FF 1RW utag repair register
+        WbFwdResp wb_fwd[LSU_LDU_COUNT]; // Scheme A: 1-cycle registered WB / fr_word forwarding -> L_WBP
     };
     Regs q_, d;
+    S2S3LoadSlot s2s3_d_[LSU_LDU_COUNT]{};
+    bool s1_new_retry_unres_[LSU_LDU_COUNT] = {}; // port i launched !pa_known use_new_retry -> resolve at seq() FF D-pin
+    bool br_new_retry_unres_[LSU_LDU_COUNT] = {}; // port i latched !pa_known bank_retry -> resolve at seq() FF D-pin
+    MSHRFindReq p3_find_req_d_{};
+    BypassReq p3_bypass_req_d_{};
+    UtagRepReg utag_rep_new_{};
+    bool utag_rep_fire_ = false;
+    WbFwdResp wb_fwd_d_[LSU_LDU_COUNT]{};
+    UtagStats utag_stats_{};
     uint8_t dc_ld_hit_d_ = 0, dc_ld_miss_d_ = 0;
     uint8_t pmu_dc_ld_hit_q_ = 0, pmu_dc_ld_miss_q_ = 0;
     darr<SwbEntry, kMaxSwbEntries> swb_;

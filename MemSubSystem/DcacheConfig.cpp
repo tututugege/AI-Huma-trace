@@ -91,7 +91,55 @@ void DcacheArrays::init()
     std::memset(dirty_array, 0, sizeof(dirty_array));
     std::memset(pf_array, 0, sizeof(pf_array));
     std::memset(plru_tree_state, 0, sizeof(plru_tree_state));
+    std::memset(utag_array, 0, sizeof(utag_array));
+    std::memset(uvalid_array, 0, sizeof(uvalid_array));
     begin_data_bank_cycle();
+}
+
+void DcacheArrays::utag_install_unique(uint32_t set_idx, uint32_t way, uint16_t utag, bool valid) {
+    if (set_idx >= DCACHE_SETS_NUM || way >= DCACHE_WAYS_NUM) return;
+    uvalid_array[set_idx][way] = valid;
+    utag_array[set_idx][way] = utag & static_cast<uint16_t>((1u << DCACHE_UTAG_BITS) - 1u);
+    if (valid) {
+        const uint16_t m_utag = utag_array[set_idx][way];
+        for (uint32_t w = 0; w < DCACHE_WAYS_NUM; ++w) {
+            if (w != way && uvalid_array[set_idx][w] && utag_array[set_idx][w] == m_utag) {
+                uvalid_array[set_idx][w] = false;
+            }
+        }
+    }
+}
+
+void DcacheArrays::utag_apply_repair(uint32_t set_idx, uint8_t way_oh, uint8_t clr_oh, uint16_t utag) {
+    if (set_idx >= DCACHE_SETS_NUM) return;
+    const uint16_t m_utag = utag & static_cast<uint16_t>((1u << DCACHE_UTAG_BITS) - 1u);
+    for (uint32_t w = 0; w < DCACHE_WAYS_NUM; ++w) {
+        if ((way_oh >> w) & 1u) {
+            uvalid_array[set_idx][w] = true;
+            utag_array[set_idx][w] = m_utag;
+        } else if ((clr_oh >> w) & 1u) {
+            uvalid_array[set_idx][w] = false;
+        }
+    }
+    assert_utag_unique();
+}
+
+void DcacheArrays::assert_utag_unique() const {
+#ifndef NDEBUG
+    for (uint32_t s = 0; s < DCACHE_SETS_NUM; ++s) {
+        for (uint32_t w1 = 0; w1 < DCACHE_WAYS_NUM; ++w1) {
+            if (!uvalid_array[s][w1]) continue;
+            for (uint32_t w2 = w1 + 1; w2 < DCACHE_WAYS_NUM; ++w2) {
+                if (uvalid_array[s][w2] && utag_array[s][w1] == utag_array[s][w2]) {
+                    std::fprintf(stderr,
+                                 "[DcacheArrays] utag uniqueness invariant violated! set=%u w1=%u w2=%u utag=0x%x\n",
+                                 s, w1, w2, unsigned(utag_array[s][w1]));
+                    std::abort();
+                }
+            }
+        }
+    }
+#endif
 }
 
 AddrFields decode(uint64_t addr)
@@ -188,6 +236,8 @@ void Dcache_Read(DcacheArrays &a, const DcacheLineReadReq read_req[LSU_LDU_COUNT
         memcpy(resp[i].valid, a.valid_array[req.set_idx], sizeof(a.valid_array[req.set_idx]));
         memcpy(resp[i].tag, a.tag_array[req.set_idx], sizeof(a.tag_array[req.set_idx]));
         memcpy(resp[i].dirty, a.dirty_array[req.set_idx], sizeof(a.dirty_array[req.set_idx]));
+        memcpy(resp[i].uvalid, a.uvalid_array[req.set_idx], sizeof(a.uvalid_array[req.set_idx]));
+        memcpy(resp[i].utag, a.utag_array[req.set_idx], sizeof(a.utag_array[req.set_idx]));
     }
 
     if(fillout.valid){
@@ -226,6 +276,7 @@ void Dcache_Write(DcacheArrays &a, const PendingWrite pws[LSU_LDU_COUNT+DCACHE_S
         if (fillwrite.dirty) {
             a.dirty_array[fillwrite.set_idx][target_way] = true;
         }
+        a.utag_install_unique(fillwrite.set_idx, target_way, fillwrite.utag, fillwrite.utag_valid);
     }
 
 }
@@ -257,6 +308,7 @@ bool DcacheArrays::warm_access(uint64_t paddr, bool is_store, uint64_t *wb_line,
                 valid_array[oset][w] = false;
                 dirty_array[oset][w] = false;
                 pf_array[oset][w] = false;
+                uvalid_array[oset][w] = false;
             }
         }
     }
@@ -265,6 +317,7 @@ bool DcacheArrays::warm_access(uint64_t paddr, bool is_store, uint64_t *wb_line,
     valid_array[f.set_idx][v] = true;
     dirty_array[f.set_idx][v] = is_store || syn_dirty;
     tag_array[f.set_idx][v] = f.tag;
+    utag_install_unique(f.set_idx, v, dcache_utag_hash10(vaddr, 0u), true);
     plru_touch_way(f.set_idx, v);
     return true;
 }

@@ -7,6 +7,7 @@
 #include "BackPorts.h"
 #include "Pmu.h"
 #include "RealLsu.h"
+#include "Csr.h"
 #include "DcacheConfig.h"
 #include "MemUtils.h"
 #include "SimCpu.h"
@@ -35,6 +36,19 @@ using namespace lp;
 
 namespace lsu_pipe_detail {
 
+
+// Scheme A: effective Sv39 ASID for data accesses (0 in M-mode / bare satp, else satp[59:44]; matches tlb_mmu.sv)
+inline uint16_t lsu_eff_asid() {
+  const Csr &c = csr_state();
+  const uint64_t satp = static_cast<uint64_t>(c.q().CSR_RegFile[csr_satp]);
+  const uint64_t mstatus = static_cast<uint64_t>(c.q().CSR_RegFile[csr_mstatus]);
+  const uint8_t priv = static_cast<uint8_t>(c.q().privilege);
+  const bool mprv = ((mstatus >> 17) & 1ULL) != 0;
+  const uint8_t mpp = static_cast<uint8_t>((mstatus >> 11) & 3ULL);
+  const uint8_t eff_priv = (priv == 3 && mprv) ? mpp : priv;
+  const bool bare = (eff_priv == 3) || ((satp >> 60) != 8ULL);
+  return bare ? uint16_t(0) : static_cast<uint16_t>((satp >> 44) & 0xFFFFu);
+}
 
 inline uint32_t stq_rank(uint32_t idx, uint32_t head) { return (idx + STQ_SIZE - head) % STQ_SIZE; }
 inline uint64_t stq_ring_mask(uint32_t head, uint32_t count) {
@@ -98,6 +112,8 @@ struct CamRes {
   bool mdp_blk = false;  // candidate is an unknown-address store blocked by Store Set (tracks confidence feedback)
   uint8_t lo_tag = 0;    // 7-bit STQ tag lower bound for post-DTLB violation check (excludes candidate & older)
   stq_mask_t skip = 0; // LSU_MS_DATA: the unknown-address stores that were passed (bit = STQ index)
+  bool syn_nopa = false; // A1-v2: older 4K-offset diff-va_h6 store had !pa_v -> C3 must replay
+  uint32_t syn_ppnh5_mask = 0; // A1-v2: 32-bit PPN-hash5 mask of older 4K-offset diff-va_h6 stores
 };
 // `ov`: STQ entries whose STA arrives in this very cycle (AGU output): their vaddr/size bypass into the CAM (a 4x4
 // comparator set against the STA ports in hardware), so a load issued together with an older STA is not stalled.
@@ -173,13 +189,17 @@ inline void stq_soa_update_slot(StqCamSoa &soa, size_t i, const PStq &ns) {
     } else {
       soa.raw_all_va |= bit;
       soa.va_bidx[i] = static_cast<uint8_t>((uint32_t(ns.vaddr) >> 3) & 0xFFu);
+      const uint32_t svpn = static_cast<uint32_t>((uint64_t(ns.vaddr) >> 12) & ((1ULL << PPN_BITS) - 1ULL));
+      soa.va_h6[i] = static_cast<uint8_t>((svpn ^ (svpn >> 6) ^ (svpn >> 12) ^ (svpn >> 18)) & 0x3Fu);
       const uint32_t sw = ld_width(ns.func3);
       const uint16_t off12 = static_cast<uint16_t>((ns.pa_v ? uint64_t(ns.paddr) : uint64_t(ns.vaddr)) & 0xFFFu);
       soa.all_va_lo[i] = off12;
       soa.all_va_hi[i] = static_cast<uint16_t>(off12 + sw);
       if (ns.pa_v) {
         const uint64_t sp = static_cast<uint64_t>(ns.paddr) & ((1ULL << PA_BITS) - 1ULL);
-        soa.ppn24[i] = static_cast<uint32_t>((sp >> 12) & ((1ULL << PPN_BITS) - 1ULL));
+        const uint32_t sppn = static_cast<uint32_t>((sp >> 12) & ((1ULL << PPN_BITS) - 1ULL));
+        soa.ppn24[i] = sppn;
+        soa.ppn_h5[i] = static_cast<uint8_t>((sppn ^ (sppn >> 5) ^ (sppn >> 10) ^ (sppn >> 15) ^ (sppn >> 20)) & 0x1Fu);
         const uint32_t lo32 = static_cast<uint32_t>(sp);
         if (lo32 <= 0xFFFFFFFFu - sw) {
           soa.raw_pa |= bit;
@@ -195,6 +215,7 @@ inline void stq_soa_update_slot(StqCamSoa &soa, size_t i, const PStq &ns) {
         soa.va_lo[i] = v0;
         soa.va_hi[i] = static_cast<uint16_t>(v0 + sw);
         soa.ppn24[i] = 0u;
+        soa.ppn_h5[i] = 0u;
       }
     }
   }
@@ -219,6 +240,10 @@ constexpr int S3B_PPN_HBITS = 9;
 
 inline uint32_t s3a_ppn_h6(uint32_t ppn) {
   return (ppn ^ (ppn >> 6) ^ (ppn >> 12) ^ (ppn >> 18)) & 0x3Fu;
+}
+
+inline uint32_t s3a_ppn_h5(uint32_t ppn) {
+  return (ppn ^ (ppn >> 5) ^ (ppn >> 10) ^ (ppn >> 15) ^ (ppn >> 20)) & 0x1Fu;
 }
 
 inline uint32_t s3b_ppn_h9_rot(uint32_t ppn) {
@@ -352,11 +377,11 @@ inline CamRes stq_cam_simd(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &st
 }
 
 // S3a Two-Level Partial-Address STQ CAM (bit-exact with RTL lp_cam.sv):
-//   Stage 1 (L2a): 64 parallel comparators over VA[11:3] (9b) + 6b XOR-folded PPN (15b for pa_v=1; 9b+cross-8B for !pa_v)
-//                  + 8-bit load / 15-bit store byte-mask overlap.
+//   Stage 1 (L2a): 64 parallel comparators over VA[11:3] (9b) + byte-mask overlap (+ 6b XOR-folded PPN when
+//                  ld_pa_v==1 and store has pa_v==1; ZERO DTLB dependency on pass 1!).
 //   Stage 2 (L2b): single-candidate 24-bit PPN full-PA verification in stlf_confirm (parks in RC_HOLD on Stage-1 collision).
 inline CamRes stq_cam_s3(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &stq, const StqCamSoa &soa,
-                         const PLdq &l, bool spec_ok, PerfCount::LsuS3Stats *stats) {
+                         const PLdq &l, bool spec_ok, PerfCount::LsuS3Stats *stats, bool ld_pa_v = true) {
   const uint32_t head = s.stq_head;
   const uint32_t h = (s.stq_head_flag ? STQ_SIZE : 0) + head;
   const uint32_t b = (l.snap_flag ? STQ_SIZE : 0) + l.snap_idx;
@@ -369,14 +394,19 @@ inline CamRes stq_cam_s3(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &stq,
   }
   const uint64_t older_m = stq_ring_mask(head, older);
   const uint32_t lw = ld_width(l.uop().func3);
-  const uint64_t lp = static_cast<uint64_t>(l.paddr) & ((1ULL << PA_BITS) - 1ULL);
-  const uint32_t l_ppn = static_cast<uint32_t>((lp >> 12) & ((1ULL << PPN_BITS) - 1ULL));
+  const uint64_t lp = ld_pa_v ? (static_cast<uint64_t>(l.paddr) & ((1ULL << PA_BITS) - 1ULL))
+                              : (static_cast<uint64_t>(l.vaddr) & 0xFFFULL);
+  const uint32_t l_ppn = ld_pa_v ? static_cast<uint32_t>((lp >> 12) & ((1ULL << PPN_BITS) - 1ULL)) : 0u;
   const uint32_t l_h6 = s3a_ppn_h6(l_ppn);
   const uint32_t l_off9 = static_cast<uint32_t>((lp >> 3) & 0x1FFu);
   const uint8_t l_bm8 = s3_byte_mask8(static_cast<uint32_t>(lp & 7u), l.uop().func3);
 
-  // Stage 1: 64-entry VA[11:3] + byte-mask overlap + 6b XOR-folded PPN filter on same-8B pa_v=1 stores
+  // Stage 1: 64-entry VA[11:3] + byte-mask overlap:
+  //   - When ld_pa_v==1: 6b XOR-folded PPN filter on same-8B pa_v=1 stores (exact S3a).
+  //   - When ld_pa_v==0 (A1-v2 Lever 1): 6b XOR-folded VA[35:12] filter + 32b PPN-hash5 synonym guard (verified in C3!).
   uint64_t stage1_va = 0ULL;
+  bool syn_nopa = false;
+  uint32_t syn_ppnh5_mask = 0u;
   if (const uint64_t va_m = older_m & soa.all_va_mask) {
     const uint16_t lv0 = static_cast<uint16_t>(lp & 0xFFFu);
     const uint16_t lv1 = static_cast<uint16_t>(lv0 + lw);
@@ -386,16 +416,35 @@ inline CamRes stq_cam_s3(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &stq,
       const uint32_t hm = simd::range_overlap_i16_16(soa.all_va_lo + c * 16, soa.all_va_hi + c * 16, lv0, lv1) & cm;
       stage1_va |= static_cast<uint64_t>(hm) << (c * 16);
     }
-    for (uint64_t pm = stage1_va & (soa.pa_mask | soa.pa_wrap_mask); pm; pm &= pm - 1) {
-      const int j = __builtin_ctzll(pm);
-      const PStq &cs = stq.q(j);
-      const uint32_t s_off9 = static_cast<uint32_t>((uint64_t(cs.paddr) >> 3) & 0x1FFu);
-      const uint16_t s_bm15 = s3_byte_mask15(static_cast<uint32_t>(uint64_t(cs.paddr) & 7u), cs.func3);
-      const bool eq0_c0 = (s_off9 == l_off9) && ((l_bm8 & (s_bm15 & 0xFFu)) != 0);
-      const bool ls1_cm = (l_off9 != 0) && (s_off9 == ((l_off9 - 1u) & 0x1FFu)) &&
-                          (((l_bm8 & 0x7Fu) & ((s_bm15 >> 8) & 0x7Fu)) != 0);
-      const bool keep = (eq0_c0 && (s3a_ppn_h6(soa.ppn24[j]) == l_h6)) || ls1_cm;
-      if (!keep) stage1_va &= ~(1ULL << j);
+    if (ld_pa_v) {
+      for (uint64_t pm = stage1_va & (soa.pa_mask | soa.pa_wrap_mask); pm; pm &= pm - 1) {
+        const int j = __builtin_ctzll(pm);
+        const PStq &cs = stq.q(j);
+        const uint32_t s_off9 = static_cast<uint32_t>((uint64_t(cs.paddr) >> 3) & 0x1FFu);
+        const uint16_t s_bm15 = s3_byte_mask15(static_cast<uint32_t>(uint64_t(cs.paddr) & 7u), cs.func3);
+        const bool eq0_c0 = (s_off9 == l_off9) && ((l_bm8 & (s_bm15 & 0xFFu)) != 0);
+        const bool ls1_cm = (l_off9 != 0) && (s_off9 == ((l_off9 - 1u) & 0x1FFu)) &&
+                            (((l_bm8 & 0x7Fu) & ((s_bm15 >> 8) & 0x7Fu)) != 0);
+        const bool keep = (eq0_c0 && (s3a_ppn_h6(soa.ppn24[j]) == l_h6)) || ls1_cm;
+        if (!keep) stage1_va &= ~(1ULL << j);
+      }
+    } else if (stage1_va != 0ULL) {
+      const uint32_t l_vah6 = s3a_ppn_h6(static_cast<uint32_t>((uint64_t(l.vaddr) >> 12) & ((1ULL << PPN_BITS) - 1ULL)));
+      for (uint64_t pm = stage1_va; pm; pm &= pm - 1) {
+        const int j = __builtin_ctzll(pm);
+        const PStq &cs = stq.q(j);
+        const uint32_t s_off9 = static_cast<uint32_t>((uint64_t(cs.vaddr) >> 3) & 0x1FFu);
+        const uint16_t s_bm15 = s3_byte_mask15(static_cast<uint32_t>(uint64_t(cs.vaddr) & 7u), cs.func3);
+        const bool eq0_c0 = (s_off9 == l_off9) && ((l_bm8 & (s_bm15 & 0xFFu)) != 0);
+        const bool ls1_cm = (l_off9 != 0) && (s_off9 == ((l_off9 - 1u) & 0x1FFu)) &&
+                            (((l_bm8 & 0x7Fu) & ((s_bm15 >> 8) & 0x7Fu)) != 0);
+        const bool keep = (eq0_c0 && (soa.va_h6[j] == l_vah6)) || ls1_cm;
+        if (!keep) {
+          stage1_va &= ~(1ULL << j);
+          if (!cs.pa_v) syn_nopa = true;
+          else syn_ppnh5_mask |= (1u << soa.ppn_h5[j]);
+        }
+      }
     }
   }
 
@@ -438,6 +487,8 @@ inline CamRes stq_cam_s3(const LsuPipeState &s, const darr<PStq, STQ_SIZE> &stq,
   r.idx = use_unk ? unk_idx : cand1;
   r.unk = spec_ok && root1_u;
   r.mdp_blk = spec_ok && root1_h && root1_m;
+  r.syn_nopa = syn_nopa;
+  r.syn_ppnh5_mask = syn_ppnh5_mask;
   const int final_rank = use_unk ? unk_rank : best1;
   r.lo_tag = static_cast<uint8_t>(r.v ? ((h + uint32_t(final_rank) + 1u) % (2u * STQ_SIZE)) : h);
 

@@ -461,6 +461,7 @@ int main(int argc, char *argv[]) {
       cpu.cycle();
       if (!prev_perf_start && cpu.ctx.perf.perf_start) {
         cpu.axi.reset_cache_stats();
+        cpu.mem_subsystem.dcache_.reset_utag_stats();
       }
       prev_perf_start = cpu.ctx.perf.perf_start;
       if (g_dse_fork_pending) {  // EXP-047: the parent forks the configurations and waits; a child carries on
@@ -496,6 +497,7 @@ int main(int argc, char *argv[]) {
   refcore_release();
 
   if (sim_time != MAX_SIM_TIME) {
+    if (sim_env().pmu) cpu.mem_subsystem.dcache_.print_utag_stats();
     cout << "\033[38;5;34m-----------------------------\033[0m" << endl;
     cout << "\033[38;5;34mSuccess!!!!\033[0m" << endl;
     cout << "\033[38;5;34m-----------------------------\033[0m" << endl;

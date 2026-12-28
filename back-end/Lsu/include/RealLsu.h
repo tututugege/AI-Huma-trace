@@ -42,15 +42,17 @@ struct BackIn;
 // code): the signals each phase reads (in) and writes (out), and the outputs only this module drives (in / out: parts
 // of BackTop's shared input / output structs).
 //   CONTRACT comb_outputs  in: -  out: out.lsu2dis out.lsu2rob out.lsu_awake
+//   CONTRACT comb_dtlb  in: in.dec_bcast in.dtlb_walk in.rob_bcast  out: out.dtlb_s2 out.dtlb_walk
 //   CONTRACT comb_writeback  in: in.dec_bcast in.rob_bcast in.rob_commit in.top_in.dcache2lsu  out: out.lsu2exe out.lsu_awake
-//   CONTRACT comb_translate  in: in.dec_bcast in.exe2lsu in.rob_bcast in.dtlb_walk in.top_in.dcache2lsu  out: out.dtlb_walk out.lsu_awake
+//   CONTRACT comb_translate  in: in.dec_bcast in.exe2lsu in.rob_bcast in.top_in.dcache2lsu  out: out.lsu_awake
 //   CONTRACT comb_requests  in: in.dec_bcast in.dis2lsu in.exe2lsu in.rob_bcast in.rob_commit in.top_in.dcache2lsu out.lsu2dcache  out: out.lsu2dcache out.peripheral_req
 //   CONTRACT comb_commit_store  in: in.rob_bcast in.rob_commit  out: out.commit_store
 class RealLsu {
 public:
   void comb_outputs();  // outputs from the registers: wakeups, free counts to dispatch, completion to the ROB
+  void comb_dtlb();     // Scheme A: pure-FF Cycle-2 DTLB lookup (pl12_q + ps12_q + pf_xq -> dtlb_s2 + tlb_resp_)
   void comb_writeback();  // committed stores, MMIO and DCache responses, load write-back to the EXU
-  void comb_translate();  // AGU / STD results in, address translation, store-to-load forwarding
+  void comb_translate();  // AGU / STD results in, L1 slot formation & spec wake, MMIO load issue (ZERO DTLB!)
   void comb_requests();  // allocation from dispatch, flush, the DCache / MMIO requests, ordering checks
   void comb_commit_store();  // the committed stores to a modeled device (from the ROB's commit and the registered STQ)
   explicit RealLsu(SimContext *ctx) : nxt{}, ctx(ctx), cur_{} {}
@@ -66,6 +68,7 @@ public:
     LsuRobIO lsu2rob;
     LsuAwakeIO lsu_awake;
     LsuExeIO lsu2exe;
+    LsuDtlbS2IO dtlb_s2;                 // Scheme A: Cycle-2 DTLB sideband to DCache / WB / MSHR
     LsuDcacheIO *lsu2dcache = nullptr;   // in BackTop (the back end's interface), bound by BackTop::init
     PeripheralReqIO *peripheral_req = nullptr;   // in BackTop (the back end's interface), bound by BackTop::init
     CommitStoreIO *commit_store = nullptr;       // in BackTop (the back end's interface), bound by BackTop::init
@@ -135,7 +138,7 @@ private:
   void ms_capture_stores();   // LSU_MS_DATA: the trace's store data, the cycle after allocation
   void ms_load_written_back(int ldq_idx, bool defer);   // LSU_MS_DATA: the destination's (stale?) value at a load write-back
   void lp_emit_load_wb(int port, int idx, bool from_l3 = false, bool spec_woken = false, int wbp_slot = -1);
-  void tlb_out();
+  void l1_slot_select();
   void tlb_in_ldq();
   void tlb_in_stq();
   void lsu2dcache_ldq();

@@ -323,12 +323,13 @@ struct RouteHarness {
             r.load_ports[0].valid = true;
             r.load_ports[0].addr = pa;
             r.load_ports[0].vaddr = (uint64_t(vcolor) << 12) | (pa & 0xFFFu);
-            r.load_ports[0].tlb_ok = true;
+            r.load_ports[0].pa_known = true;
+            r.load_ports[0].utag_bypass = true;
             r.load_ports[0].req_id = req_id;
             tick(r, PtwReq{}, ICacheMemPortReq{});
-            tick_idle(1);
-            if (lsu_resp.resp_ports.load_resps[0].valid &&
-                lsu_resp.resp_ports.load_resps[0].replay == ReplayType::HIT) {
+            tick_idle(2);
+            if ((lsu_resp.s3_resps[0].valid && !lsu_resp.s3_resps[0].verify_fail) ||
+                lsu_resp.wb_fwd[0].valid) {
                 tick_idle(2);
                 return;
             }
@@ -371,7 +372,8 @@ struct RouteHarness {
         r.load_ports[0].valid = true;
         r.load_ports[0].addr = pa;
         r.load_ports[0].vaddr = (uint64_t(vcolor) << 12) | (pa & 0xFFFu);
-        r.load_ports[0].tlb_ok = true;
+        r.load_ports[0].pa_known = true;
+        r.load_ports[0].utag_bypass = true;
         r.load_ports[0].req_id = req_id;
         tick(r, PtwReq{}, ICacheMemPortReq{});
     }
@@ -527,11 +529,12 @@ static void run_mshr_same_cycle_pure_ff_ar_case() {
         r.load_ports[0].valid = true;
         r.load_ports[0].addr = target_pa;
         r.load_ports[0].vaddr = target_pa; // color 0
-        r.load_ports[0].tlb_ok = true;
+        r.load_ports[0].pa_known = true;
+        r.load_ports[0].utag_bypass = true;
         r.load_ports[0].req_id = 71;
         h.tick(r, PtwReq{}, ICacheMemPortReq{});
-        if (h.lsu_resp.resp_ports.load_resps[0].valid &&
-            h.lsu_resp.resp_ports.load_resps[0].replay == ReplayType::HIT) {
+        if ((h.lsu_resp.s3_resps[0].valid && !h.lsu_resp.s3_resps[0].verify_fail) ||
+            h.lsu_resp.wb_fwd[0].valid) {
             c0_hit = true;
         }
     }

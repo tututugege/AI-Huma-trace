@@ -235,8 +235,15 @@ void RealLsu::lsu2dcache() {
 }
 
 void RealLsu::lsu2dcache_ldq() {
+  const uint16_t eff_asid = lsu_eff_asid();
   auto &ports = out.lsu2dcache->req_ports.load_ports;
-  for (int i = 0; i < LSU_LDU_COUNT; i++) ports[i].valid = ports[i].replay = false;
+  for (int i = 0; i < LSU_LDU_COUNT; i++) {
+    ports[i].valid = ports[i].replay = false;
+    ports[i].pa_known = true;
+    ports[i].utag = 0;
+    ports[i].utag_valid = false;
+    ports[i].utag_bypass = false;
+  }
   for (int k = 0; k < LD; k++) {
     const PL1 &l = pw.l1[k];
     if (!l.v) continue;
@@ -246,34 +253,52 @@ void RealLsu::lsu2dcache_ldq() {
     PL12 &sl = pnxt.l12[k];
     sl.v = 1;
     sl.ldq = l.ldq;
-    sl.tlb = l.tlb;
-    sl.mmio = l.mmio;
+    sl.need_tlb = l.need_tlb ? 1 : 0;
+    sl.phys = l.phys >= 0 ? static_cast<uint8_t>(l.phys) : 0;
+    sl.vaddr = er.vaddr;
+    sl.pa_v = er.pa_v;
+    sl.paddr_reg = er.paddr;
+    sl.mmio_reg = er.mmio;
+    sl.ma = er.ma;
     sl.dcblk = 0;
-    sl.bloom = 0;
     sl.replay = l.replay ? 1 : 0;
     sl.spec_w = l.spec_w ? 1 : 0;
     sl.spec_preg = l.spec_preg;
-    const uint32_t bidx = (uint32_t(er.vaddr) >> 3) & 0xFFu;
-    const bool bloom_hit = !l.replay && ((pcur_.stq_bloom[bidx >> 6] >> (bidx & 63u)) & 1u);
     uint8_t ep = er.epoch;
-    if (in.top_in->dcache2lsu.load_retry_busy[k] || (l.replay && l.need_tlb)) {
+    // A1-v2 Lever 2: allow DTLB-miss replays to launch VIPT DCache in parallel with C2 DTLB hit!
+    if (in.top_in->dcache2lsu.load_retry_busy[k]) {
       sl.dcblk = 1;
-    } else if (bloom_hit) {
-      sl.bloom = 1;
-    } else {
-      if (l.hit && !l.mmio) {
-        ep = (ep + 1) & ((1u << EPOCH_W) - 1);
-        pq_.ldq.w(l.ldq).epoch = ep;
-      }
+    } else if (!er.ma) {
+      ep = (ep + 1) & ((1u << EPOCH_W) - 1);
+      pq_.ldq.w(l.ldq).epoch = ep;
       ports[k].valid = true;
-      ports[k].addr = (l.hit && !l.mmio) ? l.paddr : 0u;
+      ports[k].pa_known = er.pa_v;
+      ports[k].addr = er.pa_v ? uint64_t(er.paddr) : 0ULL;
       ports[k].req_id = (uint32_t(ep) << LDQ_IDX_WIDTH) | l.ldq;
       ports[k].pc = er.pc();
       ports[k].vaddr = er.vaddr;
       ports[k].replay = er.rtype != (uint8_t)ReplayType::HIT;
-      ports[k].tlb_ok = (l.hit && !l.mmio);
+      ports[k].utag = dcache_utag_hash10(er.vaddr, eff_asid);
+      ports[k].utag_valid = true;
+      ports[k].utag_bypass = er.utag_replayed;
     }
     sl.epoch = ep;
+  }
+  // Scheme A: latch alive STA slots into ps12_q[0..STA-1] for Cycle-2 pure-FF 5-port DTLB translation
+  for (int k = 0; k < STA; k++) {
+    const PSta &s1 = pw.s1[k];
+    if (!s1.v) continue;
+    if (stq_rank(s1.stq, pnxt.stq_head) >= pnxt.stq_count) continue;  // killed in this cycle
+    const PStq &sr = pq_.stq.d(s1.stq);
+    PS12 &ss = pnxt.s12[k];
+    ss.v = 1;
+    ss.stq = s1.stq;
+    ss.phys = s1.phys >= 0 ? static_cast<uint8_t>(s1.phys) : 0;
+    ss.replay = s1.replay ? 1 : 0;
+    ss.vaddr = sr.vaddr;
+    ss.ma = sr.ma;
+    ss.rob_idx = sr.rob_idx;
+    ss.rob_flag = sr.rob_flag;
   }
   // Post-STQ lp_amo DCache load launch on idle port 0 (req_id idx == 63 >= LSU_RQ_SIZE; VIPT va preserved)
   if (pcur_.amo_st == AMO_RD && !pcur_.amo_mmio && pcur_.amo_rwait == 0 &&
@@ -283,12 +308,15 @@ void RealLsu::lsu2dcache_ldq() {
     pnxt.amo_ep = ep_next;
     pnxt.amo_st = AMO_RD_WAIT;
     ports[0].valid = true;
+    ports[0].pa_known = true;
     ports[0].addr = pcur_.amo_paddr;
     ports[0].req_id = (uint32_t(ep_next) << LDQ_IDX_WIDTH) | 63u;
     ports[0].pc = 0;
     ports[0].vaddr = pcur_.amo_vaddr;
     ports[0].replay = true;
-    ports[0].tlb_ok = true;
+    ports[0].utag = 0;
+    ports[0].utag_valid = false;
+    ports[0].utag_bypass = true;
   }
 }
 
@@ -369,6 +397,8 @@ void RealLsu::wcb_drain(bool drain_issued[LSU_WCB_ENTRIES]) {
   p.replay = e.rtype != static_cast<uint8_t>(ReplayType::HIT);
   p.vcolor = e.vcolor;
   p.wmask = wm;
+  p.utag = e.utag;
+  p.utag_valid = e.utag_valid;
   if (g_vipt_dc.enabled) {
     p.dbg_bmask = e.byte_mask;
     p.dbg_data = wcb_dbg_cur_[pick];
@@ -443,6 +473,8 @@ void RealLsu::wcb_enq_from_stq(uint32_t n, const bool drain_issued[LSU_WCB_ENTRI
       w.st = WCB_VALID;
       w.line = line;
       w.vcolor = vcolor;
+      w.utag = dcache_utag_hash10(sc.vaddr, lsu_eff_asid());
+      w.utag_valid = true;
       w.byte_mask = smask;
       if (g_vipt_dc.enabled) std::memset(wcb_dbg_nxt_[alloc_slot], 0, 64);
       overlay_dbg_store(alloc_slot, sc, j);

@@ -69,6 +69,17 @@ void RealDcache::init() {
     s1_q_ = {};
     q_.s1s2 = {};
     d.s1s2 = {};
+    for (int i = 0; i < LSU_LDU_COUNT; ++i) {
+        q_.s2s3[i] = {};
+        d.s2s3[i] = {};
+        s2s3_d_[i] = {};
+        s1_new_retry_unres_[i] = false;
+        br_new_retry_unres_[i] = false;
+    }
+    q_.prev_fill_v = d.prev_fill_v = false;
+    q_.prev_fill_line = d.prev_fill_line = 0;
+    p3_find_req_d_ = {};
+    p3_bypass_req_d_ = {};
     q_.bank_retry = {};
     d.bank_retry = {};
     swb_.reset();
@@ -76,6 +87,16 @@ void RealDcache::init() {
     g_vipt_dc.init_once();
     q_.probe = {};
     d.probe = {};
+    q_.utag_rep = {};
+    d.utag_rep = {};
+    utag_rep_new_ = {};
+    utag_rep_fire_ = false;
+    for (int i = 0; i < LSU_LDU_COUNT; ++i) {
+        q_.wb_fwd[i] = {};
+        d.wb_fwd[i] = {};
+        wb_fwd_d_[i] = {};
+    }
+    utag_stats_ = {};
     dc_ld_hit_d_ = dc_ld_miss_d_ = 0;
     pmu_dc_ld_hit_q_ = pmu_dc_ld_miss_q_ = 0;
     syn_after_s2_ = {};
@@ -105,6 +126,30 @@ void RealDcache::init() {
     for (auto &entry : fill_req_merge_wires) {
         entry = {};
     }
+}
+
+void RealDcache::print_utag_stats() const {
+    const auto &s = utag_stats_;
+    const uint64_t misp = s.utag_wrong_way + s.utag_miss_pa_hit;
+    const uint64_t pred_hits = s.utag_ok + misp;
+    const double acc = pred_hits ? (100.0 * double(s.utag_ok) / double(pred_hits)) : 0.0;
+    const double misp_pct = pred_hits ? (100.0 * double(misp) / double(pred_hits)) : 0.0;
+    const double wb_pct = s.ld_probed ? (100.0 * double(s.ld_wb_fwd) / double(s.ld_probed)) : 0.0;
+    const uint64_t s3_late = s.s3_late_fail_wrong + s.s3_late_fail_miss + s.s3_late_fail_dtlb + s.s3_late_fail_wbfwd;
+    std::printf("[L1D-UTAG] bits=%d probed=%llu pa_hit=%llu pa_miss=%llu wb_fwd=%llu (%.4f%%) fr_fwd=%llu | "
+                "ok=%llu (%.4f%%) misp=%llu (%.4f%%: wrong=%llu miss_hit=%llu) byp_hit=%llu | "
+                "s3_late=%llu (wrong=%llu miss=%llu dtlb=%llu wb=%llu) | rep_wr=%llu rep_stale=%llu\n",
+                DCACHE_UTAG_BITS,
+                (unsigned long long)s.ld_probed, (unsigned long long)s.ld_pa_hit,
+                (unsigned long long)s.ld_pa_miss, (unsigned long long)s.ld_wb_fwd, wb_pct,
+                (unsigned long long)s.ld_fr_fwd,
+                (unsigned long long)s.utag_ok, acc, (unsigned long long)misp, misp_pct,
+                (unsigned long long)s.utag_wrong_way, (unsigned long long)s.utag_miss_pa_hit,
+                (unsigned long long)s.utag_bypass_hit,
+                (unsigned long long)s3_late, (unsigned long long)s.s3_late_fail_wrong,
+                (unsigned long long)s.s3_late_fail_miss, (unsigned long long)s.s3_late_fail_dtlb,
+                (unsigned long long)s.s3_late_fail_wbfwd,
+                (unsigned long long)s.rep_writes, (unsigned long long)s.rep_stale_drop);
 }
 
 void RealDcache::stage1() {
@@ -159,6 +204,26 @@ void RealDcache::stage1() {
         syn_blocks_banks ||
         (hw_swb ? (in.mshr2dcache->fill_req.valid || q.s1s2.fill_write.valid)
                 : fillout_needs_snapshot);
+
+    // Scheme A: 1-entry pure-FF 1RW u_utag_sram repair arbitration (zero extra ports; mutually exclusive with fill/syn/loads)
+    const bool utag_rep_stale =
+        q.utag_rep.valid &&
+        ((fill_write_.valid && fill_write_.set_idx == q.utag_rep.set_idx) ||
+         (syn_inval_.valid && syn_inval_.set_idx == q.utag_rep.set_idx));
+    utag_rep_fire_ = q.utag_rep.valid && !utag_rep_stale && !fill_blocks_banks;
+    if (utag_rep_stale) utag_stats_.rep_stale_drop++;
+    const bool utag_rep_new_conflict =
+        utag_rep_new_.valid &&
+        ((fill_write_.valid && fill_write_.set_idx == utag_rep_new_.set_idx) ||
+         (syn_inval_.valid && syn_inval_.set_idx == utag_rep_new_.set_idx) ||
+         (utag_rep_fire_ && q.utag_rep.set_idx == utag_rep_new_.set_idx));
+    if (q.utag_rep.valid && !utag_rep_fire_ && !utag_rep_stale) {
+        d.utag_rep = q.utag_rep;
+    } else if (utag_rep_new_.valid && !utag_rep_new_conflict) {
+        d.utag_rep = utag_rep_new_;
+    } else {
+        d.utag_rep = {};
+    }
 
     bool bank_valid[DCACHE_BANK_NUM] = {};
     uint32_t bank_line_id[DCACHE_BANK_NUM] = {};
@@ -280,6 +345,8 @@ void RealDcache::stage1() {
             d.s1s2.fill_write.is_prefetch = in.mshr2dcache->fill_req.is_prefetch;
             d.s1s2.fill_write.set_idx = fill_f.set_idx;
             d.s1s2.fill_write.tag = fill_f.tag;
+            d.s1s2.fill_write.utag = in.mshr2dcache->fill_req.utag;
+            d.s1s2.fill_write.utag_valid = in.mshr2dcache->fill_req.utag_valid;
         }
     }
 
@@ -299,6 +366,12 @@ void RealDcache::stage1() {
     for (auto &r : out.dcache2wb->bypass_req) r.valid = false;
     for (auto &r : out.dcache2wb->merge_req) r.valid = false;
     for (auto &r : out.dcache2mshr->find_req) r.valid = false;
+    p3_find_req_d_ = {};
+    p3_bypass_req_d_ = {};
+    for (int i = 0; i < LSU_LDU_COUNT; ++i) {
+        s1_new_retry_unres_[i] = false;
+        br_new_retry_unres_[i] = false;
+    }
     fill_out_.valid = false;
 
     for (int i = 0; i < LSU_LDU_COUNT + DCACHE_STORE_PORTS; i++) {
@@ -323,7 +396,8 @@ void RealDcache::stage1() {
             for (int k = 0; k < n; k++) already |= (ld_order[k] == i);
             if (already) continue;
             const bool lv = in.lsu2dcache->req_ports.load_ports[i].valid;
-            if (!lv && !bank_retry_load_blocked[i] && (q.bank_retry.loads[i].valid || bank_retry_issue_wires.loads[i].valid)) ld_order[n++] = i;
+            const bool new_rty_ok = bank_retry_issue_wires.loads[i].valid;
+            if (!lv && !bank_retry_load_blocked[i] && (q.bank_retry.loads[i].valid || new_rty_ok)) ld_order[n++] = i;
         }
         for (int i = 0; i < LSU_LDU_COUNT; i++) {
             bool in_first = false;
@@ -339,6 +413,8 @@ void RealDcache::stage1() {
         const bool retry_blocked = bank_retry_load_blocked[i];
         const bool use_pending_retry =
             !lsu_req.valid && !retry_blocked && pending_retry.valid;
+        // A1-v2: use_new_retry uses pure-FF va/utag for S1 SRAM (ZERO DTLB into S1!);
+        // for !pa_known bank-conflict retries, dtlb_s2 resolves valid/addr at C2->C3 FF D-pin in seq().
         const bool use_new_retry =
             !lsu_req.valid && !retry_blocked && !use_pending_retry &&
             new_retry.valid;
@@ -361,8 +437,20 @@ void RealDcache::stage1() {
             lsu_req.valid ? uint64_t(lsu_req.vaddr)
                           : (use_pending_retry ? uint64_t(pending_retry.va)
                                                : uint64_t(new_retry.va));
-        const bool req_tlb_ok =
-            lsu_req.valid ? static_cast<bool>(lsu_req.tlb_ok) : true;
+        const bool req_pa_known =
+            lsu_req.valid ? static_cast<bool>(lsu_req.pa_known)
+                          : (use_pending_retry ? true : static_cast<bool>(new_retry.pa_known));
+        const uint16_t req_utag =
+            lsu_req.valid ? lsu_req.utag
+                          : (use_pending_retry ? pending_retry.utag : new_retry.utag);
+        const bool req_utag_v =
+            lsu_req.valid ? static_cast<bool>(lsu_req.utag_valid)
+                          : (use_pending_retry ? static_cast<bool>(pending_retry.utag_valid)
+                                               : static_cast<bool>(new_retry.utag_valid));
+        const bool req_utag_byp =
+            lsu_req.valid ? static_cast<bool>(lsu_req.utag_bypass)
+                          : (use_pending_retry ? static_cast<bool>(pending_retry.utag_bypass)
+                                               : static_cast<bool>(new_retry.utag_bypass));
         S1S2Reg::LoadSlot &slot = d.s1s2.loads[i];
         slot.pf = false;
         if (use_pending_retry) {
@@ -372,14 +460,20 @@ void RealDcache::stage1() {
             Assert(!d.bank_retry.loads[i].valid &&
                    "DCache load bank retry latch overflow");
             d.bank_retry.loads[i] = new_retry;
+            br_new_retry_unres_[i] = !static_cast<bool>(new_retry.pa_known);
+        }
+        if (use_new_retry && !static_cast<bool>(new_retry.pa_known)) {
+            s1_new_retry_unres_[i] = true;
         }
         if (!req_valid){
             slot.valid = false;
             slot.replayed = false;
             slot.bank_conflict = false;
             slot.perf_replay = false;
-            slot.tlb_ok = true;
-            out.dcache2wb->bypass_req[i].valid = false;
+            slot.pa_known = true;
+            slot.utag = 0;
+            slot.utag_valid = false;
+            slot.utag_bypass = false;
         }
         else{
             // VIPT S1 indexing uses ONLY VA[13:3] (vset=VA[13:6], wbank=VA[5:3]); zero DTLB dependency!
@@ -388,13 +482,16 @@ void RealDcache::stage1() {
             f_va.set_idx = static_cast<uint32_t>((req_va >> DCACHE_OFFSET_BITS) & (DCACHE_SETS_NUM - 1));
             f_va.word_off = static_cast<uint32_t>((req_va >> 2) & (DCACHE_WORD_NUM - 1));
             f_va.bank = (f_va.word_off >> 1) & 0x7u;
-            const bool bank_granted = try_grant_bank(f_va, static_cast<uint32_t>(req_va >> DCACHE_OFFSET_BITS));
+            const bool bank_granted = !utag_rep_fire_ && try_grant_bank(f_va, static_cast<uint32_t>(req_va >> DCACHE_OFFSET_BITS));
             slot.valid    = true;
-            slot.addr     = req_addr;
+            slot.addr     = req_pa_known ? req_addr : 0ULL;
             slot.req_id   = req_id;
             slot.pc       = req_pc;
             slot.va       = req_va;
-            slot.tlb_ok   = req_tlb_ok;
+            slot.pa_known = req_pa_known;
+            slot.utag     = req_utag;
+            slot.utag_valid = req_utag_v;
+            slot.utag_bypass = req_utag_byp;
             slot.replayed  = !bank_granted;
             slot.bank_conflict = !bank_granted;
             slot.perf_replay = use_hidden_retry ? true : lsu_req.replay;
@@ -405,11 +502,12 @@ void RealDcache::stage1() {
             line_read_req_[i].valid = true;
             line_read_req_[i].set_idx = f_va.set_idx;
             line_read_req_[i].word_off = f_va.word_off;
-            if (req_tlb_ok) {
+            // Only Cycle-2 P3 ICache/PTW coherent probe uses S1->S2 WB/MSHR lookup (ALWAYS pa_known==1!).
+            // All LSU demand loads & PF probes look up WB/MSHR in Cycle 3 from pure-FF s2s3_q (ZERO DTLB!).
+            if (in.lsu2dcache->icache_req == i) {
                 const AddrFields f_pa = decode_vipt(req_addr, req_vcolor);
-                out.dcache2wb->bypass_req[i].valid = true;
-                out.dcache2wb->bypass_req[i].addr = req_addr;
-                out.dcache2mshr->find_req[i] = MSHRFindReq{.valid = true, .is_prefetch = false, .set_idx = f_pa.set_idx, .tag = f_pa.tag, .vcolor = req_vcolor};
+                p3_bypass_req_d_ = BypassReq{.valid = true, .pa_known = true, .addr = req_addr};
+                p3_find_req_d_ = MSHRFindReq{.valid = true, .is_prefetch = false, .pa_known = true, .set_idx = f_pa.set_idx, .tag = f_pa.tag, .vcolor = req_vcolor, .utag = 0, .utag_valid = false};
             }
         }        
     }
@@ -457,6 +555,13 @@ void RealDcache::stage1() {
             lsu_req.valid ? static_cast<uint8_t>(lsu_req.wmask)
                           : (use_pending_retry ? static_cast<uint8_t>(pending_retry.wmask)
                                                : static_cast<uint8_t>(new_retry.wmask));
+        const uint16_t req_st_utag =
+            lsu_req.valid ? lsu_req.utag
+                          : (use_pending_retry ? pending_retry.utag : new_retry.utag);
+        const bool req_st_utag_v =
+            lsu_req.valid ? static_cast<bool>(lsu_req.utag_valid)
+                          : (use_pending_retry ? static_cast<bool>(pending_retry.utag_valid)
+                                               : static_cast<bool>(new_retry.utag_valid));
         const uint64_t req_dbg_bmask =
             lsu_req.valid ? lsu_req.dbg_bmask
                           : (use_pending_retry ? pending_retry.dbg_bmask : new_retry.dbg_bmask);
@@ -482,6 +587,8 @@ void RealDcache::stage1() {
             slot.perf_replay = false;
             slot.vcolor = 0;
             slot.wmask = 0;
+            slot.utag = 0;
+            slot.utag_valid = false;
             slot.dbg_bmask = 0;
             out.dcache2wb->merge_req[i].valid = false;
         }
@@ -494,6 +601,8 @@ void RealDcache::stage1() {
             slot.req_id   = req_id;
             slot.vcolor   = req_vcolor;
             slot.wmask    = req_wmask;
+            slot.utag     = req_st_utag;
+            slot.utag_valid = req_st_utag_v;
             slot.dbg_bmask = req_dbg_bmask;
             if (g_vipt_dc.enabled && req_dbg_bmask && req_dbg_data)
                 std::memcpy(s1s2_store_dbg_nxt_[i], req_dbg_data, 64);
@@ -510,12 +619,12 @@ void RealDcache::stage1() {
             out.dcache2wb->merge_req[i].valid = true;
             out.dcache2wb->merge_req[i].addr = req_addr;
 
-            out.dcache2mshr->find_req[idx] = MSHRFindReq{.valid = true, .is_prefetch = false, .set_idx = f.set_idx, .tag = f.tag, .vcolor = req_vcolor};
+            out.dcache2mshr->find_req[idx] = MSHRFindReq{.valid = true, .is_prefetch = false, .pa_known = true, .set_idx = f.set_idx, .tag = f.tag, .vcolor = req_vcolor, .utag = req_st_utag, .utag_valid = req_st_utag_v};
         }
     }
 
     // Prefetch tag probe: lowest priority, rides an idle load port (it competes for the bank like any load).
-    if (pf.enabled() && in.lsu2dcache != nullptr && pf.head_valid()) {
+    if (pf.enabled() && in.lsu2dcache != nullptr && pf.head_valid() && !utag_rep_fire_) {
         for (int i = 0; i < LSU_LDU_COUNT; i++) {
             S1S2Reg::LoadSlot &slot = d.s1s2.loads[i];
             if (slot.valid) continue;                      // port busy with a demand request or a retry
@@ -528,7 +637,10 @@ void RealDcache::stage1() {
             slot.pf_llc = pf.head_llc_only();
             slot.addr = pf_addr;
             slot.va = (static_cast<uint64_t>(pf_vcolor) << 12) | (pf_addr & 0xFFFu);
-            slot.tlb_ok = true;
+            slot.pa_known = true;
+            slot.utag = pf.head_utag();
+            slot.utag_valid = pf.head_utag_valid();
+            slot.utag_bypass = false;
             slot.req_id = 1u << 31;                        // not an LSU request
             slot.replayed = false;
             slot.bank_conflict = false;
@@ -536,9 +648,6 @@ void RealDcache::stage1() {
             line_read_req_[i].valid = true;
             line_read_req_[i].set_idx = f.set_idx;
             line_read_req_[i].word_off = f.word_off;
-            out.dcache2wb->bypass_req[i].valid = true;     // a line still in the write buffer must not be re-read
-            out.dcache2wb->bypass_req[i].addr = pf_addr;
-            out.dcache2mshr->find_req[i] = MSHRFindReq{.valid = true, .is_prefetch = true, .set_idx = f.set_idx, .tag = f.tag, .vcolor = pf_vcolor};
             pf.head_taken = true;
             break;
         }
@@ -752,6 +861,8 @@ void RealDcache::stage2() {
 
     for (auto &r : resp_raw_.resp_ports.load_resps) r = {};
     for (auto &r : resp_raw_.resp_ports.store_resps) r = {};
+    for (auto &r : resp_raw_.s3_resps) r = {};
+    for (int i = 0; i < LSU_LDU_COUNT; i++) s2s3_d_[i] = {};
     for (auto &r : out.dcache2mshr->mshr_req) r.valid = false;
     out.dcache2wb->dirty_info.valid = false;
     out.dcache2mshr->fill_resp = {};
@@ -773,6 +884,9 @@ void RealDcache::stage2() {
     fill_write_.valid = false;
     fill_victim_ = 0;
     fill_way_tgt_ = 0;
+    utag_rep_new_ = {};
+    for (int i = 0; i < LSU_LDU_COUNT; i++) wb_fwd_d_[i] = {};
+    if (in.dtlb_s2) pf.cur_asid = in.dtlb_s2->eff_asid;
     for(int i=0;i<LSU_LDU_COUNT + DCACHE_STORE_PORTS;i++){
         lru_updates_[i].valid = false;
         pending_writes_[i].valid = false;
@@ -812,6 +926,8 @@ void RealDcache::stage2() {
                 fill_write_.set_idx = q.s1s2.fill_write.set_idx;
                 fill_write_.tag = q.s1s2.fill_write.tag;
                 fill_write_.way_idx = select_way;
+                fill_write_.utag = q.s1s2.fill_write.utag;
+                fill_write_.utag_valid = q.s1s2.fill_write.utag_valid;
                 pf.fill_in = PfFill{true, get_addr(q.s1s2.fill_write.set_idx, q.s1s2.fill_write.tag, 0), q.s1s2.fill_write.is_prefetch};
                 out.dcache2mshr->fill_resp.done = true; // Mark the MSHR fill as done to unblock the waiting load/store, even though the line is not yet filled into the cache. This allows the writeback to be issued in parallel with the fill, improving performance when the evicted line is dirty.
                 out.dcache2mshr->fill_resp.id = q.s1s2.fill_write.id;
@@ -834,6 +950,8 @@ void RealDcache::stage2() {
             fill_write_.set_idx = q.s1s2.fill_write.set_idx;
             fill_write_.tag = q.s1s2.fill_write.tag;
             fill_write_.way_idx = select_way;
+            fill_write_.utag = q.s1s2.fill_write.utag;
+            fill_write_.utag_valid = q.s1s2.fill_write.utag_valid;
             pf.fill_in = PfFill{true, get_addr(q.s1s2.fill_write.set_idx, q.s1s2.fill_write.tag, 0), q.s1s2.fill_write.is_prefetch};
             out.dcache2mshr->fill_resp.done = true; // Mark the MSHR fill as done to unblock the waiting load/store, even though the line is not yet filled into the cache. This allows the fill to complete and the line to be allocated in cache without waiting for an unnecessary writeback to drain when the evicted line is clean.
             out.dcache2mshr->fill_resp.id = q.s1s2.fill_write.id;
@@ -989,128 +1107,8 @@ void RealDcache::stage2() {
     out.dcache2mshr->fill_resp.wb_has_mask = wb_mask;
 
     int mshr_free_entries = in.mshr2dcache->free;
-    int pf_slot = -1;
-    // ── Load ports ────────────────────────────────────────────────────────────
-    for (int i = 0; i < LSU_LDU_COUNT; i++) {
-        const S1S2Reg::LoadSlot &slot = q.s1s2.loads[i];
-        LoadResp &resp = resp_raw_.resp_ports.load_resps[i];
-        DcacheLineReadResp &line_resp = line_read_resp_[i];
-        resp.valid = false; 
-        if (!slot.valid) continue;
-        if (slot.pf) { pf_slot = i; continue; }            // handled after the demand requests
-        if (!slot.tlb_ok) {
-            // Speculative VIPT S1 read whose DTLB missed/faulted/hit MMIO: silently cancel in S2
-            g_vipt_stats.tlb_cancel_loads++;
-            continue;
-        }
-        const uint8_t ld_vcolor = static_cast<uint8_t>((slot.va >> 12) & 3u);
-        AddrFields f          = decode_vipt(slot.addr, ld_vcolor);
-        uint32_t tag_expected = f.tag;
 
-        if(slot.replayed){
-            if (slot.bank_conflict && dcache_req_id_is_lsu(slot.req_id) &&
-                !q.bank_retry.loads[i].valid) {
-                bank_retry_issue_wires.loads[i].valid = true;
-                bank_retry_issue_wires.loads[i].addr = slot.addr;
-                bank_retry_issue_wires.loads[i].req_id = slot.req_id;
-                bank_retry_issue_wires.loads[i].pc = slot.pc;
-                bank_retry_issue_wires.loads[i].va = slot.va;
-
-                continue;
-            }
-            resp.valid  = true;
-            resp.retry = true;
-            resp.bank_conflict = slot.bank_conflict;
-            resp.replay = ReplayType::CONFLICT; // This load has been replayed due to MSHR full or conflict, so replay again to give chance for the MSHR state to be updated and avoid starvation when there are multiple back-to-back misses.
-            resp.req_id = slot.req_id;
-
-            continue;
-        }
-        int hit_way = -1;
-        for (int w = 0; w < DCACHE_WAYS_NUM; w++) {
-            if (line_resp.valid[w] && line_resp.tag[w] == tag_expected) {
-                hit_way = w;
-                break;
-            }
-        }
-
-        
-        // Suppress WB bypass when the line is also active in MSHR (dirty synonym draining via WB while MSHR holds newer merged stores)
-        const bool ld_wb_byp = in.wb2dcache->bypass_resp[i].valid && !in.mshr2dcache->find_resp[i].valid;
-        if (ld_wb_byp) {
-            g_vipt_dc.on_load_wb_bypass(slot.addr);
-            resp.valid = true;
-            resp.req_id = slot.req_id;
-            resp.retry = false;
-            resp.replay = ReplayType::HIT;
-        }else if (hit_way >= 0 ) {
-            g_vipt_dc.on_load_l1_hit(slot.addr, f.set_idx, static_cast<uint8_t>(hit_way));
-            if (!slot.perf_replay && dcache_req_id_is_lsu(slot.req_id)) {
-                dc_ld_hit_d_++;
-                g_pf_stats.demand_hit++;
-                if (arrays.pf_array[f.set_idx][hit_way]) {        // first use of a prefetched line
-                    arrays.pf_array[f.set_idx][hit_way] = false;
-                    g_pf_stats.useful++;
-                    pf.acc[i] = PfAccess{true, slot.addr, false, true, slot.pc, slot.va};
-                }
-            }
-            // ── Cache Hit ────────────────────────────────────────────────────
-            resp.valid  = true;
-            resp.replay = ReplayType::HIT;
-            resp.req_id = slot.req_id;
-            resp.retry = false;
-            lru_updates_[i].valid = true;
-            lru_updates_[i].set_idx = f.set_idx;
-            lru_updates_[i].way = hit_way;
-        }
-        else {
-            if(q.s1s2.icache_req==i){
-                // ICache coherent probes are lookup-only: retry while the line is in flight in MSHR or fill pipeline
-                // so SMC stores merged into MSHR are never bypassed as misses; otherwise report miss without MSHR alloc.
-                const bool fill_same =
-                    (q.s1s2.fill_write.valid &&
-                     cache_line_match(get_addr(q.s1s2.fill_write.set_idx, q.s1s2.fill_write.tag, 0), slot.addr)) ||
-                    (in.mshr2dcache->fill_req.valid && cache_line_match(slot.addr, in.mshr2dcache->fill_req.addr));
-                resp.valid = true;
-                resp.retry = in.mshr2dcache->find_resp[i].valid || fill_same;
-                resp.replay = ReplayType::CONFLICT;
-                resp.req_id = slot.req_id;
-                continue;
-            }
-            if (!slot.perf_replay && dcache_req_id_is_lsu(slot.req_id)) {
-                dc_ld_miss_d_++;
-                g_pf_stats.demand_miss++;
-                pf.acc[i] = PfAccess{true, slot.addr, true, false, slot.pc, slot.va};
-            }
-            if(in.mshr2dcache->find_resp[i].valid){
-                resp.valid = true;
-                resp.replay = ReplayType::MSHR_HIT;
-                resp.req_id = slot.req_id;
-
-            }
-            else {
-                // Miss with no existing MSHR entry: allocate a new MSHR and replay later when it is ready.
-                if(mshr_free_entries == 0){
-                    resp.valid = true;
-                    resp.replay = ReplayType::MSHR_FULL;
-                    resp.req_id = slot.req_id;
-
-                }
-                else { // The only free MSHR entry is being allocated by the other load port in the same cycle, so can't accept this new miss
-                    const bool is_lsu = l1d_perf_is_lsu_req(slot.req_id);
-                    out.dcache2mshr->mshr_req[i] = MSHRReq{.valid = true, .addr = slot.addr, .lsu_origin = is_lsu, .pc_hash = is_lsu ? PmpHw::hash_pc(slot.pc) : uint16_t(0), .vcolor = ld_vcolor};
-
-                    resp.valid = true;
-                    resp.replay = ReplayType::MSHR_HIT;
-                    resp.req_id = slot.req_id;
-                    mshr_free_entries--;
-
-                }
-            }
-        } 
-    }
-
-    // ── Store ports ───────────────────────────────────────────────────────────
+    // ── 1. Store ports FIRST (MSHR priority 0: 100% decoupled from loads -> breaks u_ld->u_st->u_swb!) ──
     for (int i = 0; i < DCACHE_STORE_PORTS; i++) {
         const S1S2Reg::StoreSlot &slot = q.s1s2.stores[i];
         StoreResp &resp = resp_raw_.resp_ports.store_resps[i];
@@ -1121,7 +1119,6 @@ void RealDcache::stage2() {
         AddrFields f          = decode_vipt(slot.addr, static_cast<uint8_t>(slot.vcolor));
         uint32_t tag_expected = f.tag;
 
-
         if(slot.replayed){
             if (slot.bank_conflict && dcache_req_id_is_lsu(slot.req_id) &&
                 !q.bank_retry.stores[i].valid) {
@@ -1130,18 +1127,18 @@ void RealDcache::stage2() {
                 bank_retry_issue_wires.stores[i].req_id = slot.req_id;
                 bank_retry_issue_wires.stores[i].vcolor = slot.vcolor;
                 bank_retry_issue_wires.stores[i].wmask = slot.wmask;
+                bank_retry_issue_wires.stores[i].utag = slot.utag;
+                bank_retry_issue_wires.stores[i].utag_valid = slot.utag_valid;
                 bank_retry_issue_wires.stores[i].dbg_bmask = slot.dbg_bmask;
                 if (g_vipt_dc.enabled && slot.dbg_bmask) std::memcpy(retry_issue_dbg_[i], s1s2_store_dbg_cur_[i], 64);
-
                 continue;
             }
             resp.valid  = true;
             resp.bank_conflict = slot.bank_conflict;
             resp.replay = ReplayType::CONFLICT;
             resp.req_id = slot.req_id;
-
             continue;
-        }        
+        }
         const bool syn_blocks_banks_s2 =
             (q.probe.syn.state == SynState::SYN_EVICT_S2) ||
             ((q.probe.syn.state == SynState::SYN_EVICT_S1) && !q.s1s2.fill_write.valid);
@@ -1161,7 +1158,6 @@ void RealDcache::stage2() {
                 g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
                 g_vipt_dc.on_fill_req_merge(fill_req_already_in_s2 && fill_write_.valid, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
             }
-
             resp.valid  = true;
             resp.replay = ReplayType::HIT;
             resp.req_id = slot.req_id;
@@ -1180,7 +1176,6 @@ void RealDcache::stage2() {
                 resp.valid  = true;
                 resp.replay = ReplayType::CONFLICT;
                 resp.req_id = slot.req_id;
-
             }
             else{
                 resp.valid  = true;
@@ -1216,10 +1211,9 @@ void RealDcache::stage2() {
                 resp.valid = true;
                 resp.replay = ReplayType::CONFLICT;
                 resp.req_id = slot.req_id;
-
             }
             else if(in.mshr2dcache->find_resp[iidx].valid){
-                out.dcache2mshr->mshr_req[iidx] = MSHRReq{.valid = true, .addr = slot.addr, .is_store = true, .lsu_origin = l1d_perf_is_lsu_req(slot.req_id), .vcolor = static_cast<uint8_t>(slot.vcolor)};
+                out.dcache2mshr->mshr_req[iidx] = MSHRReq{.valid = true, .addr = slot.addr, .is_store = true, .lsu_origin = l1d_perf_is_lsu_req(slot.req_id), .vcolor = static_cast<uint8_t>(slot.vcolor), .utag = slot.utag, .utag_valid = static_cast<bool>(slot.utag_valid)};
                 if (g_vipt_dc.enabled) {
                     g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
                     g_vipt_dc.on_mshr_req_store(iidx, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
@@ -1233,15 +1227,13 @@ void RealDcache::stage2() {
                     resp.valid = true;
                     resp.replay = ReplayType::MSHR_FULL;
                     resp.req_id = slot.req_id;
-
                 }
                 else {
-                    out.dcache2mshr->mshr_req[iidx] = MSHRReq{.valid = true, .addr = slot.addr, .is_store = true, .lsu_origin = l1d_perf_is_lsu_req(slot.req_id), .vcolor = static_cast<uint8_t>(slot.vcolor)};
+                    out.dcache2mshr->mshr_req[iidx] = MSHRReq{.valid = true, .addr = slot.addr, .is_store = true, .lsu_origin = l1d_perf_is_lsu_req(slot.req_id), .vcolor = static_cast<uint8_t>(slot.vcolor), .utag = slot.utag, .utag_valid = static_cast<bool>(slot.utag_valid)};
                     if (g_vipt_dc.enabled) {
                         g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
                         g_vipt_dc.on_mshr_req_store(iidx, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
                     }
-
                     resp.valid = true;
                     resp.replay = ReplayType::HIT;
                     resp.req_id = slot.req_id;
@@ -1251,33 +1243,294 @@ void RealDcache::stage2() {
         }
     }
 
-    // ── Prefetch probe (lowest priority: after every demand request has taken its MSHR) ──────────
+    // ── 2. A1-v2 Cycle-3 Track 2 Pure-FF Load PA Verify (`dcache_s3_ld`, ZERO DTLB comb in C2!) ──
+    int pf_slot = -1;
+    for (int i = 0; i < LSU_LDU_COUNT; i++) {
+        const S2S3LoadSlot &s3 = q.s2s3[i];
+        LoadS3Resp &sr = resp_raw_.s3_resps[i];
+        sr = {};
+        if (!s3.valid) continue;
+        if (s3.pf) { pf_slot = i; continue; }
+        if (!s3.dtlb_ok) {
+            g_vipt_stats.tlb_cancel_loads++;
+            if (s3.fast_hit) utag_stats_.s3_late_fail_dtlb++;
+            sr.valid = true;
+            sr.req_id = s3.req_id;
+            sr.verify_fail = true;
+            sr.tlb_cancel = true;
+            continue;
+        }
+        if (s3.replayed) {
+            sr.valid = true;
+            sr.req_id = s3.req_id;
+            sr.verify_fail = true;
+            sr.replay = ReplayType::CONFLICT;
+            continue;
+        }
+        const uint8_t ld_vcolor = static_cast<uint8_t>((s3.va >> 12) & 3u);
+        const AddrFields f = decode_vipt(s3.pa, ld_vcolor);
+        const uint32_t tag_expected = f.tag;
+        int hit_way = -1;
+        for (int w = 0; w < DCACHE_WAYS_NUM; w++) {
+            if (s3.rd_valid[w] && s3.rd_tag[w] == tag_expected) {
+                hit_way = w;
+                break;
+            }
+        }
+        const bool ld_wb_byp = in.wb2dcache->bypass_resp[i].valid && !in.mshr2dcache->find_resp[i].valid;
+        const bool prev_fill_same = q.prev_fill_v && cache_line_match(q.prev_fill_line, s3.pa);
+        const bool fr_word_hit = in.mshr2dcache->fill_req.valid && cache_line_match(s3.pa, in.mshr2dcache->fill_req.addr);
+        utag_stats_.ld_probed++;
+        // Check PA tag hit FIRST (100% C2->C3 eviction-to-WB race-free: C2 data SRAM already read valid line!).
+        if (hit_way >= 0) {
+            const uint8_t pa_hit_oh = static_cast<uint8_t>(1u << hit_way);
+            const bool utag_match = s3.utag_bypass || (s3.utag_valid && (s3.utag_hit_oh == pa_hit_oh));
+            utag_stats_.ld_pa_hit++;
+            if (s3.utag_bypass) {
+                utag_stats_.utag_bypass_hit++;
+            } else if (utag_match) {
+                utag_stats_.utag_ok++;
+            } else if (s3.utag_hit_oh == 0u) {
+                utag_stats_.utag_miss_pa_hit++;
+            } else {
+                utag_stats_.utag_wrong_way++;
+            }
+            if (utag_match && s3.fast_hit) {
+                g_vipt_dc.on_load_l1_hit(s3.pa, f.set_idx, static_cast<uint8_t>(hit_way));
+                if (!s3.perf_replay && dcache_req_id_is_lsu(s3.req_id)) {
+                    dc_ld_hit_d_++;
+                    g_pf_stats.demand_hit++;
+                    if (s3.rd_pf[hit_way] && arrays.pf_array[f.set_idx][hit_way]) {
+                        arrays.pf_array[f.set_idx][hit_way] = false;
+                        g_pf_stats.useful++;
+                        pf.acc[i] = PfAccess{true, s3.pa, false, true, s3.pc, s3.va, pf.cur_asid};
+                    }
+                }
+                sr.valid = true;
+                sr.req_id = s3.req_id;
+                sr.verify_fail = false;
+                sr.replay = ReplayType::HIT;
+                lru_updates_[i].valid = true;
+                lru_updates_[i].set_idx = f.set_idx;
+                lru_updates_[i].way = hit_way;
+            } else {
+                if (s3.fast_hit) utag_stats_.s3_late_fail_wrong++;
+                sr.valid = true;
+                sr.req_id = s3.req_id;
+                sr.verify_fail = true;
+                sr.utag_misp = true;
+                sr.replay = ReplayType::CONFLICT;
+                if (!utag_rep_new_.valid && s3.utag_valid) {
+                    utag_rep_new_ = UtagRepReg{
+                        true,
+                        static_cast<uint16_t>(f.set_idx),
+                        pa_hit_oh,
+                        static_cast<uint8_t>(s3.utag_hit_oh & ~pa_hit_oh),
+                        s3.utag
+                    };
+                }
+            }
+        } else if (ld_wb_byp) {
+            g_vipt_dc.on_load_wb_bypass(s3.pa);
+            utag_stats_.ld_wb_fwd++;
+            if (s3.fast_hit) utag_stats_.s3_late_fail_wbfwd++;
+            sr.valid = true;
+            sr.req_id = s3.req_id;
+            sr.verify_fail = true;
+            sr.wb_fwd = true;
+            wb_fwd_d_[i].valid = true;
+            wb_fwd_d_[i].req_id = s3.req_id;
+        } else if (prev_fill_same) {
+            // Line just filled into L1D at C2->C3 edge: replay so next pass hits L1D cleanly (0 dup MSHR!)
+            if (s3.fast_hit) utag_stats_.s3_late_fail_miss++;
+            sr.valid = true;
+            sr.req_id = s3.req_id;
+            sr.verify_fail = true;
+            sr.replay = ReplayType::CONFLICT;
+        } else if (fr_word_hit) {
+            // Lever 4: Arriving MSHR fill matches C3 miss -> 1-cycle wb_fwd_q sideband (0 ps on Track 1!)
+            utag_stats_.ld_fr_fwd++;
+            if (s3.fast_hit) utag_stats_.s3_late_fail_wbfwd++;
+            sr.valid = true;
+            sr.req_id = s3.req_id;
+            sr.verify_fail = true;
+            sr.wb_fwd = true;
+            wb_fwd_d_[i].valid = true;
+            wb_fwd_d_[i].req_id = s3.req_id;
+        } else {
+            utag_stats_.ld_pa_miss++;
+            if (s3.fast_hit) utag_stats_.s3_late_fail_miss++;
+            if (!s3.perf_replay && dcache_req_id_is_lsu(s3.req_id)) {
+                dc_ld_miss_d_++;
+                g_pf_stats.demand_miss++;
+                pf.acc[i] = PfAccess{true, s3.pa, true, false, s3.pc, s3.va, pf.cur_asid};
+            }
+            sr.valid = true;
+            sr.req_id = s3.req_id;
+            sr.verify_fail = true;
+            if (in.mshr2dcache->find_resp[i].valid) {
+                sr.replay = ReplayType::MSHR_HIT;
+            } else if (mshr_free_entries == 0) {
+                sr.replay = ReplayType::MSHR_FULL;
+            } else {
+                const bool is_lsu = l1d_perf_is_lsu_req(s3.req_id);
+                out.dcache2mshr->mshr_req[i] = MSHRReq{.valid = true, .addr = s3.pa, .lsu_origin = is_lsu, .pc_hash = is_lsu ? PmpHw::hash_pc(s3.pc) : uint16_t(0), .vcolor = ld_vcolor, .utag = s3.utag, .utag_valid = s3.utag_valid};
+                sr.replay = ReplayType::MSHR_HIT;
+                mshr_free_entries--;
+            }
+        }
+    }
+
+    // ── 3. Cycle-3 Prefetch probe (lowest MSHR priority, pure FF s2s3_q) ──
     if (pf_slot >= 0) {
-        const S1S2Reg::LoadSlot &slot = q.s1s2.loads[pf_slot];
-        const uint8_t pf_vc = static_cast<uint8_t>((slot.va >> 12) & 3u);
-        const AddrFields f = decode_vipt(slot.addr, pf_vc);
-        const bool pf_llc_only = slot.pf_llc;
-        const DcacheLineReadResp &line_resp = line_read_resp_[pf_slot];
+        const S2S3LoadSlot &s3 = q.s2s3[pf_slot];
+        const uint8_t pf_vc = static_cast<uint8_t>((s3.va >> 12) & 3u);
+        const AddrFields f = decode_vipt(s3.pa, pf_vc);
+        const bool pf_llc_only = s3.pf_llc;
         int hit_way = -1;
         for (int w = 0; w < DCACHE_WAYS_NUM; w++)
-            if (line_resp.valid[w] && line_resp.tag[w] == f.tag) { hit_way = w; break; }
+            if (s3.rd_valid[w] && s3.rd_tag[w] == f.tag) { hit_way = w; break; }
         const bool fill_same =
+            (q.prev_fill_v && cache_line_match(q.prev_fill_line, s3.pa)) ||
             (q.s1s2.fill_write.valid &&
-             cache_line_match(get_addr(q.s1s2.fill_write.set_idx, q.s1s2.fill_write.tag, 0), slot.addr)) ||
-            (in.mshr2dcache->fill_req.valid && cache_line_match(slot.addr, in.mshr2dcache->fill_req.addr));
-        // EXP-048 diagnostics: the outcome of this cycle's probe (counted once in seq)
+             cache_line_match(get_addr(q.s1s2.fill_write.set_idx, q.s1s2.fill_write.tag, 0), s3.pa)) ||
+            (in.mshr2dcache->fill_req.valid && cache_line_match(s3.pa, in.mshr2dcache->fill_req.addr));
         pf_probe_outcome_ = (in.wb2dcache->bypass_resp[pf_slot].valid || hit_way >= 0 || fill_same) ? 2
                             : in.mshr2dcache->find_resp[pf_slot].valid ? 3 : mshr_free_entries <= PF_MSHR_RESERVE ? 4 : 1;
         if (in.wb2dcache->bypass_resp[pf_slot].valid || hit_way >= 0 || fill_same || in.mshr2dcache->find_resp[pf_slot].valid ||
             mshr_free_entries <= PF_MSHR_RESERVE) {
-            // the line is in the write buffer / the cache / an MSHR, or the MSHRs are reserved for demand misses: the prefetch is dropped
         } else {
-            out.dcache2mshr->mshr_req[pf_slot] = MSHRReq{.valid = true, .addr = slot.addr, .is_prefetch = true, .no_fill = pf_llc_only, .vcolor = pf_vc};
+            out.dcache2mshr->mshr_req[pf_slot] = MSHRReq{.valid = true, .addr = s3.pa, .is_prefetch = true, .no_fill = pf_llc_only, .vcolor = pf_vc, .utag = s3.utag, .utag_valid = s3.utag_valid};
             if (!pf_llc_only) {
                 pf.s2_pf_alloc_v = true;
-                pf.s2_pf_alloc_line = static_cast<uint32_t>((slot.addr >> 6) & pf::wmask(PF_LINE_BITS));
+                pf.s2_pf_alloc_line = static_cast<uint32_t>((s3.pa >> 6) & pf::wmask(PF_LINE_BITS));
             }
             mshr_free_entries--;
+        }
+    }
+
+    // ── 4. Cycle-2 Track 1 Fast utag Hit + P3 Probe + C2->C3 Latch Prep (ZERO DTLB comb!) ──
+    for (int i = 0; i < LSU_LDU_COUNT; i++) {
+        const S1S2Reg::LoadSlot &slot = q.s1s2.loads[i];
+        LoadResp &resp = resp_raw_.resp_ports.load_resps[i];
+        const DcacheLineReadResp &line_resp = line_read_resp_[i];
+        resp = {};
+        if (!slot.valid) continue;
+        const bool is_probe = (q.s1s2.icache_req == i);
+        if (is_probe) {
+            // P3 ICache/PTW coherent probe: ALWAYS pa_known==1 (pure FF slot.addr, ZERO DTLB!)
+            if (slot.replayed) {
+                resp.valid = true;
+                resp.retry = true;
+                resp.bank_conflict = slot.bank_conflict;
+                resp.replay = ReplayType::CONFLICT;
+                resp.req_id = slot.req_id;
+                continue;
+            }
+            const uint8_t p3_vc = static_cast<uint8_t>((slot.va >> 12) & 3u);
+            const AddrFields f = decode_vipt(slot.addr, p3_vc);
+            int hit_way = -1;
+            for (int w = 0; w < DCACHE_WAYS_NUM; w++) {
+                if (line_resp.valid[w] && line_resp.tag[w] == f.tag) { hit_way = w; break; }
+            }
+            const bool p3_wb_byp = in.wb2dcache->p3_bypass_resp.valid && !in.mshr2dcache->p3_find_resp.valid;
+            if (p3_wb_byp) {
+                g_vipt_dc.on_load_wb_bypass(slot.addr);
+                resp.valid = true;
+                resp.req_id = slot.req_id;
+                resp.retry = false;
+                resp.replay = ReplayType::HIT;
+            } else if (hit_way >= 0) {
+                g_vipt_dc.on_load_l1_hit(slot.addr, f.set_idx, static_cast<uint8_t>(hit_way));
+                resp.valid = true;
+                resp.req_id = slot.req_id;
+                resp.retry = false;
+                resp.replay = ReplayType::HIT;
+            } else {
+                const bool fill_same =
+                    (q.s1s2.fill_write.valid &&
+                     cache_line_match(get_addr(q.s1s2.fill_write.set_idx, q.s1s2.fill_write.tag, 0), slot.addr)) ||
+                    (in.mshr2dcache->fill_req.valid && cache_line_match(slot.addr, in.mshr2dcache->fill_req.addr));
+                resp.valid = true;
+                resp.retry = in.mshr2dcache->p3_find_resp.valid || fill_same;
+                resp.replay = ReplayType::CONFLICT;
+                resp.req_id = slot.req_id;
+            }
+            continue;
+        }
+        if (slot.replayed) {
+            // Pure-FF bank-conflict retry issue (ZERO DTLB! dtlb_s2 resolves at C2->C3 FF D-pin in seq()!)
+            if (slot.bank_conflict && dcache_req_id_is_lsu(slot.req_id) && !q.bank_retry.loads[i].valid) {
+                bank_retry_issue_wires.loads[i].valid = true;
+                bank_retry_issue_wires.loads[i].pa_known = slot.pa_known;
+                bank_retry_issue_wires.loads[i].addr = slot.addr;
+                bank_retry_issue_wires.loads[i].req_id = slot.req_id;
+                bank_retry_issue_wires.loads[i].pc = slot.pc;
+                bank_retry_issue_wires.loads[i].va = slot.va;
+                bank_retry_issue_wires.loads[i].utag = slot.utag;
+                bank_retry_issue_wires.loads[i].utag_valid = slot.utag_valid;
+                bank_retry_issue_wires.loads[i].utag_bypass = slot.utag_bypass;
+                continue;
+            }
+            S2S3LoadSlot &ns = s2s3_d_[i];
+            ns.valid = true;
+            ns.replayed = true;
+            ns.bank_conflict = slot.bank_conflict;
+            ns.req_id = slot.req_id;
+            ns.va = slot.va;
+            ns.dtlb_ok = static_cast<bool>(slot.pa_known);
+            ns.pa = slot.addr;
+            continue;
+        }
+        // Track 1 (Fast 3c Data Path — ZERO DTLB, ZERO WB, ZERO MSHR!)
+        uint8_t utag_hit_oh = 0;
+        for (int w = 0; w < DCACHE_WAYS_NUM; w++) {
+            if (line_resp.uvalid[w] && line_resp.utag[w] == slot.utag) {
+                utag_hit_oh |= static_cast<uint8_t>(1u << w);
+            }
+        }
+        Assert((utag_hit_oh & (utag_hit_oh - 1u)) == 0u && "utag_hit_oh must be onehot0!");
+        bool fast_hit = false;
+        if (!slot.pf) {
+            if (slot.utag_bypass) {
+                Assert(slot.pa_known && "utag_bypass load must have registered PA!");
+                const uint32_t tag_ff = static_cast<uint32_t>((uint64_t(slot.addr) >> 12) & PPN_MASK);
+                for (int w = 0; w < DCACHE_WAYS_NUM; w++) {
+                    if (line_resp.valid[w] && line_resp.tag[w] == tag_ff) { fast_hit = true; break; }
+                }
+            } else {
+                fast_hit = static_cast<bool>(slot.utag_valid) && (utag_hit_oh != 0u);
+            }
+            if (fast_hit) {
+                resp.valid = true;
+                resp.replay = ReplayType::HIT;
+                resp.req_id = slot.req_id;
+                resp.retry = false;
+            }
+        }
+        // Prepare Cycle 2 -> Cycle 3 Track 2 register (dtlb_ok/pa latched at C2->C3 posedge in seq()!)
+        S2S3LoadSlot &ns = s2s3_d_[i];
+        ns.valid = true;
+        ns.pf = slot.pf;
+        ns.pf_llc = slot.pf_llc;
+        ns.perf_replay = slot.perf_replay;
+        ns.replayed = false;
+        ns.bank_conflict = false;
+        ns.dtlb_ok = static_cast<bool>(slot.pa_known);
+        ns.pa = slot.addr;
+        ns.fast_hit = fast_hit;
+        ns.utag_valid = slot.utag_valid;
+        ns.utag_bypass = slot.utag_bypass;
+        ns.utag_hit_oh = utag_hit_oh;
+        ns.utag = slot.utag;
+        ns.req_id = slot.req_id;
+        ns.pc = slot.pc;
+        ns.va = slot.va;
+        const uint32_t sidx = static_cast<uint32_t>((uint64_t(slot.va) >> DCACHE_OFFSET_BITS) & (DCACHE_SETS_NUM - 1));
+        for (int w = 0; w < DCACHE_WAYS_NUM; w++) {
+            ns.rd_valid[w] = line_resp.valid[w];
+            ns.rd_tag[w] = line_resp.tag[w];
+            ns.rd_pf[w] = arrays.pf_array[sidx][w];
         }
     }
 
@@ -1298,7 +1551,36 @@ void RealDcache::stage2() {
 // seq — advance all state on the simulated clock edge.
 // ─────────────────────────────────────────────────────────────────────────────
 void RealDcache::seq() {
-    // 1. Advance pipeline register.
+    // 1. Advance pipeline register + apply 1RW utag repair write at clock edge (mutually exclusive with S1/fill/syn).
+    if (utag_rep_fire_) {
+        Assert(!fill_write_.valid && !syn_inval_.valid && "utag_rep_fire violated 1RW exclusion!");
+        arrays.utag_apply_repair(q_.utag_rep.set_idx, q_.utag_rep.way_oh, q_.utag_rep.clr_oh, q_.utag_rep.utag);
+        utag_stats_.rep_writes++;
+    }
+    for (int i = 0; i < LSU_LDU_COUNT; i++) {
+        d.wb_fwd[i] = wb_fwd_d_[i];
+        // A1-v2: Capture C2 DTLB result strictly at C2->C3 FF D-pin (ZERO comb logic after dtlb_s2!)
+        S2S3LoadSlot ns = s2s3_d_[i];
+        if (ns.valid && !ns.dtlb_ok) {
+            ns.dtlb_ok = (in.dtlb_s2 && in.dtlb_s2->tlb_ok[i]);
+            ns.pa = (in.dtlb_s2 ? uint64_t(in.dtlb_s2->paddr[i]) : 0ULL);
+        }
+        d.s2s3[i] = ns;
+        if (s1_new_retry_unres_[i]) {
+            const bool ok = (in.dtlb_s2 && in.dtlb_s2->tlb_ok[i]);
+            d.s1s2.loads[i].valid = static_cast<bool>(d.s1s2.loads[i].valid) && ok;
+            d.s1s2.loads[i].pa_known = true;
+            d.s1s2.loads[i].addr = (in.dtlb_s2 ? uint64_t(in.dtlb_s2->paddr[i]) : 0ULL);
+        }
+        if (br_new_retry_unres_[i]) {
+            const bool ok = (in.dtlb_s2 && in.dtlb_s2->tlb_ok[i]);
+            d.bank_retry.loads[i].valid = static_cast<bool>(d.bank_retry.loads[i].valid) && ok;
+            d.bank_retry.loads[i].pa_known = true;
+            d.bank_retry.loads[i].addr = (in.dtlb_s2 ? uint64_t(in.dtlb_s2->paddr[i]) : 0ULL);
+        }
+    }
+    d.prev_fill_v = fill_write_.valid;
+    d.prev_fill_line = fill_write_.valid ? get_addr(fill_write_.set_idx, fill_write_.tag, 0) : 0ULL;
     swb_.seq_with([&](size_t k, const SwbEntry &, const SwbEntry &nd) {
         if (nd.valid) swb_valid_mask_ |= (1u << k);
         else swb_valid_mask_ &= ~(1u << k);
@@ -1318,10 +1600,28 @@ void RealDcache::seq() {
     }
     pf_probe_outcome_ = 0;
     pf.seq();
-    // 2. the stage-1 requests (find / bypass / merge, line reads, fill read) and the response metadata of this cycle
-    std::memcpy(s1_q_.find_req, out.dcache2mshr->find_req, sizeof(s1_q_.find_req));
-    std::memcpy(s1_q_.bypass_req, out.dcache2wb->bypass_req, sizeof(s1_q_.bypass_req));
-    std::memcpy(s1_q_.merge_req, out.dcache2wb->merge_req, sizeof(s1_q_.merge_req));
+    // 2. Pure-FF lookup registers for next cycle:
+    //    - find_req[0..NLD-1] / bypass_req[0..NLD-1]: from Cycle-3 s2s3_q (ZERO dtlb_s2!)
+    //    - p3_find_req / p3_bypass_req: from Cycle-2 P3 probe (pa_known==1)
+    //    - find_req[NLD..] / merge_req[0..]: from Cycle-2 store ports (pa_known==1)
+    for (int i = 0; i < LSU_LDU_COUNT; ++i) {
+        const S2S3LoadSlot &s3 = q_.s2s3[i];
+        if (s3.valid && s3.dtlb_ok && !s3.replayed) {
+            const uint8_t vc = static_cast<uint8_t>((s3.va >> 12) & 3u);
+            const AddrFields f = decode_vipt(s3.pa, vc);
+            s1_q_.bypass_req[i] = BypassReq{.valid = true, .pa_known = true, .addr = s3.pa};
+            s1_q_.find_req[i] = MSHRFindReq{.valid = true, .is_prefetch = s3.pf, .pa_known = true, .set_idx = f.set_idx, .tag = f.tag, .vcolor = vc, .utag = s3.utag, .utag_valid = s3.utag_valid};
+        } else {
+            s1_q_.bypass_req[i] = {};
+            s1_q_.find_req[i] = {};
+        }
+    }
+    s1_q_.p3_find_req = p3_find_req_d_;
+    s1_q_.p3_bypass_req = p3_bypass_req_d_;
+    for (int i = 0; i < DCACHE_STORE_PORTS; ++i) {
+        s1_q_.find_req[LSU_LDU_COUNT + i] = out.dcache2mshr->find_req[LSU_LDU_COUNT + i];
+        s1_q_.merge_req[i] = out.dcache2wb->merge_req[i];
+    }
     std::memcpy(s1_q_.line_read_req, line_read_req_, sizeof(s1_q_.line_read_req));
     s1_q_.fill_out = fill_out_;
     Assert(!(probe_sram_rd_nxt_[0] && (fill_out_.valid || fill_write_.valid)) &&
@@ -1366,6 +1666,7 @@ void RealDcache::comb_stage2() {
         arrays.valid_array[syn_inval_.set_idx][syn_inval_.way_idx] = false;
         arrays.dirty_array[syn_inval_.set_idx][syn_inval_.way_idx] = false;
         arrays.pf_array[syn_inval_.set_idx][syn_inval_.way_idx] = false;
+        arrays.uvalid_array[syn_inval_.set_idx][syn_inval_.way_idx] = false;
     }
     if (fill_write_.valid) {
 #ifndef NDEBUG
@@ -1394,8 +1695,11 @@ void RealDcache::drive_response() {
     DcacheLsuIO &route = *out.dcache2route;
     route = {};
     fill_store_dirty_ = false;
-    for (int i = 0; i < LSU_LDU_COUNT; i++)
+    for (int i = 0; i < LSU_LDU_COUNT; i++) {
         if (resp_raw_.resp_ports.load_resps[i].valid) route.resp_ports.load_resps[i] = resp_raw_.resp_ports.load_resps[i];
+        if (resp_raw_.s3_resps[i].valid) route.s3_resps[i] = resp_raw_.s3_resps[i];
+        route.wb_fwd[i] = q_.wb_fwd[i];
+    }
     for (int i = 0; i < DCACHE_STORE_PORTS; i++)
         if (resp_raw_.resp_ports.store_resps[i].valid) route.resp_ports.store_resps[i] = resp_raw_.resp_ports.store_resps[i];
     if (resp_raw_.mshr_fill) {
@@ -1403,16 +1707,9 @@ void RealDcache::drive_response() {
         route.mshr_fill_addr = resp_raw_.mshr_fill_addr;
     }
 
+    // Scheme A: load fr_word same-cycle fill bypass removed from 3c fast data path; keep store fill_store_dirty_ only.
     const MSHRFillReq &fill = in.mshr2dcache->fill_req;
     if (fill.valid) {
-        for (int i = 0; i < LSU_LDU_COUNT; i++) {
-            const LoadResp &resp = route.resp_ports.load_resps[i];
-            const RespMeta &meta = resp_meta_cur_[i];
-            if (!resp.valid || !meta.valid || meta.is_store || !replay_waits_for_mshr_fill(resp.replay) ||
-                !cache_line_match(meta.addr, fill.addr))
-                continue;
-            route.resp_ports.load_resps[i].replay = ReplayType::HIT;
-        }
         for (int i = 0; i < DCACHE_STORE_PORTS; i++) {
             const StoreResp &resp = route.resp_ports.store_resps[i];
             const RespMeta &meta = resp_meta_cur_[LSU_LDU_COUNT + i];
@@ -1460,7 +1757,7 @@ void RealDcache::record_metadata() {
     const S1S2Reg &stage1 = d.s1s2;
     for (int i = 0; i < LSU_LDU_COUNT; i++) {
         const auto &load = stage1.loads[i];
-        if (!load.valid || !load.tlb_ok) {
+        if (!load.valid || !load.pa_known) {
             continue;
         }
         resp_meta_nxt_[i].valid = true;

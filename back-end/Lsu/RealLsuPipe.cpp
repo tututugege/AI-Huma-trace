@@ -50,7 +50,6 @@ void RealLsu::seq_pipe() {
   }
 #endif
 
-  const uint64_t old_stq_live = stq_ring_mask(c.stq_head, c.stq_count);
   const uint64_t new_stq_live = stq_ring_mask(n.stq_head, n.stq_count);
   pq_.stq.seq_with([&](size_t i, const PStq &, const PStq &ns) { stq_soa_update_slot(stq_soa_, i, ns); });
 #ifdef LSU_SEQ_POISON
@@ -62,19 +61,6 @@ void RealLsu::seq_pipe() {
   }
 #endif
   stq_soa_refresh_masks(stq_soa_, new_stq_live);
-
-  // Update 256-bit registered STQ word bloom filter from cycle-start live STQ entries + accepted STAs (vaddr[10:3])
-  pnxt.stq_bloom[0] = pnxt.stq_bloom[1] = pnxt.stq_bloom[2] = pnxt.stq_bloom[3] = 0;
-  for (uint64_t m = old_stq_live & stq_soa_.raw_all_va; m; m &= m - 1) {
-    const uint32_t b = stq_soa_.va_bidx[__builtin_ctzll(m)];
-    pnxt.stq_bloom[b >> 6] |= 1ULL << (b & 63u);
-  }
-  for (int k = 0; k < STA; k++) {
-    if (pw.s1[k].v && !pw.s1[k].replay) {
-      const uint32_t b = (uint32_t(pq_.stq.d(pw.s1[k].stq).vaddr) >> 3) & 0xFFu;
-      pnxt.stq_bloom[b >> 6] |= 1ULL << (b & 63u);
-    }
-  }
 
   pq_.wcb.seq_with([&](size_t i, const PWcbE &, const PWcbE &) {
     if (g_vipt_dc.enabled) std::memcpy(wcb_dbg_cur_[i], wcb_dbg_nxt_[i], 64);
@@ -107,18 +93,25 @@ void RealLsu::comb_outputs() {
   lsu2rob();
 }
 
+// Scheme A: pure-FF Cycle-2 DTLB lookup (pl12_q + ps12_q + pf_xq -> dtlb_s2 + tlb_resp_)
+void RealLsu::comb_dtlb() {
+  tlb();
+}
+
 // committed stores, MMIO and DCache responses, load write-back to the EXU
 void RealLsu::comb_writeback() {
   stq_commit();
   mmio_in();
+  tlb_in_ldq();
   dcache2lsu();
   lsu2exe();
+  tlb_in_stq();   // after lsu2exe so STA WB reads pure-FF registered wbp (matches RTL lp_wb)
 }
 
-// AGU / STD results in, address translation, store-to-load forwarding
+// AGU / STD results in, L1 slot selection & spec wakeup, MMIO load issue (ZERO DTLB in Cycle 1!)
 void RealLsu::comb_translate() {
   exe2lsu();
-  tlb();
+  l1_slot_select();
   stlf();
 }
 

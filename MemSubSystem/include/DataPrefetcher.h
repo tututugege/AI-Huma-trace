@@ -21,7 +21,7 @@ constexpr int PF_STRIDE_BITS = 8;   // signed stride in lines
 constexpr int PF_LLC_LINES = 1;     // next-line engine: lines after every load miss that only go to the LLC
 constexpr int PF_MSHR_RESERVE = 0;  // a probe allocates an MSHR whenever one is free
 
-#define PF_REQ_FIELDS(X) X(line, PF_LINE_BITS) X(llc, 1) X(vcolor, 2)
+#define PF_REQ_FIELDS(X) X(line, PF_LINE_BITS) X(llc, 1) X(vcolor, 2) X(utag, DCACHE_UTAG_BITS) X(utag_v, 1)
 PF_ENTRY(PfReqE, PF_REQ_FIELDS)
 #undef PF_REQ_FIELDS
 #define PF_STRIDE_FIELDS(X) X(valid, 1) X(last, PF_LINE_BITS) X(stride, PF_STRIDE_BITS) X(conf, 2)
@@ -41,6 +41,9 @@ class DataPrefetcher {
   uint64_t head_addr() const { return static_cast<uint64_t>(reqq.front().line) << 6; }
   bool head_llc_only() const { return reqq.front().llc; }
   uint8_t head_vcolor() const { return static_cast<uint8_t>(reqq.front().vcolor & 3u); }
+  uint16_t head_utag() const { return static_cast<uint16_t>(reqq.front().utag); }
+  bool head_utag_valid() const { return reqq.front().utag_v != 0; }
+  uint16_t cur_asid = 0;          // pure-FF eff_asid for same-page prefetch utag hash
   bool head_taken = false;        // set by the L1D in stage 1: head sent to tag probe this cycle
   bool enabled() const { return enabled_; }
 
@@ -55,7 +58,7 @@ class DataPrefetcher {
   void seq_berti_hw();
   void seq_berti();
   void berti_train(const PfAccess &a);
-  void push_candidate(uint32_t line, bool llc, uint8_t vcolor = 0);
+  void push_candidate(uint32_t line, bool llc, uint8_t vcolor = 0, uint16_t utag = 0, bool utag_v = false);
   void start_gen(uint32_t base_line, int32_t stride_lines);
   void train(const PfAccess &a);
 
@@ -93,6 +96,8 @@ class DataPrefetcher {
   uint32_t push_r_line_ = 0;
   bool push_r_llc_ = false;
   uint8_t push_r_vcolor_ = 0;
+  uint16_t push_r_utag_ = 0;
+  bool push_r_utag_v_ = false;
   PfXAns xa_q_[8] = {};
   int xa_cnt_ = 0;
   PfXAns xans_r_[4] = {};

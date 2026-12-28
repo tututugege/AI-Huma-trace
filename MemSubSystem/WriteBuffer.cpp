@@ -55,17 +55,27 @@ void WriteBuffer::comb_outputs_dcache() {
         out.wb2dcache->wb_line_addr[idx] = entries_.d(idx).addr;
     }
 
-    // reg<1> bypassvalid[LSU_LDU_COUNT];
+    // C3 pure-FF load WB bypass lookup (ZERO dtlb_s2!)
     for(int i=0;i<LSU_LDU_COUNT;i++){
         bool bypassvalid = false;
-        if(in.s1_q->bypass_req[i].valid){
-            int wb_idx = find_wb_entry(entries_.d_data(), d.head, d.count,
-                                       in.s1_q->bypass_req[i].addr);
+        const BypassReq &br = in.s1_q->bypass_req[i];
+        if(br.valid){
+            int wb_idx = find_wb_entry(entries_.d_data(), d.head, d.count, uint64_t(br.addr));
             if(valid_wb_entry_index(wb_idx)){
                 bypassvalid = true;
             }
         }
         out.wb2dcache->bypass_resp[i].valid = bypassvalid;
+    }
+    // C2 pure-FF P3 ICache/PTW coherent probe WB bypass lookup
+    {
+        bool p3_byp = false;
+        const BypassReq &p3 = in.s1_q->p3_bypass_req;
+        if (p3.valid) {
+            int wb_idx = find_wb_entry(entries_.d_data(), d.head, d.count, uint64_t(p3.addr));
+            if (valid_wb_entry_index(wb_idx)) p3_byp = true;
+        }
+        out.wb2dcache->p3_bypass_resp.valid = p3_byp;
     }
 
     // reg<1> mergevalid[LSU_STA_COUNT];

@@ -141,6 +141,10 @@ void MemRouteBlock::comb_response() {
     if (resp.valid && dcache_req_id_is_route(resp.req_id)) {
       resp.valid = false;
     }
+    auto &s3r = out.lsu_resp->s3_resps[i];
+    if (s3r.valid && dcache_req_id_is_route(s3r.req_id)) {
+      s3r.valid = false;
+    }
   }
 
   if (q.issued_tags.owner != Owner::NONE && in.dcache_resp->resp_ports.load_resps[LSU_LDU_COUNT - 1].valid && in.dcache_resp->resp_ports.load_resps[LSU_LDU_COUNT - 1].req_id == q.issued_tags.req_id) {
@@ -365,7 +369,10 @@ void MemRouteBlock::comb_request() {
     const uint8_t cur_color = static_cast<uint8_t>((req_c0_ + req_step_) & 3u);
     out.dcache_req->req_ports.load_ports[LSU_LDU_COUNT - 1].vaddr =
         (static_cast<uint64_t>(cur_color) << 12) | (ptw_addr & 0xFFFu);
-    out.dcache_req->req_ports.load_ports[LSU_LDU_COUNT - 1].tlb_ok = true;
+    out.dcache_req->req_ports.load_ports[LSU_LDU_COUNT - 1].pa_known = true;
+    out.dcache_req->req_ports.load_ports[LSU_LDU_COUNT - 1].utag = 0;
+    out.dcache_req->req_ports.load_ports[LSU_LDU_COUNT - 1].utag_valid = false;
+    out.dcache_req->req_ports.load_ports[LSU_LDU_COUNT - 1].utag_bypass = true;
     out.dcache_req->req_ports.load_ports[LSU_LDU_COUNT - 1].req_id = req_id_used_;
     out.dcache_req->req_ports.load_ports[LSU_LDU_COUNT - 1].replay = false;
     // Under PTW_L2=1, PTW uses the same lookup-only L1D probe as ICache (zero L1D MSHR allocation / pollution)

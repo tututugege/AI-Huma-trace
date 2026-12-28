@@ -38,8 +38,11 @@ void RealLsu::cal() {
     }
   }
   for (int k = 0; k < LD; k++) pnxt.l12[k] = {};  // L1/L2a/L2b/L3 registers are rewritten every cycle
+  for (int k = 0; k < STA; k++) pnxt.s12[k] = {};
   for (int k = 0; k < LD; k++) pnxt.l2b[k] = {};
   for (int k = 0; k < LD; k++) pnxt.l3[k] = {};
+  for (int k = 0; k < LD; k++) pnxt.s3_pend[k] = {};
+  pnxt.wcb_drain_prev = {};
   for (int k = 0; k < LD; k++) pnxt.cn[k] = {};
   for (int k = 0; k < STA; k++) pnxt.sta_chk[k] = {};
   for (int k = 0; k < STA; k++) pnxt.vio_s1[k] = {};

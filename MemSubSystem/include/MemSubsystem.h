@@ -41,6 +41,7 @@ public:
 
   // External ports — LSU <-> DCache (RealDcache multi-port interface)
   LsuDcacheIO  *lsu2dcache  = nullptr;  // LSU → DCache requests
+  const LsuDtlbS2IO *dtlb_s2 = nullptr; // Scheme A: Cycle-2 DTLB sideband
   DcacheLsuIO  *dcache2lsu  = nullptr;  // DCache → LSU responses
 
   // AXI interfaces exposed for the memory interconnect to drive/read each cycle.

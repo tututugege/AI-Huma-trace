@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include "IO.h"
+#include "PfStats.h"
 #include "config.h"
 
 
@@ -16,9 +17,12 @@ constexpr int DCACHE_PLRU_TREE_BITS =
 struct MSHRFindReq{
     wire<1> valid;
     wire<1> is_prefetch; // the lookup comes from a prefetch probe (it must not promote an in-flight prefetch)
+    wire<1> pa_known = true; // Scheme A: 0 = resolve PA & valid from dtlb_s2[i] in Cycle 2
     wire<DCACHE_SET_BITS> set_idx;
     wire<DCACHE_TAG_BITS> tag;
     wire<2> vcolor = 0;
+    uint16_t utag = 0;
+    bool utag_valid = false;
 };
 struct MSHRFindResp{
     wire<1> valid;
@@ -34,6 +38,8 @@ struct MSHRReq{
     wire<1> no_fill = 0;     // prefetch into the LLC only: the response is dropped, the line is not filled into the L1D
     uint16_t pc_hash = 0; // EXP-058: 12-bit load PC hash -> AXI ARUSER -> LLC Bingo
     uint8_t vcolor = 0;   // VIPT target virtual color VA[13:12]
+    uint16_t utag = 0;    // Scheme A: 10-bit ASID-mixed micro-tag
+    bool utag_valid = false;
     bool dirty_evict_seen = false; // Latch if normal dirty eviction matched PA while in 1-cycle pipe_req
 };
 
@@ -46,6 +52,8 @@ struct MSHRFillReq{
     wire<DCACHE_WAY_BITS> way_idx;
     wire<PA_BITS> addr;
     uint8_t vcolor = 0;   // VIPT fill set = {vcolor, addr[11:6]}
+    uint16_t utag = 0;    // Scheme A: 10-bit ASID-mixed micro-tag
+    bool utag_valid = false;
 };
 struct MSHRFillResp{
     wire<1> done;
@@ -67,7 +75,8 @@ struct MSHRProbeReq {
 };
 struct MSHRDcacheIO {
     MSHRFillReq fill_req;
-    MSHRFindResp find_resp[LSU_LDU_COUNT + DCACHE_STORE_PORTS]; // one MSHRResp per load/store slot, for miss allocation and hit check
+    MSHRFindResp find_resp[LSU_LDU_COUNT + DCACHE_STORE_PORTS]; // [0..NLD-1]: C3 s2s3_q loads; [NLD..]: C2 stores
+    MSHRFindResp p3_find_resp;                                  // C2 pure-FF P3 ICache/PTW probe
     wire<DCACHE_MSHR_COUNT_BITS> free;
     wire<1> release_event; // an LLC-only prefetch entry was released this cycle (wakes loads waiting for a free MSHR)
     MSHRProbeReq probe_req;
@@ -92,6 +101,7 @@ struct DcacheMSHRIO {
 
 struct BypassReq {
     wire<1> valid;
+    wire<1> pa_known = true; // Scheme A: 0 = resolve PA & valid from dtlb_s2[i] in Cycle 2
     wire<PA_BITS> addr;
 };
 
@@ -128,7 +138,8 @@ struct DcacheWBIO{
 struct WBDcacheIO{
     wire<DCACHE_WB_COUNT_BITS> free;
 
-    BypassResp bypass_resp[LSU_LDU_COUNT];
+    BypassResp bypass_resp[LSU_LDU_COUNT]; // C3 pure-FF s2s3_q loads
+    BypassResp p3_bypass_resp;             // C2 pure-FF P3 ICache/PTW probe
     MergeResp merge_resp[DCACHE_STORE_PORTS];
     uint8_t wb_valid_mask = 0;
     uint64_t wb_line_addr[DCACHE_WB_ENTRIES] = {};
@@ -154,6 +165,8 @@ struct FillWrite {
     wire<DCACHE_SET_BITS> set_idx  = 0;
     wire<DCACHE_TAG_BITS> tag      = 0;
     wire<DCACHE_WAY_BITS> way_idx  = 0;
+    uint16_t    utag     = 0;
+    bool        utag_valid = false;
 };
 
 struct LruUpdate {
@@ -173,6 +186,8 @@ struct DcacheLineReadResp {
     wire<1> valid[DCACHE_WAYS_NUM];
     wire<DCACHE_TAG_BITS> tag[DCACHE_WAYS_NUM];
     wire<1> dirty[DCACHE_WAYS_NUM];
+    wire<1> uvalid[DCACHE_WAYS_NUM];
+    uint16_t utag[DCACHE_WAYS_NUM];
 };
 struct FillIn {
     wire<1> valid_snap[DCACHE_WAYS_NUM];
@@ -186,11 +201,15 @@ struct FillOut {
     wire<DCACHE_SET_BITS> set_idx;
 };
 
-// The stage-1 -> stage-2 register of the DCache: what stage 1 requested in the last cycle, used at the start of this
-// cycle by the MSHR / write-buffer lookups (comb_outputs_dcache) and the tag / fill array reads (Dcache_Read).
+// A1-v2: Pure-FF lookup registers exported to MSHR / WriteBuffer (ZERO dtlb_s2 combinational path!):
+//   - s3_find_req[0..NLD-1], s3_bypass_req[0..NLD-1]: Cycle-3 pure-FF PA from s2s3_q (all non-probe loads & PF)
+//   - p3_find_req, p3_bypass_req: Cycle-2 pure-FF PA from s1_q (P3 ICache/PTW coherent probe, pa_known==1)
+//   - find_req[NLD..NLD+NST-1], merge_req[0..NST-1]: Cycle-2 pure-FF PA from s1_q (store ports)
 struct DcacheS1Reg {
     MSHRFindReq find_req[LSU_LDU_COUNT + DCACHE_STORE_PORTS];
+    MSHRFindReq p3_find_req;
     BypassReq bypass_req[LSU_LDU_COUNT];
+    BypassReq p3_bypass_req;
     MergeReq merge_req[DCACHE_STORE_PORTS];
     DcacheLineReadReq line_read_req[LSU_LDU_COUNT + DCACHE_STORE_PORTS];
     FillOut fill_out;
@@ -198,6 +217,7 @@ struct DcacheS1Reg {
 
 struct DcacheINIO {
     LsuDcacheIO  *lsu2dcache  = nullptr;  // LSU → DCache requests
+    const LsuDtlbS2IO *dtlb_s2 = nullptr; // Scheme A: Cycle-2 DTLB sideband
     MSHRDcacheIO *mshr2dcache = nullptr;  // MSHR fill/free → DCache
     WBDcacheIO   *wb2dcache   = nullptr;  // WB bypass/merge resp → DCache
 };
@@ -238,8 +258,14 @@ public:
     wire<1> dirty_array[DCACHE_SETS_NUM][DCACHE_WAYS_NUM] = {};
     wire<1> pf_array[DCACHE_SETS_NUM][DCACHE_WAYS_NUM] = {};   // line was brought in by the prefetcher and not used yet
     wire<1> plru_tree_state[DCACHE_SETS_NUM][DCACHE_PLRU_TREE_BITS] = {};
+    // Scheme A: 10-bit ASID-mixed linear-address micro-tag (utag) array (256 sets x 4 ways x 11b {uvalid, utag[9:0]})
+    uint16_t utag_array[DCACHE_SETS_NUM][DCACHE_WAYS_NUM] = {};
+    wire<1> uvalid_array[DCACHE_SETS_NUM][DCACHE_WAYS_NUM] = {};
 
     void init();
+    void utag_install_unique(uint32_t set_idx, uint32_t way, uint16_t utag, bool valid);
+    void utag_apply_repair(uint32_t set_idx, uint8_t way_oh, uint8_t clr_oh, uint16_t utag);
+    void assert_utag_unique() const;
     void write_dcache_line(uint32_t set_idx, uint32_t way, uint32_t tag);
     void plru_touch_way(uint32_t set_idx, uint32_t way);
     bool warm_access(uint64_t paddr, bool is_store, uint64_t *wb_line, uint64_t vaddr = 0);   // fast-warmup replay (EXP-011)
