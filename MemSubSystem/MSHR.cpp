@@ -47,10 +47,23 @@ void MSHR::init()
 void MSHR::comb_outputs_dcache()
 {   
     int pipe_resv = 0;
+    int pipe_st_resv = 0;
     for (int p = 0; p < LSU_LDU_COUNT + DCACHE_STORE_PORTS; p++) {
-        if (d.pipe_req[p].valid) pipe_resv++;
+        if (d.pipe_req[p].valid) {
+            pipe_resv++;
+            if (d.pipe_req[p].is_store) pipe_st_resv++;
+        }
     }
     out.mshr2dcache->free = dse_free(g_dse.mshr, (int)d.mshr_count + pipe_resv);
+    {
+        int st_used = pipe_st_resv;
+        for (uint32_t j = 0; j < DCACHE_MSHR_ENTRIES; j++) {
+            const MSHREntry &e = entries_.d(j);
+            if (e.valid && e.merged_store_dirty) st_used++;
+        }
+        out.mshr2dcache->st_pool_free =
+            (DCACHE_MSHR_ST_POOL_ENTRIES > st_used) ? (DCACHE_MSHR_ST_POOL_ENTRIES - st_used) : 0;
+    }
     out.mshr2dcache->release_event = nofill_released;
 
     // Pre-gather live MSHR valid mask and 64B line indices (PA_LINE_BITS <= 32) once for SIMD find_req lookup.
@@ -69,6 +82,7 @@ void MSHR::comb_outputs_dcache()
 
     for(int i=0;i<LSU_LDU_COUNT + DCACHE_STORE_PORTS;i++){
         bool hit = false;
+        bool hit_st_dirty = false;
         if (in.s1_q->find_req[i].valid && (live_vm != 0 || pipe_resv > 0)) {
             const uint64_t find_addr =
                 get_addr(in.s1_q->find_req[i].set_idx,
@@ -81,6 +95,7 @@ void MSHR::comb_outputs_dcache()
                     const int j = __builtin_ctz(hm);
                     const MSHREntry &er = entries_.d(j);
                     hit = true;
+                    hit_st_dirty = static_cast<bool>(er.merged_store_dirty);
                     if (er.is_prefetch && !in.s1_q->find_req[i].is_prefetch) {
                         MSHREntry &e = entries_.w(j);
                         // a demand request (load/store) merges into an in-flight prefetch: it must now fill the L1D,
@@ -101,6 +116,7 @@ void MSHR::comb_outputs_dcache()
                     const AddrFields pf = decode(d.pipe_req[p].addr);
                     if (get_addr(pf.set_idx, pf.tag, 0) == find_addr) {
                         hit = true;
+                        hit_st_dirty = static_cast<bool>(d.pipe_req[p].is_store);
                         if (d.pipe_req[p].is_prefetch && !in.s1_q->find_req[i].is_prefetch) {
                             if (d.pipe_req[p].no_fill) {
                                 d.pipe_req[p].vcolor = static_cast<uint8_t>(in.s1_q->find_req[i].vcolor);
@@ -116,6 +132,7 @@ void MSHR::comb_outputs_dcache()
         }
         out.mshr2dcache->find_resp[i].valid = hit;
         out.mshr2dcache->find_resp[i].hit = hit;
+        out.mshr2dcache->find_resp[i].st_dirty = hit_st_dirty;
     }
 
     bool pipe_match_hold = false;

@@ -23,6 +23,7 @@ struct MSHRFindReq{
 struct MSHRFindResp{
     wire<1> valid;
     wire<1> hit;
+    bool st_dirty = false;
 };
 
 struct MSHRReq{
@@ -69,6 +70,7 @@ struct MSHRDcacheIO {
     MSHRFillReq fill_req;
     MSHRFindResp find_resp[LSU_LDU_COUNT + DCACHE_STORE_PORTS]; // one MSHRResp per load/store slot, for miss allocation and hit check
     wire<DCACHE_MSHR_COUNT_BITS> free;
+    int st_pool_free = DCACHE_MSHR_ST_POOL_ENTRIES;
     wire<1> release_event; // an LLC-only prefetch entry was released this cycle (wakes loads waiting for a free MSHR)
     MSHRProbeReq probe_req;
     uint32_t mshr_valid_mask = 0;
