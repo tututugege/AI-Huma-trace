@@ -130,9 +130,9 @@ void Dispatch::wake(int i) {
   bool b1 = us.src1_en ? (q.busy_table[us.src1_preg] || is_cn(us.src1_preg)) : false;
   bool b2 = us.src2_en ? (q.busy_table[us.src2_preg] || is_cn(us.src2_preg)) : false;
   bool b3 = us.src3_en ? (q.busy_table[us.src3_preg] || is_cn(us.src3_preg)) : false;
-  if (b1 && w.woken(us.src1_preg)) b1 = false;
-  if (b2 && w.woken(us.src2_preg)) b2 = false;
-  if (b3 && w.woken(us.src3_preg)) b3 = false;
+  if (b1 && w.woken_enq(us.src1_preg)) b1 = false;
+  if (b2 && w.woken_enq(us.src2_preg)) b2 = false;
+  if (b3 && w.woken_enq(us.src3_preg)) b3 = false;
   for (int j = 0; j < wake_older_n_; j++) {
     const uint16_t dp = wake_older_pregs_[j];
     if (us.src1_en && us.src1_preg == dp) b1 = true;

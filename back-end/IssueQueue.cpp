@@ -22,6 +22,7 @@ IssueQueue::IssueQueue(const IssueQueueConfig &cfg)
   q_.ld0_count = 0;
   q_.ld1_count = 0;
   q_.sta_count = 0;
+  q4_mod4_en_ = (num_ports_ == 3) && (id_ == IQ_INT || id_ == IQ_INT1 || id_ == IQ_FP);
 }
 
 bool IssueQueue::slot_need_rf_park(int idx) const {
@@ -70,7 +71,7 @@ void IssueQueue::comb_begin() {
 }
 
 void IssueQueue::set_wakeup(const uint32_t *pregs, int n, const uint8_t *spec_masks, const uint8_t *exu_byp) {
-  Assert(n <= WAKE_CH_ALL);
+  Assert(n <= kMaxWakeCh);
   wake_n_ = n;
   if (n <= 0) return;
   std::memcpy(wake_pregs_, pregs, static_cast<size_t>(n) * sizeof(uint32_t));
@@ -235,6 +236,24 @@ void IssueQueue::dec_split_count(int idx, bool grant_free) {
   }
 }
 
+uint8_t IssueQueue::compute_cap3(const Uop &u) const {
+  uint8_t cap = 0;
+  const uint64_t op_bit = 1ULL << static_cast<uint32_t>(u.op);
+  for (int p = 0; p < 3; p++) {
+    const int pp = ports_[p].port_idx;
+    const bool port_has_br = (ports_[p].capability_mask & OP_MASK_BR) != 0;
+    const bool port_no_pc =
+        (pp >= IQ_ALU_PORT_BASE && pp < IQ_ALU_PORT_BASE + ALU_NUM && !port_has_br);
+    if ((ports_[p].capability_mask & op_bit) &&
+        !(port_no_pc && u->src1_is_pc) &&
+        port_uop_allowed(pp, u)) {
+      cap |= static_cast<uint8_t>(1u << p);
+    }
+  }
+  Assert(cap != 0 && "Q4_MOD4 uop has zero legal ports");
+  return cap;
+}
+
 int IssueQueue::enqueue(const IqStoredEntry &inst) {
   if (id_ == IQ_MEM) {
     uint64_t sub_mask = 0;
@@ -290,6 +309,7 @@ int IssueQueue::enqueue(const IqStoredEntry &inst) {
   q_.spec_rr[i] = 0;
   q_.src_byp[i] = inst.src_byp;
   q_.rf_rr[i] = 0;
+  if (q4_mod4_en_) q_.slot_cap[i] = compute_cap3(inst.uop);
   if (inst.spec_t1) spec_t1_mask_ |= bit;
   if (inst.src_byp) src_byp_mask_ |= bit;
   d_vmask_ |= bit;
@@ -603,6 +623,83 @@ void IssueQueue::schedule() {
     if (p1 >= 0) {
       sched_result_[sched_result_n_++] = {p1, ports_[1].port_idx};
       inst_issued_mask_ |= (1ull << p1);
+    }
+    return;
+  }
+
+  if (q4_mod4_en_) {
+    // Q4_MOD4: Stateless 4-group mod-4 interleaved dual-ended parallel 3-port select (IQ_INT, IQ_INT1, IQ_FP).
+    // Groups 32 slots into 4 mod-4 8-bit groups G_k = {4b+k : b=0..7}:
+    //   p0 = lowest k in 0..3 with cand0 in G_k, lowest b in 0..7
+    //   p1 = highest k in 3..0 with cand1 in G_k, highest b in 7..0 (killed if p1 == p0)
+    //   p2 = oldest ready BR (if port_has_br) else first free in {lo(G_0..3), hi(G_0..3)} of cand2 != p0, p1
+    uint64_t cand[3] = {0, 0, 0};
+    for (uint64_t m = ready_bits_; m; m &= m - 1) {
+      const int idx = __builtin_ctzll(m);
+      const uint8_t cap = q_.slot_cap[idx];
+      for (int p = 0; p < 3; p++) {
+        if (!((cap >> p) & 1u)) continue;
+        if (in.presel_ok && !in.presel_ok(in.cb_ctx, q_.entry[idx].uop, ports_[p].port_idx)) continue;
+        cand[p] |= (1ull << idx);
+      }
+    }
+    int p0 = -1, p1 = -1;
+    for (int k = 0; k < 4 && p0 < 0; k++) {
+      uint8_t gm = 0;
+      for (int b = 0; b < 8; b++) if ((cand[0] >> (4 * b + k)) & 1ull) gm |= static_cast<uint8_t>(1u << b);
+      if (gm) p0 = 4 * __builtin_ctz(gm) + k;
+    }
+    for (int k = 3; k >= 0 && p1 < 0; k--) {
+      uint8_t gm = 0;
+      for (int b = 0; b < 8; b++) if ((cand[1] >> (4 * b + k)) & 1ull) gm |= static_cast<uint8_t>(1u << b);
+      if (gm) p1 = 4 * (31 - __builtin_clz(gm)) + k;
+    }
+    if (p1 >= 0 && p1 == p0) p1 = -1;
+
+    int p2 = -1;
+    const bool port_has_br = (ports_[2].capability_mask & OP_MASK_BR) != 0;
+    if (port_has_br) {
+      int best_br = -1;
+      for (uint64_t m = cand[2]; m; m &= m - 1) {
+        const int idx = __builtin_ctzll(m);
+        if (!((1ULL << q_.entry[idx].uop.op) & OP_MASK_BR)) continue;
+        if (best_br < 0) {
+          best_br = idx;
+        } else {
+          const auto &a = q_.entry[idx].uop;
+          const auto &b = q_.entry[best_br].uop;
+          const bool older = (a->rob_flag == b->rob_flag) ? (a->rob_idx < b->rob_idx)
+                                                          : (a->rob_idx > b->rob_idx);
+          if (older) best_br = idx;
+        }
+      }
+      p2 = best_br;
+    }
+    if (p2 < 0 && cand[2]) {
+      int cands[8];
+      for (int k = 0; k < 4; k++) {
+        uint8_t gm = 0;
+        for (int b = 0; b < 8; b++) {
+          if ((cand[2] >> (4 * b + k)) & 1ull) gm |= static_cast<uint8_t>(1u << b);
+        }
+        cands[k]     = gm ? (4 * __builtin_ctz(gm) + k) : -1;
+        cands[4 + k] = gm ? (4 * (31 - __builtin_clz(gm)) + k) : -1;
+      }
+      for (int j = 0; j < 8; j++) {
+        if (cands[j] >= 0 && cands[j] != p0 && cands[j] != p1) {
+          p2 = cands[j];
+          break;
+        }
+      }
+    }
+    const int picks[3] = {p0, p1, p2};
+    for (int p = 0; p < 3; p++) {
+      if (picks[p] >= 0) {
+        Assert(!(inst_issued_mask_ & (1ull << picks[p])) && "Q4_MOD4 port collision");
+        Assert(((q_.slot_cap[picks[p]] >> p) & 1u) && "Q4_MOD4 capability violation");
+        sched_result_[sched_result_n_++] = {picks[p], ports_[p].port_idx};
+        inst_issued_mask_ |= (1ull << picks[p]);
+      }
     }
     return;
   }

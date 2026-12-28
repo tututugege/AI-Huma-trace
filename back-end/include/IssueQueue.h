@@ -118,6 +118,7 @@ private:
     uint8_t spec_rr[MAX_IQ_SIZE] = {};  // non-zero while an issued L1-spec uop awaits cancel verdict in RR
     uint8_t src_byp[MAX_IQ_SIZE] = {};  // bit0: s1_exu, bit1: s2_exu, bit2: s1_lsu, bit3: s2_lsu, bit4: s3_lsu
     uint8_t rf_rr[MAX_IQ_SIZE] = {};    // 0 = none, (phys_port + 1) = parked awaiting RR-stage PRF bank arb verdict
+    uint8_t slot_cap[MAX_IQ_SIZE] = {}; // 3-bit legal local-port capability mask (Q4_MOD4 parallel 3-port IQs)
     int count = 0;
     int ld0_count = 0;
     int ld1_count = 0;
@@ -127,6 +128,9 @@ private:
     uint64_t wake_matrix_src3[TAG_NUM] = {};
   };
   Regs q_;
+
+  // Stateless Q4_MOD4 mod-4 interleaved dual-ended parallel 3-port select (IQ_INT, IQ_INT1, IQ_FP)
+  bool q4_mod4_en_ = false;
 
   // Single-word slot bitmasks (zero heap allocation, O(popcount) iteration)
   uint64_t slot_dirty_ = 0;
@@ -138,9 +142,10 @@ private:
   uint64_t src_byp_mask_ = 0;
   uint64_t rf_rr_mask_ = 0;
 
-  uint32_t wake_pregs_[WAKE_CH_ALL] = {};
-  uint8_t wake_spec_masks_[WAKE_CH_ALL] = {};
-  uint8_t wake_exu_byp_[WAKE_CH_ALL] = {};
+  static constexpr int kMaxWakeCh = WAKE_CH_ALL + ALU_NUM;
+  uint32_t wake_pregs_[kMaxWakeCh] = {};
+  uint8_t wake_spec_masks_[kMaxWakeCh] = {};
+  uint8_t wake_exu_byp_[kMaxWakeCh] = {};
   int wake_n_ = 0;
 
   uint32_t cancel_pregs_[LSU_LOAD_WB_WIDTH + ALU_NUM] = {};
@@ -187,6 +192,7 @@ private:
   void apply_cancel(uint64_t must_restore_mask = 0);
   void wakeup(const uint32_t *pregs, int n);
   void dec_split_count(int idx, bool grant_free);
+  uint8_t compute_cap3(const Uop &u) const;
   int enqueue(const IqStoredEntry &inst);
   void flush_br();
   void flush_all();

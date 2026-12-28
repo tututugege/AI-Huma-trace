@@ -37,6 +37,11 @@ struct FastSpecEntry {
   wire<1> rob_flag = 0;
 };
 
+struct FastPrevEntry {
+  wire<1> valid = 0;
+  wire<PRF_IDX_WIDTH> preg = 0;
+};
+
 // Tracked WB / FP-WB reservation (both L1-spec and FP RF-bank-parked release sequentially at T+1 seq
 // to keep isu_wb_gate/isu_fp_gate pure-FF at t=0 and decouple cancel_valid/rf_cancel from IQ select).
 struct SpecWbRes {
@@ -68,6 +73,7 @@ public:
     MulWakeEntry mul_wake_pipe[ISU_MUL_WAKE_DEPTH][ISU_MUL_WAKE_SLOT_NUM];
     IterWakeEntry fp_wake_slots[ISU_FP_WAKE_SLOT_NUM];
     FastSpecEntry fast_spec_q[ALU_NUM];                  // unverified L1-spec ALU destinations for 1-level grandchild cancel
+    FastPrevEntry fast_prev_q[ALU_NUM];                  // 1-cycle registered ALU fast-wakeups (for EnqEntry delayed wakeup)
     SpecWbRes wb_spec_q[ISSUE_WIDTH];                    // unverified L1-spec WB/FP-WB reservations
     SpecWbRes wb_rf_q[ISSUE_WIDTH];                      // RF-bank-parked FP WB/FP-WB reservations (released at T+1 seq on FP rf_cancel)
     wire<1> div_busy = 0;
@@ -144,8 +150,9 @@ private:
   static void on_refuse_cb(int why, bool lost);
   void apply_wakeup_to_uop(Uop &uop) const;
   void clear_wake_state();
-  uint64_t exu_byp_at_[PRF_NUM] = {};
+  uint64_t exu_byp_enq_at_[PRF_NUM] = {};
   uint64_t exu_byp_epoch_ = 0;
+  uint8_t fast_cancel_raw_mask_ = 0;
   uint32_t fp_wake_mask_ = 0;
   uint32_t fast_spec_mask_ = 0;
   uint32_t wb_spec_mask_ = 0;
