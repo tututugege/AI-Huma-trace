@@ -142,6 +142,7 @@ private:
   static constexpr uint32_t kBankRdQDepth = 8;
   static constexpr uint32_t kBankWrQDepth = 4;
   static constexpr uint32_t kBankROutQDepth = 8;
+  static constexpr uint32_t kUpDcRQDepth = L2_UP_DC_RQ_DEPTH;
   static constexpr uint32_t kUpRQDepth = 32;
   static constexpr uint32_t kUpBQDepth = 16;
   static constexpr uint32_t kMaxWaiters = 8;
@@ -412,7 +413,7 @@ private:
   bool rd_acc_q_[NUM_READ_MASTERS]{};
   uint8_t rd_acc_id_q_[NUM_READ_MASTERS]{};
   bool wr_acc_q_[NUM_WRITE_MASTERS]{};
-  static constexpr size_t kIcRQDepth = 8;
+  static constexpr size_t kIcRQDepth = L2_UP_IC_RQ_DEPTH;
   std::deque<UpReadResp> up_r_q_[NUM_READ_MASTERS]{};
   std::deque<UpReadResp> ic_dem_q_{};
   std::deque<UpReadResp> ic_pf_q_{};

@@ -202,7 +202,9 @@ private:
   static size_t client_idx(Client c) { return static_cast<size_t>(c); }
   static void reset_state(State &state);
   static void reset_outputs(CombOut &out) { out = {}; }
-  static void project_outputs_from_state(const State &state, CombOut &out);
+  static void project_outputs_from_state(const State &client_state,
+                                         const State &walk_req_state,
+                                         CombOut &out);
   static void flush_walk_client_state(State &state, Client client);
   static uint16_t stlb_index(uint32_t vpn) {
     return static_cast<uint16_t>(((vpn & 0x1FFu) ^ ((vpn >> 9) & 0x1FFu)) & (kStlbSets - 1));
@@ -213,7 +215,7 @@ private:
   void apply_port_inputs(const PortIn &in);
   void select_walk_owner();
   void schedule_dtlb_stlb_rd();
-  void refresh_outputs() { project_outputs_from_state(d, comb_); }
+  void refresh_outputs() { project_outputs_from_state(d, q_, comb_); }
   void apply_grant(const FeedbackIn &in);
   void apply_events(const FeedbackIn &in);
   void apply_wakeups(const FeedbackIn &in);

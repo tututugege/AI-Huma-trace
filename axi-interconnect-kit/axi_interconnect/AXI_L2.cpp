@@ -1266,7 +1266,8 @@ void AXI_L2::step_upstream_egress(const ReadMasterPort_t read_ports[NUM_READ_MAS
           }
         }
       } else {
-        if (!up_r_pushed[ro.master] && up_r_q_[ro.master].size() < kUpRQDepth) {
+        const size_t rq_cap = (ro.master == MASTER_DCACHE_R) ? size_t(kUpDcRQDepth) : size_t(kUpRQDepth);
+        if (!up_r_pushed[ro.master] && up_r_q_[ro.master].size() < rq_cap) {
           up_r_q_[ro.master].push_back(r);
           up_r_pushed[ro.master] = true;
           bk.r_out_q.pop_front();

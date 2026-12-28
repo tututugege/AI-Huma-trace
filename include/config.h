@@ -216,6 +216,10 @@ constexpr int DCACHE_TAG_BITS = PPN_BITS;
 constexpr int DCACHE_MSHR_ENTRIES = CFG_DCACHE_MSHR;
 constexpr int DCACHE_MSHR_BITS = clog2(DCACHE_MSHR_ENTRIES);
 constexpr int DCACHE_MSHR_COUNT_BITS = DCACHE_MSHR_BITS + 1; // one extra bit to track full vs empty
+// A7: dynamic store-merge 512b+64b data pool shared across MSHRs (<= DCACHE_MSHR_ENTRIES)
+constexpr int DCACHE_MSHR_ST_POOL_ENTRIES = 8;
+constexpr int DCACHE_MSHR_ST_POOL_BITS = clog2(DCACHE_MSHR_ST_POOL_ENTRIES);
+constexpr int DCACHE_MSHR_ST_POOL_COUNT_BITS = DCACHE_MSHR_ST_POOL_BITS + 1;
 
 constexpr int DCACHE_WB_ENTRIES = 8;
 constexpr int DCACHE_WB_BITS = clog2(DCACHE_WB_ENTRIES);
@@ -798,6 +802,10 @@ static_assert(DCACHE_WAYS_NUM > 0, "DCACHE_WAYS must be positive");
 static_assert(DCACHE_OFFSET_BITS > 0, "DCACHE_OFFSET_BITS must be positive");
 static_assert(DCACHE_TAG_BITS > 0, "DCACHE_TAG_BITS must be positive");
 static_assert(DCACHE_MSHR_ENTRIES > 0, "DCACHE_MSHR_ENTRIES must be positive");
+static_assert(DCACHE_MSHR_ST_POOL_ENTRIES > 0 &&
+                  DCACHE_MSHR_ST_POOL_ENTRIES <= DCACHE_MSHR_ENTRIES &&
+                  is_power_of_two_u64(DCACHE_MSHR_ST_POOL_ENTRIES),
+              "DCACHE_MSHR_ST_POOL_ENTRIES must be a power of two in (0, DCACHE_MSHR_ENTRIES]");
 static_assert(DCACHE_WB_ENTRIES > 0, "DCACHE_WB_ENTRIES must be positive");
 static_assert(LSU_LDU_COUNT <= LSU_AGU_COUNT,
               "LSU_LDU_COUNT must be <= LSU_AGU_COUNT");
@@ -929,5 +937,12 @@ constexpr int PF_XQ_N = 16;             // Shared cross-page DTLB translation qu
 constexpr int PF_XQ_L2_LIM = 14;        // L2 Far cross-page queue admission limit (QOPT: 6 -> 14)
 constexpr int L2_EXT_PF_Q_DEPTH = 32;   // L2 direct external prefetch queue depth (QOPT: 16 -> 32)
 constexpr int L2_EXT_PF_BP_THR = 28;    // L2 ext_pf_q near-full backpressure threshold (QOPT: >= 28)
+// A3b: L2 top-level 512b read-response FIFO depths (dc_r_q 16 -> 4, ic_{dem,pf}_q 8 -> 4)
+constexpr int L2_UP_DC_RQ_DEPTH = 4;
+constexpr int L2_UP_IC_RQ_DEPTH = 4;
+static_assert(L2_UP_DC_RQ_DEPTH >= 2 && is_power_of_two_u64(L2_UP_DC_RQ_DEPTH),
+              "L2_UP_DC_RQ_DEPTH must be a power of two >= 2");
+static_assert(L2_UP_IC_RQ_DEPTH >= 2 && is_power_of_two_u64(L2_UP_IC_RQ_DEPTH),
+              "L2_UP_IC_RQ_DEPTH must be a power of two >= 2");
 
 #include "types.h"

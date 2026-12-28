@@ -239,17 +239,19 @@ void MemPtwBlock::schedule_dtlb_stlb_rd() {
   }
 }
 
-void MemPtwBlock::project_outputs_from_state(const State &state, CombOut &out) {
+void MemPtwBlock::project_outputs_from_state(const State &client_state,
+                                             const State &walk_req_state,
+                                             CombOut &out) {
   reset_outputs(out);
   for (size_t i = 0; i < kClientCount; i++) {
-    const auto &walk_state = state.walk_clients[i];
+    const auto &walk_state = client_state.walk_clients[i];
     if (i == client_idx(Client::DTLB)) {
       int used = 0;
       bool has_unrd = false;
       for (int s = 0; s < DTLB_WALK_SLOTS; ++s) {
-        if (state.dtlb_q[s].valid) {
+        if (client_state.dtlb_q[s].valid) {
           used++;
-          if (!state.dtlb_q[s].stlb_rd_issued) has_unrd = true;
+          if (!client_state.dtlb_q[s].stlb_rd_issued) has_unrd = true;
         }
       }
       out.walk_clients[i].req_ready = (used < DTLB_WALK_SLOTS) && !has_unrd;
@@ -261,11 +263,13 @@ void MemPtwBlock::project_outputs_from_state(const State &state, CombOut &out) {
     out.walk_clients[i].resp = walk_state.resp;
   }
 
-  if (!state.walk_active) {
+  // W10-T5 (Wall 5 cut): project walk_read request purely from registered q_ state (0-gate pure-FF
+  // issue_walk_read/walk_read_addr in RTL, severing u_ptw/u_l2tlb -> u_route -> u_dcache/u_swb).
+  if (!walk_req_state.walk_active) {
     return;
   }
 
-  const auto &req = state.walk_clients[client_idx(state.walk_owner)].req;
+  const auto &req = walk_req_state.walk_clients[client_idx(walk_req_state.walk_owner)].req;
   // PTE address: table base + VPN[level] * PTE size (Sv39: 9-bit VPNs, 8-byte PTEs). The
   // physical address must fit this SoC's PA_BITS space (an Sv39 PPN is 44 bits).
   auto pte_addr = [&](uint64_t ppn, uint32_t level) -> uint64_t {
@@ -278,14 +282,14 @@ void MemPtwBlock::project_outputs_from_state(const State &state, CombOut &out) {
     }
     return a;
   };
-  if (state.walk_state == WalkState::L1_REQ) {
+  if (walk_req_state.walk_state == WalkState::L1_REQ) {
     const uint64_t root_ppn = (static_cast<uint64_t>(req.satp) & PPN_MASK);
     out.issue_walk_read = true;
-    out.walk_read_addr = pte_addr(root_ppn, state.walk_level);
-  } else if (state.walk_state == WalkState::L2_REQ) {
-    const uint64_t ppn = ((state.walk_l1_pte >> 10) & PPN_MASK);
+    out.walk_read_addr = pte_addr(root_ppn, walk_req_state.walk_level);
+  } else if (walk_req_state.walk_state == WalkState::L2_REQ) {
+    const uint64_t ppn = ((walk_req_state.walk_l1_pte >> 10) & PPN_MASK);
     out.issue_walk_read = true;
-    out.walk_read_addr = pte_addr(ppn, state.walk_level);
+    out.walk_read_addr = pte_addr(ppn, walk_req_state.walk_level);
   }
 }
 

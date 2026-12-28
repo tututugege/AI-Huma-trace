@@ -1107,6 +1107,7 @@ void RealDcache::stage2() {
     out.dcache2mshr->fill_resp.wb_has_mask = wb_mask;
 
     int mshr_free_entries = in.mshr2dcache->free;
+    int mshr_st_pool_free = in.mshr2dcache->st_pool_free;
 
     // ── 1. Store ports FIRST (MSHR priority 0: 100% decoupled from loads -> breaks u_ld->u_st->u_swb!) ──
     for (int i = 0; i < DCACHE_STORE_PORTS; i++) {
@@ -1213,17 +1214,24 @@ void RealDcache::stage2() {
                 resp.req_id = slot.req_id;
             }
             else if(in.mshr2dcache->find_resp[iidx].valid){
-                out.dcache2mshr->mshr_req[iidx] = MSHRReq{.valid = true, .addr = slot.addr, .is_store = true, .lsu_origin = l1d_perf_is_lsu_req(slot.req_id), .vcolor = static_cast<uint8_t>(slot.vcolor), .utag = slot.utag, .utag_valid = static_cast<bool>(slot.utag_valid)};
-                if (g_vipt_dc.enabled) {
-                    g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
-                    g_vipt_dc.on_mshr_req_store(iidx, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                if (!in.mshr2dcache->find_resp[iidx].st_dirty && mshr_st_pool_free == 0) {
+                    resp.valid = true;
+                    resp.replay = ReplayType::MSHR_FULL;
+                    resp.req_id = slot.req_id;
+                } else {
+                    out.dcache2mshr->mshr_req[iidx] = MSHRReq{.valid = true, .addr = slot.addr, .is_store = true, .lsu_origin = l1d_perf_is_lsu_req(slot.req_id), .vcolor = static_cast<uint8_t>(slot.vcolor), .utag = slot.utag, .utag_valid = static_cast<bool>(slot.utag_valid)};
+                    if (g_vipt_dc.enabled) {
+                        g_vipt_dc.on_store_oracle(slot.addr, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                        g_vipt_dc.on_mshr_req_store(iidx, slot.dbg_bmask, s1s2_store_dbg_cur_[i]);
+                    }
+                    if (!in.mshr2dcache->find_resp[iidx].st_dirty) mshr_st_pool_free--;
+                    resp.valid = true;
+                    resp.replay = ReplayType::HIT;
+                    resp.req_id = slot.req_id;
                 }
-                resp.valid = true;
-                resp.replay = ReplayType::HIT;
-                resp.req_id = slot.req_id;
             }
             else{
-                if(mshr_free_entries == 0){
+                if(mshr_free_entries == 0 || mshr_st_pool_free == 0){
                     resp.valid = true;
                     resp.replay = ReplayType::MSHR_FULL;
                     resp.req_id = slot.req_id;
@@ -1238,6 +1246,7 @@ void RealDcache::stage2() {
                     resp.replay = ReplayType::HIT;
                     resp.req_id = slot.req_id;
                     mshr_free_entries--;
+                    mshr_st_pool_free--;
                 }
             }
         }
