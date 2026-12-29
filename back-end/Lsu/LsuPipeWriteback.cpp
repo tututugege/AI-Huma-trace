@@ -345,6 +345,7 @@ void RealLsu::dcache_load_responses() {
   };
 
   // 1. Cycle-2 Track-1 fast utag hits (ZERO DTLB!) + P3 displacement CONFLICT
+  uint32_t rs_l3_mask = 0;
   for (int i = 0; i < LD; i++) {
     const auto &r = dc.resp_ports.load_resps[i];
     if (!r.valid || (r.req_id & (1u << 31))) continue;
@@ -365,6 +366,7 @@ void RealLsu::dcache_load_responses() {
         pw.wbd_ldq[i] = idx;
         pw.wbd_epoch[i] = ep;
         pw.wbd_from_dc[i] = true;
+        rs_l3_mask |= (1u << idx);
         if (pw.l2a_dcw[i] && pw.l2a_ldq[i] == idx) {
           pw.wbd_syn_nopa[i] = pw.l2a_syn_nopa[i];
           pw.wbd_syn_mask[i] = pw.l2a_syn_mask[i];
@@ -383,6 +385,8 @@ void RealLsu::dcache_load_responses() {
   }
 
   // 2. Cycle-3 pure-FF s3_pend checks (C2 loads that did NOT enter l3_q: utag miss / bank conflict / dcblk)
+  const bool wcb_1c = sim_env().wcb_1c;
+  uint32_t sp_acted_mask = 0;
   for (int i = 0; i < LD; i++) {
     const PS3Pend &sp = pcur_.s3_pend[i];
     if (!sp.v) continue;
@@ -392,41 +396,68 @@ void RealLsu::dcache_load_responses() {
     const bool live_dcblk = sp.from_dcblk && (ed.st == L_RPW);
     const bool live_dcw = !sp.from_dcblk && (ed.st == L_DCW);
     if (!live_dcblk && !live_dcw) continue;
+    if (live_dcblk) {
+      // Pure-FF 2-gate override on L_RPW (zero WCB / paddr dependency!)
+      if (eq.pf) {
+        pq_.ldq.w(sp.ldq).st = L_WBP;
+      } else if (!eq.pa_v) {
+        PLdq &e = pq_.ldq.w(sp.ldq);
+        e.no_l1_spec = 1;
+        e.st = L_RDY;
+      } else if (eq.mmio) {
+        pq_.ldq.w(sp.ldq).st = L_MMW;
+      }
+      continue;
+    }
+    PC3Act act = {};
+    act.ldq = static_cast<uint8_t>(sp.ldq);
     if (eq.pf) {
-      pq_.ldq.w(sp.ldq).st = L_WBP;
-      continue;
-    }
-    if (!eq.pa_v) {
-      PLdq &e = pq_.ldq.w(sp.ldq);
-      e.no_l1_spec = 1;
-      e.st = L_RDY;
-      continue;
-    }
-    if (eq.mmio) {
-      pq_.ldq.w(sp.ldq).st = L_MMW;
-      continue;
-    }
-    if (live_dcw) {
+      act.en = 1;
+      act.st = L_WBP;
+    } else if (!eq.pa_v) {
+      act.en = 1;
+      act.st = L_RDY;
+      act.set_no_l1_spec = 1;
+    } else if (eq.mmio) {
+      act.en = 1;
+      act.st = L_MMW;
+    } else {
       const uint32_t lw = ld_width(eq.uop().func3);
       if (wcb_prev_overlap(eq.paddr, lw)) {
-        pq_.ldq.w(sp.ldq).st = L_RDY;
-        continue;
+        act.en = 1;
+        act.st = L_RDY;
+      } else {
+        int wcb_slot = -1;
+        const WcbHit wh = wcb_lookup(pq_.wcb, eq.paddr, lw, wcb_slot);
+        if (wh == WCB_PARTIAL) {
+          const uint32_t blk_slot = (wcb_slot >= 0) ? static_cast<uint32_t>(wcb_slot) : static_cast<uint32_t>(LSU_WCB_ENTRIES);
+          act.en = 1;
+          act.st = L_RPW;
+          act.set_park = 1;
+          act.rcause = RC_SBUF;
+          act.blk = static_cast<uint8_t>(blk_slot);
+          act.rwait = 0;
+        } else if (wh == WCB_COVER) {
+          act.en = 1;
+          act.st = L_WBP;
+        } else {
+          const uint32_t lppn = static_cast<uint32_t>((uint64_t(eq.paddr) >> 12) & ((1ULL << PPN_BITS) - 1ULL));
+          if (sp.syn_nopa || ((sp.syn_ppnh5_mask >> s3a_ppn_h5(lppn)) & 1u)) {
+            act.en = 1;
+            act.st = L_RDY;
+          }
+        }
       }
-      int wcb_slot = -1;
-      const WcbHit wh = wcb_lookup(pq_.wcb, eq.paddr, lw, wcb_slot);
-      if (wh == WCB_PARTIAL) {
-        const uint32_t blk_slot = (wcb_slot >= 0) ? static_cast<uint32_t>(wcb_slot) : static_cast<uint32_t>(LSU_WCB_ENTRIES);
-        park(pq_.ldq.w(sp.ldq), RC_SBUF, blk_slot, 0);
-        continue;
-      }
-      if (wh == WCB_COVER) {
-        pq_.ldq.w(sp.ldq).st = L_WBP;
-        continue;
-      }
-      const uint32_t lppn = static_cast<uint32_t>((uint64_t(eq.paddr) >> 12) & ((1ULL << PPN_BITS) - 1ULL));
-      if (sp.syn_nopa || ((sp.syn_ppnh5_mask >> s3a_ppn_h5(lppn)) & 1u)) {
-        pq_.ldq.w(sp.ldq).st = L_RDY;
-        continue;
+    }
+    if (act.en) {
+      sp_acted_mask |= (1u << sp.ldq);
+      if (wcb_1c) {
+        pnxt.c3_sp_act[i] = act;
+      } else {
+        PLdq &e = pq_.ldq.w(sp.ldq);
+        if (act.set_no_l1_spec) e.no_l1_spec = 1;
+        if (act.set_park) park(e, act.rcause, act.blk, act.rwait);
+        else e.st = act.st;
       }
     }
   }
@@ -440,18 +471,45 @@ void RealLsu::dcache_load_responses() {
     if (idx < LSU_RQ_SIZE) {
       const PLdq &er = pq_.ldq.d(idx);
       if (!(er.st == L_DCW && er.epoch == ep)) continue;
-      PLdq &e = pq_.ldq.w(idx);
-      if (!sr.verify_fail) {
-        e.rtype = (uint8_t)ReplayType::HIT;
-        e.st = L_WBP;
-      } else if (sr.wb_fwd) {
-        // Stay L_DCW; wb_fwd_q delivers to L_WBP next cycle
-      } else if (!sr.tlb_cancel) {
-        e.miss = 1;
-        e.rtype = (uint8_t)sr.replay;
-        if (sr.utag_misp) e.utag_replayed = 1;
-        if (sr.replay != ReplayType::CONFLICT) e.no_l1_spec = 1;
-        park(e, RC_DC, 0, replay_wait(sr.replay));
+      if (wcb_1c && ((sp_acted_mask >> idx) & 1u)) continue;
+      if (wcb_1c) {
+        PC3Act act = {};
+        act.ldq = static_cast<uint8_t>(idx);
+        if (!sr.verify_fail) {
+          act.en = 1;
+          act.st = L_WBP;
+          act.set_rtype = 1;
+          act.rtype = (uint8_t)ReplayType::HIT;
+        } else if (sr.wb_fwd) {
+          // Stay L_DCW; wb_fwd_q delivers to L_WBP next cycle
+        } else if (!sr.tlb_cancel) {
+          act.en = 1;
+          act.st = L_RPW;
+          act.set_miss = 1;
+          act.set_rtype = 1;
+          act.rtype = (uint8_t)sr.replay;
+          act.set_utag_rep = sr.utag_misp ? 1 : 0;
+          act.set_no_l1_spec = (sr.replay != ReplayType::CONFLICT) ? 1 : 0;
+          act.set_park = 1;
+          act.rcause = RC_DC;
+          act.blk = 0;
+          act.rwait = static_cast<uint8_t>(replay_wait(sr.replay));
+        }
+        if (act.en) pnxt.c3_s3_act[i] = act;
+      } else {
+        PLdq &e = pq_.ldq.w(idx);
+        if (!sr.verify_fail) {
+          e.rtype = (uint8_t)ReplayType::HIT;
+          e.st = L_WBP;
+        } else if (sr.wb_fwd) {
+          // Stay L_DCW; wb_fwd_q delivers to L_WBP next cycle
+        } else if (!sr.tlb_cancel) {
+          e.miss = 1;
+          e.rtype = (uint8_t)sr.replay;
+          if (sr.utag_misp) e.utag_replayed = 1;
+          if (sr.replay != ReplayType::CONFLICT) e.no_l1_spec = 1;
+          park(e, RC_DC, 0, replay_wait(sr.replay));
+        }
       }
     } else if (i == 0 && idx == 63u && pcur_.amo_st == AMO_RD_WAIT && !pcur_.amo_mmio && ep == pcur_.amo_ep) {
       if (!sr.verify_fail) {
@@ -478,6 +536,16 @@ void RealLsu::dcache_load_responses() {
   }
 
   // 4. Cycle-4 registered WriteBuffer / fr_word forwarding sideband (pure FF -> L_WBP, off 3c fast data path)
+  uint32_t c3_dcw_ov_mask = 0;
+  uint32_t c3_l3_to_dcw_mask = 0;
+  if (wcb_1c) {
+    for (int i = 0; i < LD; i++) {
+      if (pcur_.c3_sp_act[i].en) c3_dcw_ov_mask |= (1u << pcur_.c3_sp_act[i].ldq);
+      if (pcur_.c3_s3_act[i].en) c3_dcw_ov_mask |= (1u << pcur_.c3_s3_act[i].ldq);
+      if (pcur_.c3_l3_act[i].en && pcur_.c3_l3_act[i].st == L_DCW) c3_l3_to_dcw_mask |= (1u << pcur_.c3_l3_act[i].ldq);
+    }
+  }
+  uint32_t wbf_acted_mask = 0;
   for (int i = 0; i < LD; i++) {
     const auto &wf = dc.wb_fwd[i];
     if (!wf.valid || (wf.req_id & (1u << 31))) continue;
@@ -485,15 +553,18 @@ void RealLsu::dcache_load_responses() {
     const uint32_t ep = (wf.req_id >> LDQ_IDX_WIDTH) & ((1u << EPOCH_W) - 1);
     if (idx < LSU_RQ_SIZE) {
       const PLdq &er = pq_.ldq.d(idx);
-      if (!(er.st == L_DCW && er.epoch == ep)) continue;
+      const bool ok_dcw = (er.st == L_DCW) && (!wcb_1c || !((c3_dcw_ov_mask >> idx) & 1u));
+      const bool ok_wb3 = wcb_1c && (er.st == L_WB3) && (((c3_l3_to_dcw_mask >> idx) & 1u) != 0);
+      if (!((ok_dcw || ok_wb3) && er.epoch == ep)) continue;
       PLdq &e = pq_.ldq.w(idx);
       e.rtype = (uint8_t)ReplayType::HIT;
-      if (pq_.ldq.q(idx).st == L_DCW && e.spec) {
+      if ((pq_.ldq.q(idx).st == L_DCW || ok_wb3) && e.spec) {
         xlen_t sv = 0;
         ms_ldq_[idx].cam_ok = ms_load_value(pcur_, pq_.stq.q_data(), ms_stq_, e, ms_ldq_[idx], /*apply_skip=*/true, sv);
         ms_ldq_[idx].cam_val = sv;
       }
       e.st = L_WBP;
+      wbf_acted_mask |= (1u << idx);
     } else if (i == 0 && idx == 63u && pcur_.amo_st == AMO_RD_WAIT && !pcur_.amo_mmio && ep == pcur_.amo_ep) {
       uint64_t amo_old = 0;
       const MsStq &ms = ms_stq_[pcur_.amo_stq];
@@ -508,6 +579,27 @@ void RealLsu::dcache_load_responses() {
       pnxt.amo_old = amo_old;
       pnxt.amo_st = AMO_COMP;
     }
+  }
+
+  // 5. WCB_1C: apply previous cycle's registered C3 recovery actions (pure FF -> LDQ)
+  if (wcb_1c) {
+    auto apply_c3 = [&](const PC3Act &a, uint8_t req_st) {
+      if (!a.en) return;
+      const uint32_t idx = a.ldq;
+      if (pq_.ldq.q(idx).st != req_st || pq_.ldq.d(idx).st != req_st) return;
+      if (req_st == L_DCW && ((rs_l3_mask >> idx) & 1u)) return;
+      if ((wbf_acted_mask >> idx) & 1u) return;
+      PLdq &e = pq_.ldq.w(idx);
+      if (a.set_miss) e.miss = 1;
+      if (a.set_rtype) e.rtype = a.rtype;
+      if (a.set_utag_rep) e.utag_replayed = 1;
+      if (a.set_no_l1_spec) e.no_l1_spec = 1;
+      if (a.set_park) park(e, a.rcause, a.blk, a.rwait);
+      else e.st = a.st;
+    };
+    for (int i = 0; i < LD; i++) apply_c3(pcur_.c3_l3_act[i], L_WB3);
+    for (int i = 0; i < LD; i++) apply_c3(pcur_.c3_sp_act[i], L_DCW);
+    for (int i = 0; i < LD; i++) apply_c3(pcur_.c3_s3_act[i], L_DCW);
   }
 }
 
@@ -652,6 +744,7 @@ void RealLsu::lp_emit_load_wb(int port, int idx, bool from_l3, bool spec_woken, 
   }
   wb.early_woken = early;
   out.lsu2exe.wb_req[port].valid = true;
+  out.lsu2exe.wb_req[port].from_l3 = from_l3;
   out.lsu2exe.wb_req[port].uop = wb;
   if (l.lrsc && !fault) {
     LrScUnit &r = nxt.lrsc_unit;
@@ -815,16 +908,32 @@ void RealLsu::lsu2exe() {
     const bool dc_fail = !dc_s3_match || static_cast<bool>(sr.verify_fail);
     const bool s3_fail = dtlb_pf || dtlb_miss || dtlb_mmio || wcb_prev_hit || (wcb_wh != WCB_MISS) || syn_fail || dc_fail;
     busy[p] = !static_cast<bool>(pcur.l3[p].fp_defer);  // pure-FF port reservation (decouples WBP/SC from s3_fail!)
+    const bool wbd_busy_rem = sim_env().wbd_busy_rem;
+    const bool wcb_1c = sim_env().wcb_1c;
+    if (wbd_busy_rem && busy[p] && eq.uop().dest_preg >= FP_TAG_BASE) {
+      fp_now_bank[(eq.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+    }
     if (!s3_fail) {
       if (pcur.l3[p].fp_defer) {
-        pq_.ldq.w(idx).st = L_WBP;
+        if (wcb_1c) {
+          pnxt.c3_l3_act[p] = {};
+          pnxt.c3_l3_act[p].en = 1;
+          pnxt.c3_l3_act[p].ldq = static_cast<uint8_t>(idx);
+          pnxt.c3_l3_act[p].st = L_WBP;
+        } else {
+          pq_.ldq.w(idx).st = L_WBP;
+        }
       } else {
-        if (!eq.pf && !eq.ma && eq.uop().dest_preg >= FP_TAG_BASE) {
+        if (!wbd_busy_rem && !eq.pf && !eq.ma && eq.uop().dest_preg >= FP_TAG_BASE) {
           fp_now_bank[(eq.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
         }
         lp_emit_load_wb(p, idx, true, pcur.l3[p].sw, -1);
       }
     } else {
+      if (busy[p] && eq.uop().dest_preg != 0) {
+        out.lsu2exe.l3_busy_fail[p] = true;
+        out.lsu2exe.l3_fail_preg[p] = static_cast<uint16_t>(eq.uop().dest_preg);
+      }
       // Rare Cycle-3 late-verify recovery: suppress wb_req[p], fire Cycle-3 lsu_awake.cancel[p], replay in LDQ!
       if (pcur.l3[p].sw && eq.uop().dest_preg != 0 && !in.rob_bcast->flush &&
           !(in.dec_bcast->mispred && is_younger_rob(eq.uop().rob_idx, eq.uop().rob_flag, in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
@@ -832,33 +941,55 @@ void RealLsu::lsu2exe() {
         out.lsu_awake.cancel[p].valid = true;
         out.lsu_awake.cancel[p].preg = eq.uop().dest_preg;
       }
-      PLdq &e = pq_.ldq.w(idx);
+      PC3Act act = {};
+      act.en = 1;
+      act.ldq = static_cast<uint8_t>(idx);
       if (dtlb_pf) {
-        e.st = L_WBP;
+        act.st = L_WBP;
       } else if (dtlb_miss) {
-        e.no_l1_spec = 1;
-        e.st = L_RDY;
+        act.set_no_l1_spec = 1;
+        act.st = L_RDY;
       } else if (dtlb_mmio) {
-        e.st = L_MMW;
+        act.st = L_MMW;
       } else if (wcb_prev_hit) {
-        e.st = L_RDY;
+        act.st = L_RDY;
       } else if (wcb_wh == WCB_COVER) {
-        e.st = L_WBP;
+        act.st = L_WBP;
       } else if (wcb_wh == WCB_PARTIAL) {
         const uint32_t blk_slot = (wcb_slot >= 0) ? static_cast<uint32_t>(wcb_slot) : static_cast<uint32_t>(LSU_WCB_ENTRIES);
-        park(e, RC_SBUF, blk_slot, 0);
+        act.st = L_RPW;
+        act.set_park = 1;
+        act.rcause = RC_SBUF;
+        act.blk = static_cast<uint8_t>(blk_slot);
+        act.rwait = 0;
       } else if (syn_fail) {
-        e.st = L_RDY;
+        act.st = L_RDY;
       } else if (dc_s3_match && sr.wb_fwd) {
-        e.st = L_DCW;
+        act.st = L_DCW;
       } else if (dc_s3_match) {
-        e.miss = 1;
-        e.rtype = (uint8_t)sr.replay;
-        if (sr.utag_misp) e.utag_replayed = 1;
-        if (sr.replay != ReplayType::CONFLICT) e.no_l1_spec = 1;
-        park(e, RC_DC, 0, replay_wait(sr.replay));
+        act.st = L_RPW;
+        act.set_miss = 1;
+        act.set_rtype = 1;
+        act.rtype = (uint8_t)sr.replay;
+        act.set_utag_rep = sr.utag_misp ? 1 : 0;
+        act.set_no_l1_spec = (sr.replay != ReplayType::CONFLICT) ? 1 : 0;
+        act.set_park = 1;
+        act.rcause = RC_DC;
+        act.blk = 0;
+        act.rwait = static_cast<uint8_t>(replay_wait(sr.replay));
       } else {
-        e.st = L_RDY;
+        act.st = L_RDY;
+      }
+      if (wcb_1c) {
+        pnxt.c3_l3_act[p] = act;
+      } else {
+        PLdq &e = pq_.ldq.w(idx);
+        if (act.set_miss) e.miss = 1;
+        if (act.set_rtype) e.rtype = act.rtype;
+        if (act.set_utag_rep) e.utag_replayed = 1;
+        if (act.set_no_l1_spec) e.no_l1_spec = 1;
+        if (act.set_park) park(e, act.rcause, act.blk, act.rwait);
+        else e.st = act.st;
       }
     }
   }
