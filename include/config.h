@@ -893,20 +893,18 @@ constexpr int BPU_AFTB_WRBUF = 4;       // 4-entry 1RW write buffer FIFO
 constexpr int BPU_AFTB_WRB_N = 8;       // 8-entry tag-only WRBypass CAM
 
 // ---- BPU Unified S3 Late-Override (Skew-TAGE + BackTAGE 4t + Compact SC + LoopPredHw) ----
-constexpr int BPU_HR_BITS = 1024;       // Unified circular GHR ring (ExTAGE L<=178, SC L<=40, BackTAGE L<=700)
+constexpr int BPU_HR_BITS = 512;        // Unified circular GHR ring (ExTAGE L<=178, SC L<=40, BackTAGE L<=480)
 constexpr int BPU_EX_TAGE_SLOTS = 2;    // S1a Folded 2-Slot Skew-TAGE (logical 0..3 -> phys (k&1)^pb + tag[10]^(k>=2))
 constexpr int BPU_EX_TAGE_BANKS = 2;    // S1a 2-Bank per-way Write-Wins 1RW (1024x32b -> 24 x sm12_hssram_1024x32_wm)
 static_assert(BPU_EX_TAGE_SLOTS == 2 && BPU_EX_TAGE_BANKS == 2,
               "S1a u_ah_ex_tage uses Folded 2-Slot + 2-Bank Write-Wins (24 x 1024x32_wm)");
-constexpr int BPU_BT_TN = 4;            // BackTAGE tagged tables (L={80,180,360,700})
+constexpr int BPU_BT_TN = 4;            // BackTAGE tagged tables (L={80,180,320,480})
 constexpr int BPU_BT_SETS = 512;        // BackTAGE sets/table (512 x 2w -> 8 x sm12_hsrf_512x72_wm)
 constexpr int BPU_BT_WAYS = 2;          // BackTAGE ways/table
 constexpr int BPU_BT_TAGB = 12;         // 12b tag + 3b cnt + 2b u = 17b/slot x 4 = 68b <= 72b
 constexpr int BPU_BT_WRB_N = 8;         // 8-entry FF WRBypass per BackTAGE table
 constexpr int BPU_BT_WRBUF_N = 4;       // 4-entry 1RW commit WrBuf FIFO (Predict-Always-Wins)
 constexpr int BPU_SC_CTR_BITS = 5;      // 5-bit static SC counters ([-16,15], 0 wt_*_q)
-constexpr int BPU_SC_BLKLHT_N = 64;     // 64 x 10b FF block-indexed LHT
-constexpr int BPU_SC_BLKLHT_B = 10;     // 10-bit local history per block
 constexpr int BPU_SC_RMW_Q = 4;         // Bounded 1RW RMW commit queue depth
 constexpr int BPU_LOOP_SETS = 16;       // LoopPredHw: 16 sets x 4 ways = 64 FF entries
 constexpr int BPU_LOOP_WAYS = 4;

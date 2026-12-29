@@ -29,13 +29,13 @@ inline uint64_t sv39_va_roundtrip(uint64_t pc) {
 }
 
 constexpr int EX_TN = 6;
-constexpr int EX_FH_K = 3;
+constexpr int EX_FH_K = 2;
 constexpr int EX_TAGE_N = 4096;
 constexpr int EX_TAGE_BASE_N = 4096;
 constexpr uint16_t EX_TAGE_TAG_MASK = 0x7ffu;  // 11-bit tags
 constexpr int EX_TAGE_URST = 11;
 constexpr int EX_GHR_LEN[EX_TN] = {5, 11, 22, 44, 89, 178};
-constexpr int EX_FH_LEN[EX_FH_K] = {12, 11, 10};
+constexpr int EX_FH_LEN[EX_FH_K] = {11, 10};  // Coprime-to-3 2-copy FH (FH13: lcm(11,10)=110)
 // Ahead 4-table TAGE & 3-table ITT directly project from the single unified ex_fh (lengths {5, 11, 44, 178})
 constexpr int AH_EX_MAP[4] = {0, 1, 3, 5};
 
@@ -66,24 +66,23 @@ inline ExTageIdx make_ahead_ex_tage_index(uint64_t key_base, uint64_t cur_base,
                                           const uint16_t ex_fh[EX_FH_K][EX_TN],
                                           int sets = EX_TAGE_N,
                                           const uint16_t (*tag_ex_fh)[EX_TN] = nullptr,
-                                          uint64_t prev_base = 0,
                                           bool is_self0 = false) {
   ExTageIdx ix;
   const uint32_t wk = static_cast<uint32_t>(key_base >> 1);
   const uint32_t wc = static_cast<uint32_t>(cur_base >> 1);
   const uint32_t m = static_cast<uint32_t>(sets - 1);
   const uint16_t (*tfh)[EX_TN] = (tag_ex_fh != nullptr) ? tag_ex_fh : ex_fh;
-  const uint32_t sec = (!is_self0 && prev_base != 0)
-                           ? (static_cast<uint32_t>(prev_base >> 1) ^ static_cast<uint32_t>(prev_base >> 7))
-                           : 0u;
   const uint32_t self_xor = is_self0 ? 0x555u : 0u;
   ix.w = (wc != 0) ? wc : wk;
   ix.base_idx = (wk ^ (wk >> 12)) & uint32_t(EX_TAGE_BASE_N - 1);
   for (int t = 0; t < EX_TN; t++) {
-    const uint32_t fh0 = uint32_t(ex_fh[0][t]);
+    const uint32_t fh0 = uint32_t(ex_fh[0][t]) & 0x7ffu;
+    const uint32_t tf0 = uint32_t(tfh[0][t]) & 0x7ffu;
+    const uint32_t tf1 = uint32_t(tfh[1][t]) & 0x3ffu;
+    const uint32_t tag_h = rotl11(tf0, 5) ^ (tf1 << 1) ^ ((tf1 >> 9) & 1u);
     ix.idx[t] = (wk ^ (wk >> 11) ^ fh0) & m;
     ix.idx1[t] = ex_tage_skew_idx1(wk, ix.idx[t], t, m);
-    ix.tag[t] = static_cast<uint16_t>((wc ^ (wc >> 11) ^ wk ^ uint32_t(tfh[1][t]) ^ (uint32_t(tfh[2][t]) << 1) ^ sec ^ self_xor) & EX_TAGE_TAG_MASK);
+    ix.tag[t] = static_cast<uint16_t>((wc ^ (wc >> 11) ^ wk ^ tag_h ^ self_xor) & EX_TAGE_TAG_MASK);
   }
   return ix;
 }

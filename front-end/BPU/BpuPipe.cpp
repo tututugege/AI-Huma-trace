@@ -23,7 +23,6 @@ bool BpuPipe::repair_blk(const InputPayload &in, State &n) const {
     if ((diff & (SLOT_BYTES - 1)) || (diff >> SLOT_SHIFT) >= FW) return false;
   }
   restore(rc.ck, n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
-  n.spec_blk_lht = n.arch_blk_lht;
   const bool tk = (in.rf_type == BR_DIRECT) ? (in.refetch_address != in.rf_pc + ilen_of(in.rf_is_rvc)) : true;
   const uint8_t nb = tk ? hsym_ : 0, bs = tk ? hist_sym(in.rf_pc, in.refetch_address) : 0;
   const uint8_t rop = br_call(in.rf_type) ? 1 : (in.rf_type == BR_RET ? 2 : 0);
@@ -31,7 +30,6 @@ bool BpuPipe::repair_blk(const InputPayload &in, State &n) const {
   push_bits(nb, bs, rop, in.rf_pc + ilen_of(in.rf_is_rvc), n.spec, n.sras);
   if (in.rf_type == BR_DIRECT) {
     ScHistHelpers::push_scalar(n.spec_cghr, n.spec_bw_hist, n.spec_imli, tk, in.refetch_address < in.rf_pc);
-    ScHistHelpers::push_blk_lht(n.spec_blk_lht, static_cast<uint32_t>(rc.base >> SLOT_SHIFT), tk);
   }
   return true;
 }
@@ -49,7 +47,7 @@ void BpuPipe::ftb_emit_warm(FtbTrkState &ft, BpuFtb &ftb) {
 void BpuPipe::fill_ftb_rec(FtbBlkRec &dst, uint16_t id, pc_t base, const Ckpt &ck,
                          bool ah_v, pc_t ah_key_base, const uint16_t ah_key_ex_fh[EX_FH_K][EX_TN],
                          const BpuFtb::S2Meta &s2m, const BpuFtb::AhMeta &ahm,
-                         bool ah_self0, pc_t prev_base, uint16_t blk_lht,
+                         bool ah_self0,
                          uint8_t sc_pm, uint8_t sc_lm, const BackTage::Meta &btm) {
   dst.valid = true;
   dst.id = id;
@@ -60,7 +58,6 @@ void BpuPipe::fill_ftb_rec(FtbBlkRec &dst, uint16_t id, pc_t base, const Ckpt &c
   std::memcpy(dst.train_idx, ahm.train_idx, sizeof dst.train_idx);
   dst.ah_self0 = ah_self0;
   dst.ah_key_base = ah_key_base;
-  dst.prev_base = prev_base;
   std::memcpy(dst.ah_key_ex_fh, ah_key_ex_fh, sizeof dst.ah_key_ex_fh);
   dst.ftb1_meta = s2m.ftb;
   dst.ah_ex_tage_meta = ahm.ex_tage;
@@ -69,7 +66,6 @@ void BpuPipe::fill_ftb_rec(FtbBlkRec &dst, uint16_t id, pc_t base, const Ckpt &c
   dst.sc_cghr = ck.cghr;
   dst.sc_bw_hist = ck.bw_hist;
   dst.sc_imli = ck.imli;
-  dst.sc_blk_lht = blk_lht;
   dst.sc_pred_mask = sc_pm;
   dst.sc_low_conf_mask = sc_lm;
   dst.bt_meta = btm;
@@ -103,7 +99,6 @@ void BpuPipe::warm_commit(pc_t pc, uint8_t ty, bool dir, pc_t target, bool rvc) 
   push_arch(n.arch, pc, taken, target, ty);
   if (ty == BR_DIRECT) {
     ScHistHelpers::push_scalar(n.arch_cghr, n.arch_bw_hist, n.arch_imli, taken, target < pc);
-    ScHistHelpers::push_blk_lht(n.arch_blk_lht, static_cast<uint32_t>(ft.start >> SLOT_SHIFT), taken);
   }
   if (br_call(ty)) n.aras.push(pc + ilen_of(rvc));
   else if (ty == BR_RET) n.aras.pop();
@@ -128,7 +123,6 @@ void BpuPipe::warm_finish() {
   (*stp_).spec_cghr = (*stp_).arch_cghr;
   (*stp_).spec_bw_hist = (*stp_).arch_bw_hist;
   (*stp_).spec_imli = (*stp_).arch_imli;
-  (*stp_).spec_blk_lht = (*stp_).arch_blk_lht;
 }
 
 void BpuPipe::dump_hist(uint32_t c) const {
@@ -181,18 +175,13 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
   uint16_t s0_cghr_start = n.spec_cghr;
   uint16_t s0_bw_start = n.spec_bw_hist;
   uint8_t s0_imli_start = n.spec_imli;
-  uint16_t s0_blk_lht_start = n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT))];
   uint16_t s0_sc_fh_start[SC_GEHL_N];
   uint16_t s0_bt_fh_start[BT_FH_K][BT_TN];
   std::memcpy(s0_sc_fh_start, n.spec.sc_fh, sizeof s0_sc_fh_start);
   std::memcpy(s0_bt_fh_start, n.spec.bt_fh, sizeof s0_bt_fh_start);
   const bool s1_valid = n.R[0].valid;
   const pc_t s1_base = s1_valid ? n.R[0].base : 0;
-  const uint16_t s1_blk_lht = s1_valid ? n.R[0].s0_blk_lht : 0;
   const bool s1_ah_v = s1_valid && n.R[0].ah_v;
-  const bool s2_valid = n.R[MAIN_LAT - 1].valid;
-  const pc_t s2_base = s2_valid ? n.R[MAIN_LAT - 1].base : 0;
-  const uint16_t s2_blk_lht = s2_valid ? n.R[MAIN_LAT - 1].s0_blk_lht : 0;
   const S3Blk &s3_blk = n.R_s3;
   const bool s3_was_valid = s3_blk.valid;
   const bool s3_ovr_ff = s3_was_valid && s3_blk.s3_ovr;
@@ -213,7 +202,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     const AatS3Pipe &as3 = n.aat_s3;
     const pc_t alt_bnd = block_bnd(as3.alt_pc);
     BpuFtb::AhDirIttOut di{};
-    ftb_.ahead_dir_itt_select(as3.alt_pc, as3.alt_ex_fh, as3.ah_m1, di, nullptr, as3.ob_base, false);
+    ftb_.ahead_dir_itt_select(as3.alt_pc, as3.alt_ex_fh, as3.ah_m1, di, nullptr, false);
     S0Guess ag = ftb_.eval_aftb_ent_with_ah<S0Guess>(as3.alt_pc, alt_bnd, as3.alt_ent, di,
                                                      as3.ob_ras_cnt, as3.ob_ras_top);
     s3_aat_pred = make_aat_pred(as3.alt_pc, ag);
@@ -230,22 +219,29 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     auto push_ex_fh_sym = [&](uint32_t ck_head, const uint16_t ck_fh[EX_FH_K][EX_TN], uint8_t sym,
                               uint16_t out_fh[EX_FH_K][EX_TN]) {
       std::memcpy(out_fh, ck_fh, sizeof(uint16_t) * EX_FH_K * EX_TN);
-      uint32_t hd = ck_head;
-      for (int bi = 0; bi < hsym_; bi++) {
-        const uint32_t dir = (sym >> bi) & 1u;
-        for (int i = 0; i < EX_TN; i++) {
-          const uint32_t p = (hd - uint32_t(EX_GHR_LEN[i])) & HR_MASK;
-          const uint32_t ob = (n.spec.bits[p >> 6] >> (p & 63)) & 1u;
-          for (int k = 1; k < EX_FH_K; k++) {
+      auto rotl_w = [](uint32_t v, uint32_t s, uint32_t w) -> uint32_t {
+        const uint32_t m = (1u << w) - 1u;
+        v &= m; s %= w;
+        return ((v << s) | (v >> (w - s))) & m;
+      };
+      for (int i = 0; i < EX_TN; i++) {
+        const uint32_t gl = uint32_t(EX_GHR_LEN[i]);
+        if (gl < 8u) {
+          const uint32_t msk = (1u << gl) - 1u;
+          for (int k = 0; k < EX_FH_K; k++)
+            out_fh[k][i] = static_cast<uint16_t>(((uint32_t(out_fh[k][i]) << hsym_) & msk) ^ (uint32_t(sym) & msk));
+        } else {
+          for (int k = 0; k < EX_FH_K; k++) {
             const uint32_t len = uint32_t(EX_FH_LEN[k]);
-            uint32_t v = out_fh[k][i];
-            const uint32_t hi = (v >> (len - 1)) & 1u;
-            v = ((v << 1) & ((1u << len) - 1u)) | (dir ^ hi);
-            v ^= ob << (uint32_t(EX_GHR_LEN[i]) % len);
-            out_fh[k][i] = static_cast<uint16_t>(v);
+            uint32_t v = rotl_w(out_fh[k][i], uint32_t(hsym_), len);
+            for (int m = 0; m < hsym_; m++) {
+              const uint32_t p = (ck_head - gl + uint32_t(m)) & HR_MASK;
+              const uint32_t ob = (n.spec.bits[p >> 6] >> (p & 63)) & 1u;
+              v ^= ob << ((gl - 1u - uint32_t(m) + uint32_t(hsym_)) % len);
+            }
+            out_fh[k][i] = static_cast<uint16_t>(v ^ uint32_t(sym));
           }
         }
-        hd = (hd + 1) & HR_MASK;
       }
     };
     auto match_alt_pc = [&](pc_t alt_pc, const uint16_t alt_ex_fh[EX_FH_K][EX_TN]) -> bool {
@@ -261,7 +257,6 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       std::memcpy(next_aat_s3.alt_ex_fh, alt_ex_fh, sizeof next_aat_s3.alt_ex_fh);
       next_aat_s3.alt_ent = *a_ptr;
       next_aat_s3.ah_m1 = ah_m1;
-      next_aat_s3.ob_base = mb.base;
       next_aat_s3.ob_ras_cnt = mb.ck.ras_cnt;
       next_aat_s3.ob_ras_top = mb.ck.ras_top;
       return true;
@@ -354,7 +349,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     }
     BpuFtb::S0AftbInfo ainfo{};
     if (ah_eff_v) {
-      ftb_.ahead_dir_itt_select(b.base, n.spec.ex_fh, ah_src_raw, b.ah_dir_itt, &b.ah_meta, b.prev_base, false);
+      ftb_.ahead_dir_itt_select(b.base, n.spec.ex_fh, ah_src_raw, b.ah_dir_itt, &b.ah_meta, false);
       b.g = ftb_.s0_lookup_with_ah<S0Guess>(b.base, b.bnd, b.ah_dir_itt, n.sras.cnt, n.sras.top(), &ah_src_raw, &ainfo);
     } else if (eff_aat.valid && eff_aat.base_tag == aat_base_tag(b.base)) {
       if (!is_rf_s0) {
@@ -394,8 +389,6 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     t.st_s0_aftb_hit = ainfo.aftb_hit;
     t.st_s0_aftb_only = !ainfo.uftb_hit && ainfo.aftb_hit;
     t.st_s0_both_miss = !b.g.hit;
-    const uint32_t bw = static_cast<uint32_t>(b.base >> SLOT_SHIFT);
-    b.s0_blk_lht = n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(bw)];
     b.ck = take_ckpt(n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
     b.ck.base = b.base;
     b.ck.ah_v = b.ah_v;
@@ -404,7 +397,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     b.sq = n.R[1].valid;
     hp("S0", b.base, b.g.next, b.g.nbits, b.g.bits);
     push_bits(b.g.nbits, b.g.bits, b.g.ras_op, b.g.ras_val, n.spec, n.sras);
-    ScHistHelpers::push_blk(n.spec_blk_lht, bw, b.g.cghr_n, b.g.cghr_bits, b.g.sc_br_bwd,
+    ScHistHelpers::push_blk(b.g.cghr_n, b.g.cghr_bits, b.g.sc_br_bwd,
                             n.spec_cghr, n.spec_bw_hist, n.spec_imli);
 
     // Zero-copy A0 -> A1 pipeline shift via ShiftRing (or 1-FF hold of ah_a1_raw across B0 after s2_ovr!).
@@ -469,7 +462,6 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     fill_ftb_rec(t.ftb_rec, s3_blk.rec_id, s3_blk.blk.base, s3_blk.blk.ck,
                  s3_blk.blk.ah_v, s3_blk.blk.ah_key_base, s3_blk.blk.ah_key_ex_fh,
                  s3_blk.s2_meta, s3_blk.s2_ah_meta, s3_blk.s2_ah_self0,
-                 s3_blk.blk.prev_base, s3_blk.blk.s0_blk_lht,
                  s3_blk.sc_pred_mask, s3_blk.sc_low_conf_mask, s3_blk.bt_meta);
   }
 
@@ -610,7 +602,6 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     t.do_loop_refetch = true;
     if (in.refetch_pd && in.pd.valid && in.pd.flush && pd_have) {
       restore(pd_rec, n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
-      n.spec_blk_lht = n.arch_blk_lht;
       hp("PDFIX", 0, 0, in.pd.nbits, in.pd.bits);
       push_bits(in.pd.nbits, in.pd.bits, in.pd.ras_op, in.pd.ras_val, n.spec, n.sras);
     } else if (in.rf_valid && repair_blk(in, n)) {
@@ -621,7 +612,6 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       n.spec_cghr = n.arch_cghr;
       n.spec_bw_hist = n.arch_bw_hist;
       n.spec_imli = n.arch_imli;
-      n.spec_blk_lht = n.arch_blk_lht;
       n.epoch = epoch0 + 1;
     }
     n.pq_n = 0;
@@ -630,7 +620,6 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       s0_cghr_start = n.spec_cghr;
       s0_bw_start = n.spec_bw_hist;
       s0_imli_start = n.spec_imli;
-      s0_blk_lht_start = n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT))];
       std::memcpy(s0_sc_fh_start, n.spec.sc_fh, sizeof s0_sc_fh_start);
       std::memcpy(s0_bt_fh_start, n.spec.bt_fh, sizeof s0_bt_fh_start);
       s0_issue(n.pc, /*is_rf_s0=*/true);
@@ -664,18 +653,9 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     uint16_t s0_fh_before_redirect[EX_FH_K][EX_TN];
     std::memcpy(s0_fh_before_redirect, n.spec.ex_fh, sizeof s0_fh_before_redirect);
     restore(ob.ck, n.spec, n.sras, n.spec_cghr, n.spec_bw_hist, n.spec_imli);
-    // Exact O(1) youngest-to-oldest undo of spec_blk_lht using 10b s0_blk_lht per stage (0 640b snapshots!)
-    if (s1_valid) {
-      n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s1_base >> SLOT_SHIFT))] = s1_blk_lht;
-    }
-    if (d.sc_ovr && s2_valid) {
-      n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(static_cast<uint32_t>(s2_base >> SLOT_SHIFT))] = s2_blk_lht;
-    }
-    const uint32_t ob_w = static_cast<uint32_t>(ob_base >> SLOT_SHIFT);
-    n.spec_blk_lht.e[ScHistHelpers::blk_lht_idx(ob_w)] = ob.s0_blk_lht;
     hp(d.sc_ovr ? "S3OVR" : "OVR", 0, d.ovr_out.next, d.ovr_out.nbits, d.ovr_out.bits);
     push_bits(d.ovr_out.nbits, d.ovr_out.bits, d.ovr_out.ras_op, d.ovr_out.ras_val, n.spec, n.sras);
-    ScHistHelpers::push_blk(n.spec_blk_lht, ob_w, d.ovr_out.cghr_n, d.ovr_out.cghr_bits, d.ovr_out.sc_br_bwd,
+    ScHistHelpers::push_blk(d.ovr_out.cghr_n, d.ovr_out.cghr_bits, d.ovr_out.sc_br_bwd,
                             n.spec_cghr, n.spec_bw_hist, n.spec_imli);
     n.pc = d.ovr_out.next;
     n.prev_base = ob_base;
@@ -745,9 +725,6 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       t.next_train_pipe.valid = true;
       t.next_train_pipe.rc = rc;
       t.next_train_pipe.q = q;
-      if (q.type == BR_DIRECT) {
-        ScHistHelpers::push_blk_lht(n.arch_blk_lht, static_cast<uint32_t>(rc.base >> SLOT_SHIFT), q.actual_dir);
-      }
     }
   }
   if (n.train_pipe.valid) {
@@ -823,7 +800,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
     t.s0_late_rd_busy = true;
     const CompactSc::ReadIdx sc_ix = ftb_.sc_.make_idx(
         static_cast<uint32_t>(s0_pc_start >> SLOT_SHIFT),
-        s0_sc_fh_start, s0_cghr_start, s0_bw_start, s0_imli_start, s0_blk_lht_start);
+        s0_sc_fh_start, s0_cghr_start, s0_bw_start, s0_imli_start);
     ftb_.sc_.read_s0(sc_ix, n.sc_raw[0]);
     const BackTageIdx bt_ix = make_btage_index(s0_pc_start, s0_bt_fh_start);
     ftb_.back_tage_.read_s0(bt_ix, n.bt_raw[0]);
@@ -968,7 +945,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
 
   // ---- Step 4: Architectural history/RAS (1 block/cycle) & 1-entry T0 handoff (EXP-109) ----
   if (in.arch_taken_valid) {
-    for (int i = 0; i < hsym_; i++) n.arch.push((in.arch_hsym >> i) & 1);
+    n.arch.push_phr(in.arch_hsym, hsym_);
   }
   if (in.arch_ras_op == 1) n.aras.push(in.arch_ras_val);
   else if (in.arch_ras_op == 2) n.aras.pop();

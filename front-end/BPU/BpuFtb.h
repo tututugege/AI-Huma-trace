@@ -702,20 +702,15 @@ struct FtbBlkRec {
   bool ah_v = false;
   bool ah_self0 = false;
   pc_t ah_key_base = 0;
-  pc_t prev_base = 0;
   uint16_t ah_key_ex_fh[EX_FH_K][EX_TN] = {};
   FtbTab::LookupMeta ftb1_meta{};
   ExBlockTage::Meta ah_ex_tage_meta{};
   BlockItt::Meta ah_itt_meta{};
-  // Unified S3 metadata stored once in u_rec[512] at S3 (724 + 70 SC + 180 BackTAGE = 974b <= 7x140 = 980b):
-  //   SC (70b): sc_fh[0](4b) + sc_fh[1..2](18b) + cghr(12b) + bw(10b) + imli(8b) + blk_lht(10b) + pred_mask(4b) + low_conf_mask(4b)
-  //   BackTAGE (180b): ix(4x9b idx + 4x12b tag = 84b) + 4xSlotMeta(4x24b = 96b)
-  //   LoopPredHw (0b), Skew-TAGE (0b: idx1 reconstructed from train_idx + kbase)
+  // Unified S3 metadata stored once in u_rec[64] at S3 (SC 60b + BackTAGE 180b; BlkLHT0 & MORSL removed!)
   uint16_t sc_fh[SC_GEHL_N] = {};
   uint16_t sc_cghr = 0;
   uint16_t sc_bw_hist = 0;
   uint8_t sc_imli = 0;
-  uint16_t sc_blk_lht = 0;
   uint8_t sc_pred_mask = 0;
   uint8_t sc_low_conf_mask = 0x0fu;
   BackTage::Meta bt_meta{};
@@ -777,11 +772,10 @@ struct BpuFtb {
 
   void btbx_decode_ent(pc_t base, const FtbEnt &in, FtbEnt &out) const;
 
-  // Index / tag builder for the 2-Ahead ITT (projects directly from unified ex_fh[3][6]); the tag also hashes the current
-  // block (cur_base, its history tag_ex_fh) and, except for self0, the previous block (prev_base)
+  // Index / tag builder for the 2-Ahead ITT (projects directly from unified ex_fh[2][6]); NO_MORSL (no prev_base salt)
   static FtbBlkIdx make_ahead_index(pc_t key_base, pc_t cur_base, const uint16_t ex_fh[EX_FH_K][EX_TN],
                                     const uint16_t (*tag_ex_fh)[EX_TN] = nullptr,
-                                    uint64_t prev_base = 0, bool is_self0 = false);
+                                    bool is_self0 = false);
 
   struct AhSlotTage {
     uint8_t pcpn = EX_TN;
@@ -813,7 +807,7 @@ struct BpuFtb {
 
   void ahead_dir_itt_select(pc_t cur_base, const uint16_t cur_ex_fh[EX_FH_K][EX_TN],
                             const FtbAhPipe &ah, AhDirIttOut &out, AhMeta *meta_out = nullptr,
-                            pc_t prev_base = 0, bool is_self0 = false) const;
+                            bool is_self0 = false) const;
 
   template <class GuessT>
   static void eval_ent(pc_t base, pc_t bnd, const FtbEnt &ent,
@@ -993,7 +987,7 @@ struct BpuFtb {
     AhDirIttOut self0_di{};
     const AhDirIttOut *di_ptr = &ah_di;
     if (!ah_v && r.self0_v) {
-      ahead_dir_itt_select(base, cur_ex_fh, r.self0_pipe, self0_di, ah_meta_out, 0, true);
+      ahead_dir_itt_select(base, cur_ex_fh, r.self0_pipe, self0_di, ah_meta_out, true);
       eff_ah_v = true;
       di_ptr = &self0_di;
       if (self0_used_out) *self0_used_out = true;

@@ -19,9 +19,9 @@ constexpr int BT_TN = BPU_BT_TN;              // 4
 constexpr int BT_SETS = BPU_BT_SETS;          // 512
 constexpr int BT_WAYS = BPU_BT_WAYS;          // 2
 constexpr uint32_t BT_MASK = BT_SETS - 1u;
-constexpr int BT_FH_K = 3;
-constexpr int BT_GHR_LEN[BT_TN] = {80, 180, 360, 700};
-constexpr int BT_FH_LEN[BT_FH_K] = {9, 12, 11};  // 9b idx + 12b tag1 + 11b tag2 -> 32b/table x 4 = 128b in u_rf_rec!
+constexpr int BT_FH_K = 2;
+constexpr int BT_GHR_LEN[BT_TN] = {80, 180, 320, 480};
+constexpr int BT_FH_LEN[BT_FH_K] = {10, 11};  // Coprime-to-3 2-copy FH (FH13: lcm(10,11)=110, 84b in u_rf_rec)
 constexpr uint16_t BT_TAG_MASK = (1u << BPU_BT_TAGB) - 1u;  // 0xfffu (12-bit tags)
 constexpr int BT_WRB_N = BPU_BT_WRB_N;        // 8
 constexpr int BT_WRBUF_N = BPU_BT_WRBUF_N;    // 4
@@ -38,8 +38,10 @@ inline BackTageIdx make_btage_index(uint64_t base, const uint16_t fh[BT_FH_K][BT
   const uint32_t wc = static_cast<uint32_t>(base >> 1);
   ix.w = wc;
   for (int t = 0; t < BT_TN; t++) {
-    ix.idx[t] = static_cast<uint16_t>((wc ^ (wc >> 9) ^ (wc >> 18) ^ uint32_t(fh[0][t])) & BT_MASK);
-    ix.tag[t] = static_cast<uint16_t>((wc ^ (wc >> 11) ^ uint32_t(fh[1][t]) ^ (uint32_t(fh[2][t]) << 1)) & BT_TAG_MASK);
+    const uint32_t tf0 = uint32_t(fh[0][t]) & 0x3ffu;
+    const uint32_t tf1 = uint32_t(fh[1][t]) & 0x7ffu;
+    ix.idx[t] = static_cast<uint16_t>((wc ^ (wc >> 9) ^ (wc >> 18) ^ tf0) & BT_MASK);
+    ix.tag[t] = static_cast<uint16_t>((wc ^ (wc >> 11) ^ (tf1 << 1) ^ ((tf1 >> 10) & 1u) ^ (tf0 << 2) ^ (tf0 >> 8)) & BT_TAG_MASK);
   }
   return ix;
 }
@@ -371,17 +373,13 @@ struct BackTage {
       st_wr++;
     }
 
-    // Priority 2: handle new T2 write (direct write if port still free, else enqueue into 4-entry WrBuf)
+    // Priority 2: always enqueue new T2 write into 4-entry WrBuf (zero T2->SRAM same-cycle direct write bypass!)
     if (has_new) {
       st_enq++;
       WrBufItem it{};
       it.wr_mask = wp.wr_mask;
       for (int t = 0; t < BT_TN; t++) it.ent[t] = wp.ent[t];
-      if (!port_used) {
-        commit_item(it);
-        port_used = true;
-        st_wr++;
-      } else if (wb_n < BT_WRBUF_N) {
+      if (wb_n < BT_WRBUF_N) {
         wb_q[(wb_h + wb_n) % BT_WRBUF_N] = it;
         wb_n++;
       } else {

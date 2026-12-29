@@ -630,7 +630,7 @@ void FrontChecker::comb() {
         if (!out.checker_out.predict_dir_corrected[i]) continue;
         const pc_t pc = fifo_head.pc[i]; const uint32_t inst = fifo_head.instructions[i];
         const pc_t tgt = (ty == PREDECODE_JALR) ? pc_t(grp_ptab.predict_next_fetch_address) : pc_t(fifo_head.predecode_target_address[i]);
-        out.pd_next.bits |= uint8_t(bpuf::hist_sym(pc, tgt)) << out.pd_next.nbits; out.pd_next.nbits += bpuf::HSYM_BITS;
+        out.pd_next.bits = bpuf::hist_sym(pc, tgt); out.pd_next.nbits = bpuf::HSYM_BITS;
         const uint32_t rd_ = (inst >> 7) & 31, rs1 = (inst >> 15) & 31;
         if (ty == PREDECODE_JAL && rd_ == 1) { out.pd_next.ras_op = 1; out.pd_next.ras_val = pc + ilen_of(fifo_head.is_rvc[i]); }
         else if (ty == PREDECODE_JALR && rd_ == 0 && rs1 == 1 && (inst >> 20) == 0) out.pd_next.ras_op = 2;

@@ -1,5 +1,6 @@
 #include "BackPorts.h"
 #include "FtqIbuf.h"
+#include "BPU/BPU.h"
 #include "types.h"
 
 #include <cstring>
@@ -349,12 +350,7 @@ void FtqIbuf::comb_train() {
       const pc_t epc = e.slot_pc[eoff];
       const bool ervc = static_cast<bool>(e.slot_rvc[eoff]);
       t.arch_taken_valid = true;
-      const uint32_t v = static_cast<uint32_t>(epc >> SLOT_SHIFT) ^
-                         static_cast<uint32_t>(e.next_pc >> SLOT_SHIFT) ^
-                         (static_cast<uint32_t>(epc >> SLOT_SHIFT) >> 7);
-      uint32_t r = 0;
-      for (int i = 0; i < 32; i += 3) r ^= (v >> i) & 7u;
-      t.arch_hsym = static_cast<uint8_t>(r);
+      t.arch_hsym = bpuf::hist_sym(epc, e.next_pc);
       if (ety == BR_CALL || ety == BR_ICALL) {
         t.arch_ras_op = 1;
         t.arch_ras_val = epc + ilen_of(ervc);

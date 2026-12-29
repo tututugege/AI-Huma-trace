@@ -43,26 +43,29 @@ void BpuFtb::btbx_decode_ent(pc_t base, const FtbEnt &in, FtbEnt &out) const {
 
 FtbBlkIdx BpuFtb::make_ahead_index(pc_t key_base, pc_t cur_base, const uint16_t ex_fh[EX_FH_K][EX_TN],
                                   const uint16_t (*tag_ex_fh)[EX_TN],
-                                  uint64_t prev_base, bool is_self0) {
+                                  bool is_self0) {
   FtbBlkIdx ix;
   const uint32_t wk = static_cast<uint32_t>(key_base >> SLOT_SHIFT);
   const uint32_t wc = static_cast<uint32_t>(cur_base >> SLOT_SHIFT);
   const uint16_t (*tfh)[EX_TN] = (tag_ex_fh != nullptr) ? tag_ex_fh : ex_fh;
-  const uint32_t sec = (!is_self0 && prev_base != 0)
-                           ? (static_cast<uint32_t>(prev_base >> 1) ^ static_cast<uint32_t>(prev_base >> 7))
-                           : 0u;
   const uint32_t self_xor = is_self0 ? 0x2aau : 0u;
   ix.w = wk;
   ix.base_idx = wk ^ (wk >> 11);
   for (int t = 0; t < TN; t++) {
     const int e = AH_EX_MAP[t];
+    const uint32_t tf0 = uint32_t(tfh[0][e]) & 0x7ffu;
+    const uint32_t tf1 = uint32_t(tfh[1][e]) & 0x3ffu;
+    const uint32_t th = rotl11(tf0, 5) ^ (tf1 << 1) ^ ((tf1 >> 9) & 1u);
     ix.idx[t] = wk ^ (wk >> 10) ^ uint32_t(ex_fh[0][e]);
-    ix.tag[t] = static_cast<uint16_t>((wc ^ (wc >> 10) ^ wk ^ uint32_t(tfh[1][e]) ^ (uint32_t(tfh[2][e]) << 1) ^ sec ^ self_xor) & FTB_TAGE_TAG_MASK);
+    ix.tag[t] = static_cast<uint16_t>((wc ^ (wc >> 10) ^ wk ^ th ^ self_xor) & FTB_TAGE_TAG_MASK);
   }
   for (int k = 0; k < ITT_MAX_EXT; k++) {
     const int e = ITT_EX_MAP4[k];
+    const uint32_t tf0 = uint32_t(tfh[0][e]) & 0x7ffu;
+    const uint32_t tf1 = uint32_t(tfh[1][e]) & 0x3ffu;
+    const uint32_t th = rotl11(tf0, 5) ^ (tf1 << 1) ^ ((tf1 >> 9) & 1u);
     ix.itt_idx[k] = wk ^ (wk >> 10) ^ uint32_t(ex_fh[0][e]);
-    ix.itt_tag[k] = static_cast<uint16_t>((wc ^ (wc >> 10) ^ wk ^ uint32_t(tfh[1][e]) ^ (uint32_t(tfh[2][e]) << 1) ^ sec ^ self_xor) & FTB_TAGE_TAG_MASK);
+    ix.itt_tag[k] = static_cast<uint16_t>((wc ^ (wc >> 10) ^ wk ^ th ^ self_xor) & FTB_TAGE_TAG_MASK);
   }
   return ix;
 }
@@ -77,14 +80,14 @@ void BpuFtb::ahead_read_tage_itt_ways(pc_t key_base, const uint16_t key_ex_fh[EX
 
 void BpuFtb::ahead_dir_itt_select(pc_t cur_base, const uint16_t cur_ex_fh[EX_FH_K][EX_TN],
                           const FtbAhPipe &ah, AhDirIttOut &out, AhMeta *meta_out,
-                          pc_t prev_base, bool is_self0) const {
+                          bool is_self0) const {
   out = AhDirIttOut{};
   if (meta_out) *meta_out = AhMeta{};
   if (!ah.valid) return;
   out.valid = true;
   const ExTageIdx ex_ix = make_ahead_ex_tage_index(ah.key_base, cur_base, ah.key_ex_fh, ah_ex_tage_.S,
-                                                   cur_ex_fh, prev_base, is_self0);
-  const FtbBlkIdx ix = make_ahead_index(ah.key_base, cur_base, ah.key_ex_fh, cur_ex_fh, prev_base, is_self0);
+                                                   cur_ex_fh, is_self0);
+  const FtbBlkIdx ix = make_ahead_index(ah.key_base, cur_base, ah.key_ex_fh, cur_ex_fh, is_self0);
   if (meta_out) std::memcpy(meta_out->train_idx, ex_ix.idx, sizeof ex_ix.idx);
   const bool path_bit = !is_self0 && ah.path_bit;
   if (meta_out) meta_out->path_bit = path_bit;
@@ -471,9 +474,8 @@ void BpuFtb::compute_commit_plan(const FtbBlkRec &rc, const FtbTrkBr &b, CommitP
     const bool is_s0 = !rc.ah_v && rc.ah_self0;
     const pc_t kbase = is_s0 ? rc.base : rc.ah_key_base;
     const uint16_t (*kfh)[EX_TN] = is_s0 ? rc.ex_fh : rc.ah_key_ex_fh;
-    const pc_t pbase = is_s0 ? 0 : rc.prev_base;
     if (b.type == BR_DIRECT && any_v && sl >= 0) {
-      ExTageIdx aex = make_ahead_ex_tage_index(kbase, rc.base, kfh, ah_ex_tage_.S, rc.ex_fh, pbase, is_s0);
+      ExTageIdx aex = make_ahead_ex_tage_index(kbase, rc.base, kfh, ah_ex_tage_.S, rc.ex_fh, is_s0);
       {
         if (std::memcmp(rc.train_idx, aex.idx, sizeof aex.idx)) std::abort();
         std::memcpy(aex.idx, rc.train_idx, sizeof aex.idx);
@@ -494,7 +496,7 @@ void BpuFtb::compute_commit_plan(const FtbBlkRec &rc, const FtbTrkBr &b, CommitP
       p.tage_upd.meta = rc.ah_ex_tage_meta.s[sl];
     }
     if (br_ind(b.type) && b.actual_dir) {
-      FtbBlkIdx aix = make_ahead_index(kbase, rc.base, kfh, rc.ex_fh, pbase, is_s0);
+      FtbBlkIdx aix = make_ahead_index(kbase, rc.base, kfh, rc.ex_fh, is_s0);
       const auto wk = static_cast<uint32_t>(kbase >> SLOT_SHIFT);
       for (int k=0; k<ITT_MAX_EXT; ++k) {
         const auto idx = (rc.train_idx[ITT_EX_MAP4[k]] ^ (wk >> 10) ^ (wk >> 11)) & BlockItt::mask;
@@ -530,7 +532,7 @@ void BpuFtb::compute_commit_plan(const FtbBlkRec &rc, const FtbTrkBr &b, CommitP
       p.sc_upd.slot = sl;
       p.sc_upd.real_dir = b.actual_dir;
       p.sc_upd.ix = sc_.make_idx(static_cast<uint32_t>(rc.base >> SLOT_SHIFT),
-                                 rc.sc_fh, rc.sc_cghr, rc.sc_bw_hist, rc.sc_imli, rc.sc_blk_lht);
+                                 rc.sc_fh, rc.sc_cghr, rc.sc_bw_hist, rc.sc_imli);
       const bool use_bt_ctx = slot_meta_ok && rc.bt_meta.valid && rc.bt_meta.s[sl].used;
       if (use_bt_ctx) {
         p.sc_upd.prov_hit = true;

@@ -11,14 +11,11 @@ namespace bpuf {
 
 constexpr int NB = BPU_BANK_NUM, FW = FETCH_WIDTH, CW = COMMIT_WIDTH, TN = TN_MAX;
 
-// Global history holds one symbol of HSYM_BITS bits (folded from pc and target) per TAKEN branch.
+// Global history shifts by HSYM_BITS=3 per TAKEN branch and XORs an 8-bit PC-only linear PHR footprint (FH13).
 constexpr int HSYM_BITS = 3;
-inline uint8_t hist_sym(pc_t bpc, pc_t tgt) {
-  constexpr int hs = HSYM_BITS;
-  const uint32_t v = (bpc >> SLOT_SHIFT) ^ (tgt >> SLOT_SHIFT) ^ ((bpc >> SLOT_SHIFT) >> 7);
-  uint32_t r = 0;
-  for (int i = 0; i < 32; i += hs) r ^= (v >> i) & ((1u << hs) - 1);
-  return uint8_t(r);
+inline uint8_t hist_sym(pc_t bpc, pc_t /*tgt*/ = 0) {
+  const uint32_t pcw = static_cast<uint32_t>(bpc >> SLOT_SHIFT);
+  return static_cast<uint8_t>((pcw ^ (pcw >> 8)) & 0xffu);
 }
 
 inline bool br_ind(int t) { return t == BR_IDIRECT || t == BR_ICALL; }

@@ -31,7 +31,7 @@ namespace bpuf {
 constexpr int MAIN_LAT = 2;              // S0 -> S1 -> S2 (main eval) -> S3 (pure-FF patch)
 inline int cfg_pair() { return 1; }
 constexpr int PQ = 64;                   // PTAB checkpoint records
-constexpr int HR_BITS = BPU_HR_BITS;     // 1024-bit unified circular GHR ring (ExTAGE<=178, SC<=40, BackTAGE<=700)
+constexpr int HR_BITS = BPU_HR_BITS;     // 512-bit unified circular GHR ring (ExTAGE<=178, SC<=40, BackTAGE<=480)
 constexpr uint32_t HR_MASK = HR_BITS - 1u;
 
 struct HistRing {
@@ -42,45 +42,103 @@ struct HistRing {
   uint16_t bt_fh[BT_FH_K][BT_TN] = {};
 
   bool back(uint32_t k) const { const uint32_t p = (head - 1 - k) & HR_MASK; return (bits[p >> 6] >> (p & 63)) & 1; }
-  void push(bool dir) {
+  uint8_t tail8() const {
+    uint8_t v = 0;
+    for (uint32_t j = 0; j < 8; j++) v |= static_cast<uint8_t>(uint32_t(back(j)) << j);
+    return v;
+  }
+  void set_tail8(uint8_t v) {
+    for (uint32_t j = 0; j < 8; j++) {
+      const uint32_t p = (head - 1u - j) & HR_MASK;
+      const uint64_t b = (uint64_t((v >> j) & 1u)) << (p & 63);
+      bits[p >> 6] = (bits[p >> 6] & ~(1ull << (p & 63))) | b;
+    }
+  }
+  // Overlapping PHR update (FH13): shift history by `sh=3` bits and XOR 8-bit PC-only linear footprint `fp` into newest 8 bits.
+  void push_phr(uint8_t fp, int sh = HSYM_BITS) {
+    auto rotl_w = [](uint32_t v, uint32_t s, uint32_t w) -> uint32_t {
+      const uint32_t m = (1u << w) - 1u;
+      v &= m;
+      s %= w;
+      return ((v << s) | (v >> (w - s))) & m;
+    };
+    uint32_t ex_ob[EX_TN][4] = {};
+    uint32_t sc_ob[SC_GEHL_N][4] = {};
+    uint32_t bt_ob[BT_TN][4] = {};
     for (int i = 0; i < EX_TN; i++) {
-      const uint32_t p = (head - uint32_t(EX_GHR_LEN[i])) & HR_MASK;
-      const uint32_t ob = (bits[p >> 6] >> (p & 63)) & 1u;
-      for (int k = 0; k < EX_FH_K; k++) {
-        const uint32_t len = uint32_t(EX_FH_LEN[k]);
-        uint32_t v = ex_fh[k][i];
-        const uint32_t hi = (v >> (len - 1)) & 1u;
-        v = ((v << 1) & ((1u << len) - 1u)) | (uint32_t(dir) ^ hi);
-        v ^= ob << (uint32_t(EX_GHR_LEN[i]) % len);
-        ex_fh[k][i] = static_cast<uint16_t>(v);
+      const uint32_t gl = uint32_t(EX_GHR_LEN[i]);
+      for (int m = 0; m < sh; m++) {
+        const uint32_t p = (head - gl + uint32_t(m)) & HR_MASK;
+        ex_ob[i][m] = (bits[p >> 6] >> (p & 63)) & 1u;
       }
     }
     for (int g = 0; g < SC_GEHL_N; g++) {
-      const uint32_t p = (head - uint32_t(SC_GHR_LEN[g])) & HR_MASK;
-      const uint32_t ob = (bits[p >> 6] >> (p & 63)) & 1u;
-      const uint32_t len = uint32_t(SC_FH_LEN);
-      uint32_t v = sc_fh[g];
-      const uint32_t hi = (v >> (len - 1)) & 1u;
-      v = ((v << 1) & ((1u << len) - 1u)) | (uint32_t(dir) ^ hi);
-      v ^= ob << (uint32_t(SC_GHR_LEN[g]) % len);
-      sc_fh[g] = static_cast<uint16_t>(v);
+      const uint32_t gl = uint32_t(SC_GHR_LEN[g]);
+      for (int m = 0; m < sh; m++) {
+        const uint32_t p = (head - gl + uint32_t(m)) & HR_MASK;
+        sc_ob[g][m] = (bits[p >> 6] >> (p & 63)) & 1u;
+      }
     }
     for (int i = 0; i < BT_TN; i++) {
       const uint32_t gl = uint32_t(BT_GHR_LEN[i]);
-      const uint32_t p = (head - gl) & HR_MASK;
-      const uint32_t ob = (bits[p >> 6] >> (p & 63)) & 1u;
+      for (int m = 0; m < sh; m++) {
+        const uint32_t p = (head - gl + uint32_t(m)) & HR_MASK;
+        bt_ob[i][m] = (bits[p >> 6] >> (p & 63)) & 1u;
+      }
+    }
+    // Shift ring by `sh` zero bits, then XOR 8-bit `fp` into newest 8 bits (j=0 -> newest head-1)
+    for (int m = 0; m < sh; m++) {
+      const uint32_t p = (head + uint32_t(m)) & HR_MASK;
+      bits[p >> 6] &= ~(1ull << (p & 63));
+    }
+    head = (head + uint32_t(sh)) & HR_MASK;
+    for (int j = 0; j < 8; j++) {
+      if ((fp >> j) & 1u) {
+        const uint32_t p = (head - 1u - uint32_t(j)) & HR_MASK;
+        bits[p >> 6] ^= (1ull << (p & 63));
+      }
+    }
+    // Exact folded history update (short tables L<8 read newest L bits directly; L>=8 use rotl ^ ob ^ fp)
+    for (int i = 0; i < EX_TN; i++) {
+      const uint32_t gl = uint32_t(EX_GHR_LEN[i]);
+      if (gl < 8u) {
+        uint32_t exact = 0;
+        for (uint32_t j = 0; j < gl; j++) exact |= (uint32_t(back(j)) << j);
+        for (int k = 0; k < EX_FH_K; k++) ex_fh[k][i] = static_cast<uint16_t>(exact);
+      } else {
+        for (int k = 0; k < EX_FH_K; k++) {
+          const uint32_t len = uint32_t(EX_FH_LEN[k]);
+          uint32_t v = rotl_w(ex_fh[k][i], uint32_t(sh), len);
+          for (int m = 0; m < sh; m++) v ^= ex_ob[i][m] << ((gl - 1u - uint32_t(m) + uint32_t(sh)) % len);
+          v ^= uint32_t(fp);
+          ex_fh[k][i] = static_cast<uint16_t>(v);
+        }
+      }
+    }
+    for (int g = 0; g < SC_GEHL_N; g++) {
+      const uint32_t gl = uint32_t(SC_GHR_LEN[g]);
+      if (gl < 8u) {
+        uint32_t exact = 0;
+        for (uint32_t j = 0; j < gl; j++) exact |= (uint32_t(back(j)) << j);
+        sc_fh[g] = static_cast<uint16_t>(exact);
+      } else {
+        const uint32_t len = uint32_t(SC_FH_LEN);
+        uint32_t v = rotl_w(sc_fh[g], uint32_t(sh), len);
+        for (int m = 0; m < sh; m++) v ^= sc_ob[g][m] << ((gl - 1u - uint32_t(m) + uint32_t(sh)) % len);
+        v ^= uint32_t(fp);
+        sc_fh[g] = static_cast<uint16_t>(v);
+      }
+    }
+    for (int i = 0; i < BT_TN; i++) {
+      const uint32_t gl = uint32_t(BT_GHR_LEN[i]);
       for (int k = 0; k < BT_FH_K; k++) {
         const uint32_t len = uint32_t(BT_FH_LEN[k]);
-        uint32_t v = bt_fh[k][i];
-        const uint32_t hi = (v >> (len - 1)) & 1u;
-        v = ((v << 1) & ((1u << len) - 1u)) | (uint32_t(dir) ^ hi);
-        v ^= ob << (gl % len);
+        uint32_t v = rotl_w(bt_fh[k][i], uint32_t(sh), len);
+        for (int m = 0; m < sh; m++) v ^= bt_ob[i][m] << ((gl - 1u - uint32_t(m) + uint32_t(sh)) % len);
+        v ^= uint32_t(fp);
         bt_fh[k][i] = static_cast<uint16_t>(v);
       }
     }
-    const uint32_t p = head;
-    bits[p >> 6] = (bits[p >> 6] & ~(1ull << (p & 63))) | (uint64_t(dir) << (p & 63));
-    head = (head + 1) & HR_MASK;
   }
 };
 
@@ -107,16 +165,16 @@ struct RasQ {
   }
 };
 
-// Stored in u_rf_rec[256]: 337b (main) + 2b (head 8->10) + 52b (SC) + 128b (BackTAGE bt_fh) = 519b <= 4x140 = 560b!
 struct Ckpt {
   pc_t base = 0;
   uint32_t head = 0;
-  uint16_t ex_fh[EX_FH_K][EX_TN] = {};
+  uint16_t ex_fh[EX_FH_K][EX_TN] = {};    // 6x(11+10) = 126b
   uint16_t sc_fh[SC_GEHL_N] = {};         // sc_fh[0] exact 4b + sc_fh[1..2] 2x9b = 22b
-  uint16_t bt_fh[BT_FH_K][BT_TN] = {};    // 4x(9+12+11) = 128b
+  uint16_t bt_fh[BT_FH_K][BT_TN] = {};    // 4x(10+11) = 84b
   uint16_t cghr = 0;                      // 12b
   uint16_t bw_hist = 0;                   // 10b
   uint8_t imli = 0;                       // 8b
+  uint8_t phr_tail = 0;                   // 8b exact G[0..7] for overlapping PHR rollback
   uint8_t ras_tosr = 0, ras_tosw = 0, ras_cnt = 0;
   target_addr_t ras_top = 0;
   bool ah_v = false;
@@ -166,7 +224,6 @@ struct AatPred {
   bool rvc = false;
   bool carried = false;
   uint8_t hbits = 0;
-  uint8_t pc_hbits = 0;
   uint8_t cghr_n = 0;
   uint8_t cghr_bits = 0;
   uint8_t sc_br_bwd = 0;
@@ -200,14 +257,13 @@ inline S0Guess aat_pred_to_s0(pc_t base, pc_t bnd, const AatPred &p, uint8_t rcn
                        ? (base - SLOT_BYTES)
                        : (base + static_cast<pc_t>(p.slot) * SLOT_BYTES);
   g.nbits = HSYM_BITS;
+  g.bits = p.hbits; // FH13: pure PC-only linear PHR footprint (zero target/RAS dependency!)
   if (p.type == BR_RET && rcnt > 0) {
     g.next = rtop;
-    g.bits = static_cast<uint8_t>(p.pc_hbits ^ hist_sym(0, rtop));
     g.ras_op = 2;
     g.ras_val = 0;
   } else {
     g.next = sv39_va_roundtrip(p.next);
-    g.bits = p.hbits;
     if (br_call(p.type)) { g.ras_op = 1; g.ras_val = bpc + ilen_of(p.rvc); }
     else if (p.type == BR_RET) { g.ras_op = 2; g.ras_val = 0; }
     else { g.ras_op = 0; g.ras_val = 0; }
@@ -227,12 +283,6 @@ inline AatPred make_aat_pred(pc_t base, const OutT &o) {
   p.rvc = o.rvc;
   p.carried = o.carried;
   p.hbits = o.taken ? o.bits : 0;
-  if (o.taken) {
-    const pc_t bpc = (o.slot == 0 && o.carried)
-                         ? (base - SLOT_BYTES)
-                         : (base + static_cast<pc_t>(o.slot) * SLOT_BYTES);
-    p.pc_hbits = hist_sym(bpc, 0);
-  }
   p.cghr_n = o.cghr_n;
   p.cghr_bits = o.cghr_bits;
   p.sc_br_bwd = o.sc_br_bwd;
@@ -248,14 +298,13 @@ struct Blk {
   bool s0_aftb_inv_v = false;
   uint8_t s0_aftb_inv_way = 0;
   pc_t ah_key_base = 0;
-  pc_t prev_base = 0;
+  pc_t prev_base = 0;  // Kept only for s1_m1_ok A0(M-1) matching (MORSL removed)
   uint16_t ah_key_ex_fh[EX_FH_K][EX_TN] = {};
   pc_t base = 0, bnd = 0;
   S0Guess g;
   Ckpt ck;
   BpuFtb::AhDirIttOut ah_dir_itt{};
   BpuFtb::AhMeta ah_meta{};
-  uint16_t s0_blk_lht = 0;  // 10-bit pre-update blk_lht value (exact O(1) undo on S2/S3 ovr; 0 640b snapshots!)
 };
 
 struct RecP {
@@ -293,7 +342,6 @@ struct AatS3Pipe {
   uint16_t alt_ex_fh[EX_FH_K][EX_TN] = {};
   FtbEnt alt_ent{};
   FtbAhPipe ah_m1{};
-  pc_t ob_base = 0;
   uint8_t ob_ras_cnt = 0;
   target_addr_t ob_ras_top = 0;
 };
@@ -363,7 +411,6 @@ class BpuPipe {
     uint16_t spec_cghr = 0, arch_cghr = 0;
     uint16_t spec_bw_hist = 0, arch_bw_hist = 0;
     uint8_t spec_imli = 0, arch_imli = 0;
-    ScBlkLhtArr spec_blk_lht{}, arch_blk_lht{};
     RasQ sras;
     RasC aras;
     // 1-entry pending Main FTB write buffer (prediction reads always win the 1RW banks)
@@ -592,12 +639,14 @@ class BpuPipe {
     c.cghr = cghr;
     c.bw_hist = bw_hist;
     c.imli = imli;
+    c.phr_tail = h.tail8();
     c.ras_tosr = r.tosr; c.ras_tosw = r.tosw; c.ras_cnt = r.cnt; c.ras_top = r.top();
     return c;
   }
 
   static void restore(const Ckpt &c, HistRing &h, RasQ &r, uint16_t &cghr, uint16_t &bw_hist, uint8_t &imli) {
     h.head = c.head;
+    h.set_tail8(c.phr_tail);
     std::memcpy(h.ex_fh, c.ex_fh, sizeof(h.ex_fh));
     std::memcpy(h.sc_fh, c.sc_fh, sizeof(h.sc_fh));
     std::memcpy(h.bt_fh, c.bt_fh, sizeof(h.bt_fh));
@@ -608,14 +657,13 @@ class BpuPipe {
   }
 
   static void push_bits(uint8_t nbits, uint8_t bits, uint8_t rop, target_addr_t rval, HistRing &h, RasQ &r) {
-    for (int i = 0; i < nbits; i++) h.push((bits >> i) & 1);
+    if (nbits > 0) h.push_phr(bits, nbits);
     if (rop == 1) r.push(rval); else if (rop == 2) r.pop();
   }
 
   static void push_arch(HistRing &a, pc_t pc, bool taken, pc_t tgt, uint8_t ty) {
     if (ty == BR_NONCTL || !taken) return;
-    const uint8_t b = hist_sym(pc, tgt);
-    for (int i = 0; i < hsym_; i++) a.push((b >> i) & 1);
+    a.push_phr(hist_sym(pc, tgt), hsym_);
   }
 
   template <class A, class B>
@@ -637,7 +685,7 @@ class BpuPipe {
   static void fill_ftb_rec(FtbBlkRec &dst, uint16_t id, pc_t base, const Ckpt &ck,
                            bool ah_v, pc_t ah_key_base, const uint16_t ah_key_ex_fh[EX_FH_K][EX_TN],
                            const BpuFtb::S2Meta &s2m, const BpuFtb::AhMeta &ahm,
-                           bool ah_self0, pc_t prev_base, uint16_t blk_lht,
+                           bool ah_self0,
                            uint8_t sc_pm, uint8_t sc_lm, const BackTage::Meta &btm);
 
  public:
