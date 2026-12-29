@@ -213,6 +213,21 @@ struct PS3Pend {
   wire<1> syn_nopa = 0;
   uint32_t syn_ppnh5_mask = 0;
 };
+// WCB_1C: 1-cycle registered Cycle-3 recovery action (breaks u_wcb/line_q & l3_paddr_q -> u_core -> u_ldq)
+struct PC3Act {
+  uint8_t en = 0;
+  uint8_t ldq = 0;
+  uint8_t st = 0;
+  uint8_t set_park = 0;
+  uint8_t rcause = 0;
+  uint8_t blk = 0;
+  uint8_t rwait = 0;
+  uint8_t set_rtype = 0;
+  uint8_t rtype = 0;
+  uint8_t set_utag_rep = 0;
+  uint8_t set_no_l1_spec = 0;
+  uint8_t set_miss = 0;
+};
 // A1-v2: 1-entry shadow of WCB line drained to SWB at C2->C3 (guards C3 WCB lookup vs C2 drain)
 struct PWcbDrainPrev {
   bool valid = false;
@@ -296,6 +311,9 @@ struct LsuPipeState {
   PL2B l2b[LD];
   PL3 l3[LD];
   PS3Pend s3_pend[LD];                      // A1-v2: C2->C3 sidecar for non-l3 loads (DTLB/WCB/synonym)
+  PC3Act c3_l3_act[LD] = {};                // WCB_1C: 1-cycle registered C3 recovery actions for L_WB3
+  PC3Act c3_sp_act[LD] = {};                // WCB_1C: 1-cycle registered C3 s3_pend actions for L_DCW
+  PC3Act c3_s3_act[LD] = {};                // WCB_1C: 1-cycle registered C3 dcl_s3 actions for L_DCW
   PWcbDrainPrev wcb_drain_prev;             // A1-v2: 1-cycle shadow of drained WCB slot (C3 WCB race guard)
   PCn cn[LD];
   PRp rp[RP_MAX];

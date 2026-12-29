@@ -624,12 +624,15 @@ struct LsuExeIO {
 
   struct LsuExeRespEntry {
     wire<1> valid = {};
+    bool from_l3 = false;   // true iff driven by lp_l3 direct writeback (not WBP/SC/AMO)
     Uop uop = {};
   };
 
   LsuExeRespEntry wb_req[LSU_LOAD_WB_WIDTH] = {};
   LsuExeRespEntry sta_wb_req[LSU_STA_COUNT] = {};
   LsuVioReq vio_req[LSU_STA_COUNT] = {};  // LSU_RAWQ: oldest RAW-violating load per STA check port
+  bool l3_busy_fail[LSU_LOAD_WB_WIDTH] = {};       // diag: busy[p] && s3_fail on lp_l3
+  uint16_t l3_fail_preg[LSU_LOAD_WB_WIDTH] = {};   // diag: dest_preg of failed lp_l3
 };
 
 // Dispatch -> LSU: the LSQ allocations of the fired loads and stores; the LSU reads the instruction's fields (ROB entry,

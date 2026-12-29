@@ -26,6 +26,10 @@ struct SimEnv {
   bool fpr_dump = false;             // FPR_DUMP=<from>:<to>: the events of these cycles (FPRRAW)
   unsigned fpr_from = 1, fpr_to = 0;
   bool tb_trace_commit = false;      // TB_TRACE_COMMIT: [COMMIT] per committed instruction
+  // Fast Track 3 LSU 25-lv closure experiments (default OFF)
+  bool wcb_1c = false;               // WCB_1C=1: 1-cycle reg on C3 recovery (c3_act) + drop comb ev_ret in wake_loads
+  bool wbd_busy_rem = false;         // WBD_BUSY_REM=1: lp_wb rem_ge1/rem_ge2 uses pure-FF wbd_busy instead of wbd_v
+  bool lsu_byp_chk = false;          // LSU_BYP_CHK=1: count RR bypass hits on L3 vs WBP/SC/AMO vs failed L3
 
   SimEnv() {
     if (const char *v = std::getenv("SIM_MAX_CYCLES")) { sim_max_cycles_set = true; sim_max_cycles = std::atoll(v); }
@@ -40,6 +44,9 @@ struct SimEnv {
     if (const char *v = std::getenv("FPR")) { fpr = std::atoi(v) > 0; if (fpr) fpr_bin = static_cast<unsigned>(std::atoi(v)); }
     if (const char *v = std::getenv("FPR_DUMP")) { unsigned f = 0, t = 0; if (std::sscanf(v, "%u:%u", &f, &t) == 2) { fpr_from = f; fpr_to = t; fpr_dump = true; } }
     tb_trace_commit = std::getenv("TB_TRACE_COMMIT") != nullptr;
+    if (const char *v = std::getenv("WCB_1C")) wcb_1c = v[0] == '1';
+    if (const char *v = std::getenv("WBD_BUSY_REM")) wbd_busy_rem = v[0] == '1';
+    if (const char *v = std::getenv("LSU_BYP_CHK")) lsu_byp_chk = v[0] == '1';
   }
 };
 

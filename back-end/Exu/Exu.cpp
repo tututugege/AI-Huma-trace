@@ -6,6 +6,7 @@
 #include "MsData.h"
 #include "util.h"
 #include "config.h"
+#include "env.h"
 #include "trace_hook.h"
 #include <cstring>
 
@@ -661,6 +662,31 @@ void Exu::seq() {
     const auto &re = q_.rr_q.iss_entry[p];
     if (!re.valid || (re.spec_mask & cn_mask) || (out.exe2iss.rf_cancel_mask & (1u << p))) continue;
     if (is_br_killed(re.uop, (*in.dec_bcast))) continue;
+    if (sim_env().lsu_byp_chk) {
+      struct LsuBypStat {
+        uint64_t l3_hits = 0, wbp_hits = 0, fail_hits = 0;
+        ~LsuBypStat() {
+          std::fprintf(stderr, "[LSU_BYP_CHK] l3_hits=%llu wbp_sc_amo_hits=%llu l3_fail_hits=%llu\n",
+                       (unsigned long long)l3_hits, (unsigned long long)wbp_hits, (unsigned long long)fail_hits);
+        }
+      };
+      static LsuBypStat st;
+      const UopS &us = *re.uop.operator->();
+      auto chk_src = [&](bool en, uint32_t preg) {
+        if (!en || preg == 0) return;
+        for (int k = 0; k < LSU_LOAD_WB_WIDTH; k++) {
+          const auto &w = in.lsu2exe->wb_req[k];
+          if (w.valid && w.uop.dest_en && w.uop->dest_preg == preg) {
+            if (w.from_l3) st.l3_hits++;
+            else st.wbp_hits++;
+          }
+          if (in.lsu2exe->l3_busy_fail[k] && in.lsu2exe->l3_fail_preg[k] == preg) st.fail_hits++;
+        }
+      };
+      chk_src(static_cast<bool>(us.src1_en), us.src1_preg);
+      chk_src(static_cast<bool>(us.src2_en), us.src2_preg);
+      chk_src(static_cast<bool>(us.src3_en), us.src3_preg);
+    }
     port_slot_valid[p] = true;
     ExuInst &slot = port_slot[p];
     slot = ExuInst(re.uop);   // (there is no register file: the operand values are facts of the trace)

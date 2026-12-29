@@ -42,6 +42,9 @@ void RealLsu::cal() {
   for (int k = 0; k < LD; k++) pnxt.l2b[k] = {};
   for (int k = 0; k < LD; k++) pnxt.l3[k] = {};
   for (int k = 0; k < LD; k++) pnxt.s3_pend[k] = {};
+  for (int k = 0; k < LD; k++) pnxt.c3_l3_act[k] = {};
+  for (int k = 0; k < LD; k++) pnxt.c3_sp_act[k] = {};
+  for (int k = 0; k < LD; k++) pnxt.c3_s3_act[k] = {};
   pnxt.wcb_drain_prev = {};
   for (int k = 0; k < LD; k++) pnxt.cn[k] = {};
   for (int k = 0; k < STA; k++) pnxt.sta_chk[k] = {};

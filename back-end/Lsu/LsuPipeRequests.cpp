@@ -644,10 +644,11 @@ void RealLsu::wake_loads() {
       }
       break;
     }
-    case RC_ADDR:
-      if ((ev_sta | pw.ev_ret) & b) {  // STA broadcast: confirm against the store now (same decision as L2)
+    case RC_ADDR: {
+      const stq_mask_t ev_ret_eff = sim_env().wcb_1c ? stq_mask_t(0) : pw.ev_ret;
+      if ((ev_sta | ev_ret_eff) & b) {  // STA broadcast: confirm against the store now (same decision as L2)
         const PStq &s = pq_.stq.q(er.blk_idx);   // registered store (no same-cycle bypass)
-        const Conf c = stlf_confirm(er, s, alive_b && !(pw.ev_ret & b));  // B
+        const Conf c = stlf_confirm(er, s, alive_b && !(ev_ret_eff & b));  // B
         PLdq &e = pq_.ldq.w(i);
         if (e.mdp_blk && c != CF_NOADDR) {
           if (c == CF_REPLAY) g_pmu_back.mdp_false_wait++;
@@ -671,20 +672,24 @@ void RealLsu::wake_loads() {
         e.st = L_RDY;
       }
       break;
+    }
     case RC_HOLD: {
       const PStq &s = pq_.stq.q(er.blk_idx);
       const bool sc_ok = s.lrsc && (s.sc_pass || s.suppress);
-      if (((pw.ev_ret | pw.ev_sc) & b) || !alive_b || sc_ok) pq_.ldq.w(i).st = L_RDY;
+      const stq_mask_t ev_ret_eff = sim_env().wcb_1c ? stq_mask_t(0) : pw.ev_ret;
+      if (((ev_ret_eff | pw.ev_sc) & b) || !alive_b || sc_ok) pq_.ldq.w(i).st = L_RDY;
       break;
     }
-    case RC_DATA:
+    case RC_DATA: {
+      const stq_mask_t ev_ret_eff = sim_env().wcb_1c ? stq_mask_t(0) : pw.ev_ret;
       if (ev_data & b) {
         const PStq &s = pq_.stq.q(er.blk_idx);
         ms_capture_forward(ms_ldq_[i], er, s, ms_stq_[er.blk_idx]);
         pq_.ldq.w(i).st = L_WBP;  // the STD write is forwarded straight to the write-back (decision was already made at L2)
-      } else if ((pw.ev_ret & b) || !alive_b || pq_.stq.q(er.blk_idx).data_v)
+      } else if ((ev_ret_eff & b) || !alive_b || pq_.stq.q(er.blk_idx).data_v)
         pq_.ldq.w(i).st = L_RDY;
       break;
+    }
     case RC_SBUF:
       if (er.blk_idx < LSU_WCB_ENTRIES) {
         if (((pw.wcb_drain_hit_mask >> er.blk_idx) & 1u) || pq_.wcb.q(er.blk_idx).st == WCB_INVALID) {
