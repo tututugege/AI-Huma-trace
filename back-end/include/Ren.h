@@ -28,6 +28,34 @@ template <int NA, int NP> struct RenDomain {
   void restore_arch() { std::memcpy(spec, arch, sizeof(spec)); head = head_commit; }   // a flush
 };
 
+// Per-bank INT free list with explicit wrap bit (supports 0..NP_B free entries unambiguously).
+template <int NP_B> struct RenBankFl {
+  static_assert(is_power_of_two_u64(NP_B), "RenBankFl size must be a power of two");
+  static constexpr int kMask = NP_B - 1;
+  static constexpr int kModMask = 2 * NP_B - 1;
+  reg<PRF_IDX_WIDTH> free_list[NP_B] = {};
+  int head = 0, head_commit = 0, tail = 0;
+
+  static int dist(int from, int to) { return (to - from) & kModMask; }
+  int free_count() const { return dist(head, tail); }
+  void reset(int bank, int na, int np) {
+    int n = 0;
+    for (int p = na; p < np; p++) {
+      if ((p & (PRF_BANK_NUM - 1)) == bank) free_list[n++] = p;
+    }
+    head = head_commit = 0;
+    tail = n;
+  }
+  void take() { Assert(head != tail && "RenBankFl: allocate when empty"); head = (head + 1) & kModMask; }
+  void reclaim(int old) {
+    Assert(dist(head_commit, tail) < NP_B && "RenBankFl: reclaim overflow");
+    free_list[tail & kMask] = old;
+    tail = (tail + 1) & kModMask;
+  }
+  void commit_alloc() { Assert(head_commit != head && "RenBankFl: commit_alloc when empty"); head_commit = (head_commit + 1) & kModMask; }
+  void restore_arch() { head = head_commit; }
+};
+
 // Rename. Contract (checked by scripts/comb/comb_graph.py against the code): the signals each phase reads (in) and writes
 // (out), and the outputs only this module drives.
 //   CONTRACT comb_rename  in: in.prf2ren  out: out.ren2dis out.ren2prf out.ren2rob
@@ -49,6 +77,7 @@ public:
     reg<PRF_IDX_WIDTH> f_spec[FP_ARF_NUM] = {};
     reg<PRF_IDX_WIDTH> x_head = 0;
     reg<PRF_IDX_WIDTH> f_head = 0;
+    int x_b_head[PRF_BANK_NUM] = {};
   };
 
   void comb_rename();  // allocate the destination registers and rename the group of q.inst_r -> ren2dis
@@ -85,6 +114,8 @@ public:
     reg<1> inst_valid[DECODE_WIDTH];
     IntDomain x;
     FpDomain f;
+    RenBankFl<PRF_NUM / PRF_BANK_NUM> xb[PRF_BANK_NUM];
+    uint8_t rr_all = 0, rr_alu = 0, rr_ld = 0;
     int arch_cnt[PRF_NUM];      // move elimination: number of x.arch entries that name each integer tag (freed at 0)
     reg<1> cnt_pipe_valid[COMMIT_WIDTH];            // 1-cycle pipelined commit -> ren_arch_cnt (cuts u_rob -> u_ren/u_cnt)
     reg<PRF_IDX_WIDTH> cnt_pipe_dest[COMMIT_WIDTH];

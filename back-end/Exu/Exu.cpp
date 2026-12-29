@@ -7,6 +7,7 @@
 #include "util.h"
 #include "config.h"
 #include "env.h"
+#include "IntWbankExp.h"
 #include "trace_hook.h"
 #include <cstring>
 
@@ -296,6 +297,10 @@ void Exu::ready() {
         Assert(q_.rr_q.iss_entry[reqs[r].owner_port].rf_park && "PRF bank cancel on non-parked uop");
         rf_cn |= (1u << reqs[r].owner_port);
       }
+    }
+    if (rf_cn != 0 && int_wbank_exp().stats) {
+      g_int_wbank_stats.int_rf_cancel_cyc++;
+      g_int_wbank_stats.int_rf_cancel_uops += static_cast<uint64_t>(__builtin_popcount(rf_cn));
     }
 
     // EXP-121 flagship: 2-Bank x 4R/bank FP PRF bank arbitration (10R: dead Port 15 fsrc3 pruned; zero collector
@@ -620,6 +625,59 @@ void Exu::seq() {
     q_.wb_pipe_q[ALU_NUM + k] = {wen, preg, wide, static_cast<uint16_t>(e.uop->rob_idx), static_cast<bool>(e.uop->rob_flag), val};
   }
   q_.wb_pipe_q[ALU_NUM + LSU_LOAD_WB_WIDTH] = in.rob_bcast->flush ? WbPipeEntry{} : wb_exu_cur_[ALU_NUM];
+  // INT write-bank instrumentation & invariant verification
+  {
+    const auto &wcfg = int_wbank_exp();
+    if (wcfg.stats || wcfg.any_on()) {
+      uint32_t exu_b[PRF_BANK_NUM] = {}, lsu_b[PRF_BANK_NUM] = {}, f2i_b[PRF_BANK_NUM] = {};
+      for (int l = 0; l < INT_WB_LANES; l++) {
+        const auto &w = q_.wb_pipe_q[l];
+        if (!w.wen || w.preg == 0 || w.preg >= PRF_NUM) continue;
+        const int b = w.preg & (PRF_BANK_NUM - 1);
+        g_int_wbank_stats.bank_wr_tot[b]++;
+        if (l < ALU_NUM) {
+          exu_b[b]++;
+          if (wcfg.ren_bal > 0) {
+            if (wcfg.iq_mode == 1) {
+              if (l == 0 || l == 1 || l == 4) Assert((b == 0 || b == 1) && "INT 2+2: IQ_INT wrote bank 2/3");
+              else Assert((b == 2 || b == 3) && "INT 2+2: IQ_INT1 wrote bank 0/1");
+            } else if (wcfg.iq_mode >= 2) {
+              if (l < 4) Assert(b == l && "INT 1:1: ALU port wrote wrong bank");
+              else if (l == 4) Assert((b == 0 || b == 1) && "INT 1:1: Port 4 wrote bank 2/3");
+              else Assert((b == 2 || b == 3) && "INT 1:1: Port 5 wrote bank 0/1");
+            }
+          }
+        } else if (l < ALU_NUM + LSU_LOAD_WB_WIDTH) {
+          lsu_b[b]++;
+        } else {
+          f2i_b[b]++;
+        }
+      }
+      uint32_t mx_exu = 0, mx_lsu = 0, mx_tot = 0;
+      for (int b = 0; b < PRF_BANK_NUM; b++) {
+        const uint32_t lsu_eff = lsu_b[b] + (wcfg.share_f2i ? f2i_b[b] : 0u);
+        const uint32_t tot_b = exu_b[b] + lsu_b[b] + f2i_b[b];
+        if (exu_b[b] > mx_exu) mx_exu = exu_b[b];
+        if (lsu_eff > mx_lsu) mx_lsu = lsu_eff;
+        if (tot_b > mx_tot) mx_tot = tot_b;
+        if (wcfg.ren_bal > 0) {
+          if (wcfg.iq_mode == 1) Assert(exu_b[b] <= 3 && "INT 2+2: EXU bank writes > 3");
+          else if (wcfg.iq_mode == 2) Assert(exu_b[b] <= 2 && "INT 1:1: EXU bank writes > 2");
+          else if (wcfg.iq_mode == 3) Assert(exu_b[b] <= 1 && "INT 1:1+1W: EXU bank writes > 1");
+        }
+        if (wcfg.lsu_cap > 0) {
+          Assert(int(lsu_eff) <= wcfg.lsu_cap && "INT LSU per-bank write-port cap exceeded");
+        }
+      }
+      g_int_wbank_stats.cycles++;
+      g_int_wbank_stats.max_exu_w_hist[mx_exu < 7 ? mx_exu : 7]++;
+      g_int_wbank_stats.max_lsu_w_hist[mx_lsu < 5 ? mx_lsu : 5]++;
+      g_int_wbank_stats.max_tot_w_hist[mx_tot < 11 ? mx_tot : 11]++;
+      if (mx_exu > g_int_wbank_stats.peak_exu_w) g_int_wbank_stats.peak_exu_w = mx_exu;
+      if (mx_lsu > g_int_wbank_stats.peak_lsu_w) g_int_wbank_stats.peak_lsu_w = mx_lsu;
+      if (mx_tot > g_int_wbank_stats.peak_tot_w) g_int_wbank_stats.peak_tot_w = mx_tot;
+    }
+  }
   // FP WB pipeline register (5 FPU/I2F ports + 4 LSU LD ports) + 4B x 2W_sh_2fpu write-port invariant checks
   int fp_wr_fpu = 0, fp_wr_ld = 0;
   int fp_wr_bank[FPRF_WR_BANK_NUM] = {};
@@ -978,14 +1036,22 @@ void Exu::comb_exec() {
 }
 
 void Exu::compute_fpu_wb_due(int64_t next_cyc, uint8_t bank_now[FPRF_WR_BANK_NUM],
-                             uint8_t bank_next[FPRF_WR_BANK_NUM]) const {
+                             uint8_t bank_next[FPRF_WR_BANK_NUM],
+                             uint8_t f2i_now[PRF_BANK_NUM],
+                             uint8_t f2i_next[PRF_BANK_NUM]) const {
   for (int b = 0; b < FPRF_WR_BANK_NUM; b++) {
     bank_now[b] = 0;
     bank_next[b] = 0;
   }
+  if (f2i_now) for (int b = 0; b < PRF_BANK_NUM; b++) f2i_now[b] = 0;
+  if (f2i_next) for (int b = 0; b < PRF_BANK_NUM; b++) f2i_next[b] = 0;
   auto add_due = [&](uint8_t bk[FPRF_WR_BANK_NUM], uint32_t preg) {
     if (preg < FP_TAG_BASE || preg >= TAG_NUM) return;
     bk[(preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+  };
+  auto add_f2i = [&](uint8_t *bk, uint32_t preg) {
+    if (!bk || preg == 0 || preg >= PRF_NUM) return;
+    bk[preg & (PRF_BANK_NUM - 1)]++;
   };
   for (uint64_t m = active_pipe_iter_mask_; m; m &= m - 1) {
     const int idx = __builtin_ctzll(m);
@@ -994,9 +1060,14 @@ void Exu::compute_fpu_wb_due(int64_t next_cyc, uint8_t bank_now[FPRF_WR_BANK_NUM
       for (int k = 0; k < f.count; k++) {
         const int s = (f.head + k >= f.depth) ? (f.head + k - f.depth) : (f.head + k);
         const auto &e = f.ring[s];
-        if (!e.uop.dest_en || e.uop->dest_preg < FP_TAG_BASE) continue;
-        if (e.done_cycle <= next_cyc) add_due(bank_now, e.uop->dest_preg);
-        else if (e.done_cycle == next_cyc + 1) add_due(bank_next, e.uop->dest_preg);
+        if (!e.uop.dest_en) continue;
+        if (e.uop->dest_preg >= FP_TAG_BASE) {
+          if (e.done_cycle <= next_cyc) add_due(bank_now, e.uop->dest_preg);
+          else if (e.done_cycle == next_cyc + 1) add_due(bank_next, e.uop->dest_preg);
+        } else if (f.port == ISSUE_WIDTH - 1 && e.uop->dest_preg != 0) {
+          if (e.done_cycle <= next_cyc) add_f2i(f2i_now, e.uop->dest_preg);
+          else if (e.done_cycle == next_cyc + 1) add_f2i(f2i_next, e.uop->dest_preg);
+        }
       }
     } else if (f.mode == FuMode::ITER && f.busy && f.cur.dest_en && f.cur->dest_preg >= FP_TAG_BASE) {
       if (f.done <= next_cyc) add_due(bank_now, f.cur->dest_preg);
@@ -1010,13 +1081,22 @@ void Exu::compute_fpu_wb_due(int64_t next_cyc, uint8_t bank_now[FPRF_WR_BANK_NUM
   for (int p = 0; p < ISSUE_WIDTH; p++) {
     if (!port_slot_valid[p]) continue;
     const ExuInst &sl = port_slot[p];
-    if (!sl.dest_en || sl->dest_preg < FP_TAG_BASE) continue;
+    if (!sl.dest_en) continue;
     const uint64_t bit = 1ULL << sl.op;
-    for (int fu : port_fus[p]) {
-      const FuUnit &f = units[fu];
-      if (!(f.support_mask & bit)) continue;
-      if (f.mode == FuMode::PIPE && f.depth == 2) add_due(bank_next, sl->dest_preg);
-      break;
+    if (sl->dest_preg >= FP_TAG_BASE) {
+      for (int fu : port_fus[p]) {
+        const FuUnit &f = units[fu];
+        if (!(f.support_mask & bit)) continue;
+        if (f.mode == FuMode::PIPE && f.depth == 2) add_due(bank_next, sl->dest_preg);
+        break;
+      }
+    } else if (p == ISSUE_WIDTH - 1 && sl->dest_preg != 0) {
+      for (int fu : port_fus[p]) {
+        const FuUnit &f = units[fu];
+        if (!(f.support_mask & bit)) continue;
+        if (f.mode == FuMode::PIPE && f.depth == 2) add_f2i(f2i_next, sl->dest_preg);
+        break;
+      }
     }
   }
 }
