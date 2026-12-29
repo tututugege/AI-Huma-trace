@@ -201,6 +201,7 @@ struct PL3 {
   wire<1> sw = 0;              // speculatively woken (L1 spec or L2a/L2b)
   wire<1> from_dc = 0;         // 1 = speculative 3c DCache load requiring C3 verify
   wire<1> fp_defer = 0;        // 1 = FP write-bank throttled in C2 -> L_WBP if C3 verify passes
+  wire<1> int_defer = 0;       // 1 = INT write-bank throttled in C2 -> L_WBP if C3 verify passes
   wire<1> syn_nopa = 0;        // 1 = older 4K-offset diff-va_h6 store had !pa_v -> C3 replay
   uint32_t syn_ppnh5_mask = 0; // 32-bit PPN-hash5 mask of older 4K-offset diff-va_h6 stores
 };
@@ -389,6 +390,7 @@ struct PCycle {
   uint8_t wbd_epoch[LD] = {};
   bool wbd_from_dc[LD] = {};
   bool wbd_fp_defer[LD] = {};
+  bool wbd_int_defer[LD] = {};
   bool wbd_syn_nopa[LD] = {};
   uint32_t wbd_syn_mask[LD] = {};
   bool l2a_dcw[LD] = {};         // L2a sent load to L_DCW this cycle
@@ -411,6 +413,9 @@ struct PCycle {
   // EXP-121 4B x 2W_sh_2fpu per-cycle L3 FP write-bank admission counters
   uint8_t fp_l3_bank_used[FPRF_WR_BANK_NUM] = {};
   bool fp_l2b_admitted[LD] = {};
+  // INT write-bank experiment per-cycle L3 INT write-bank admission counters
+  uint8_t int_l3_bank_used[PRF_BANK_NUM] = {};
+  bool int_l2b_admitted[LD] = {};
 };
 
 // Compact SoA shadow of registered pq_.stq[STQ_SIZE] for branchless AVX2/NEON STQ CAM & trp/bloom lookup.

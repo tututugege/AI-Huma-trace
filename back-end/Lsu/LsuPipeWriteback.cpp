@@ -1,5 +1,6 @@
 // The staged LSU: writeback phase functions (see RealLsuPipe.cpp, docs/LSU_PIPE.md).
 #include "LsuPipeInternal.h"
+#include "IntWbankExp.h"
 #include "trace_win.h"
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -106,6 +107,20 @@ void RealLsu::l2_decide() {
     pw.fp_l3_bank_used[b]++;
     return true;
   };
+  auto int_l3_try_admit = [&](const PLdq &e) -> bool {
+    const auto &wcfg = int_wbank_exp();
+    if (wcfg.lsu_cap <= 0 || e.pf || e.ma) return true;
+    const uint32_t dp = e.uop().dest_preg;
+    if (dp == 0 || dp >= PRF_NUM) return true;
+    const int b = dp & (PRF_BANK_NUM - 1);
+    const int bcap = std::max(0, wcfg.lsu_cap - (wcfg.share_f2i ? int(f2i_due_next_bank_[b]) : 0));
+    if (int(pw.int_l3_bank_used[b]) >= bcap) {
+      g_int_wbank_stats.lsu_int_l3_defer++;
+      return false;
+    }
+    pw.int_l3_bank_used[b]++;
+    return true;
+  };
   for (int i = 0; i < LD; i++) {
     const PL2B &sb = pcur.l2b[i];
     if (!sb.v) continue;
@@ -127,11 +142,12 @@ void RealLsu::l2_decide() {
       continue;
     }
     if (sb.wcb_fwd) {
-      if (!fp_l3_try_admit(er)) {
+      if (!fp_l3_try_admit(er) || !int_l3_try_admit(er)) {
         pq_.ldq.w(sb.ldq).st = L_WBP;
         continue;
       }
       pw.fp_l2b_admitted[i] = true;
+      pw.int_l2b_admitted[i] = true;
       pw.wbd_v[i] = true;
       pw.wbd_ldq[i] = sb.ldq;
       pw.wbd_epoch[i] = sb.epoch;
@@ -186,11 +202,12 @@ void RealLsu::l2_decide() {
     case CF_DATA: park(pq_.ldq.w(sb.ldq), RC_DATA, j, 0); break;
     case CF_FWD:
       ms_capture_forward(ms_ldq_[sb.ldq], er, s, ms_stq_[j]);
-      if (!fp_l3_try_admit(er)) {
+      if (!fp_l3_try_admit(er) || !int_l3_try_admit(er)) {
         pq_.ldq.w(sb.ldq).st = L_WBP;
         break;
       }
       pw.fp_l2b_admitted[i] = true;
+      pw.int_l2b_admitted[i] = true;
       pw.wbd_v[i] = true;
       pw.wbd_ldq[i] = sb.ldq;
       pw.wbd_epoch[i] = sb.epoch;
@@ -541,6 +558,27 @@ void RealLsu::l3_register() {
       pw.wbd_v[i] = false;
     }
   }
+  // INT write-bank throttling on L3 admission (mirrors FP 4B x 2W_sh_2fpu; default OFF when lsu_cap == 0)
+  if (int_wbank_exp().lsu_cap > 0) {
+    const auto &wcfg = int_wbank_exp();
+    for (int i = 0; i < LD; i++) {
+      if (!pw.wbd_v[i] || pw.int_l2b_admitted[i]) continue;
+      const PLdq &er = pq_.ldq.d(pw.wbd_ldq[i]);
+      if (er.pf || er.ma || er.uop().dest_preg == 0 || er.uop().dest_preg >= PRF_NUM) continue;
+      const int b = er.uop().dest_preg & (PRF_BANK_NUM - 1);
+      const int bcap = std::max(0, wcfg.lsu_cap - (wcfg.share_f2i ? int(f2i_due_next_bank_[b]) : 0));
+      if (int(pw.int_l3_bank_used[b]) < bcap) {
+        pw.int_l3_bank_used[b]++;
+      } else if (pw.wbd_from_dc[i]) {
+        pw.wbd_int_defer[i] = true;
+        g_int_wbank_stats.lsu_int_l3_defer++;
+      } else {
+        pq_.ldq.w(pw.wbd_ldq[i]).st = L_WBP;
+        pw.wbd_v[i] = false;
+        g_int_wbank_stats.lsu_int_l3_defer++;
+      }
+    }
+  }
   // a: the direct completions go through the L3 register (ZERO DTLB in C2; C3 verifies PA/WCB/synonym!)
   for (int i = 0; i < LD; i++) {
     pnxt.l1_train[i] = {};
@@ -553,7 +591,8 @@ void RealLsu::l3_register() {
       pnxt.s3_pend[i].syn_nopa = pw.l2a_syn_nopa[i] ? 1 : 0;
       pnxt.s3_pend[i].syn_ppnh5_mask = pw.l2a_syn_mask[i];
     }
-    const bool hit_direct = pw.wbd_v[i] && pw.wbd_from_dc[i] && !pw.wbd_fp_defer[i] && (pw.wbd_ldq[i] == pw.spec_ldq[i]);
+    const bool wbd_defer = pw.wbd_fp_defer[i] || pw.wbd_int_defer[i];
+    const bool hit_direct = pw.wbd_v[i] && pw.wbd_from_dc[i] && !wbd_defer && (pw.wbd_ldq[i] == pw.spec_ldq[i]);
     if (pw.spec_w[i] && !hit_direct) {
       pnxt.cn[i].v = 1;
       pnxt.cn[i].preg = pw.spec_preg[i];
@@ -566,7 +605,7 @@ void RealLsu::l3_register() {
             !in.rob_bcast->flush &&
             !(in.dec_bcast->mispred && is_younger_rob(e.uop().rob_idx, e.uop().rob_flag,
                                                       in.dec_bcast->redirect_rob_idx, in.dec_bcast->redirect_rob_flag))) {
-          const bool direct_ok = pw.wbd_v[i] && pw.wbd_from_dc[i] && !pw.wbd_fp_defer[i] && (pw.wbd_ldq[i] == sl.ldq);
+          const bool direct_ok = pw.wbd_v[i] && pw.wbd_from_dc[i] && !wbd_defer && (pw.wbd_ldq[i] == sl.ldq);
           pnxt.l1_train[i].v = 1;
           pnxt.l1_train[i].hit = direct_ok ? 1 : 0;
           pnxt.l1_train[i].pc8 = (e.pc() >> 1) & 0xFFu;
@@ -577,9 +616,10 @@ void RealLsu::l3_register() {
     pnxt.l3[i].v = 1;
     pnxt.l3[i].ldq = pw.wbd_ldq[i];
     pnxt.l3[i].epoch = pw.wbd_epoch[i];
-    pnxt.l3[i].sw = (!pw.wbd_fp_defer[i] && ((pw.spec_w[i] && hit_direct) || pw.l2b_w[i])) ? 1 : 0;
+    pnxt.l3[i].sw = (!wbd_defer && ((pw.spec_w[i] && hit_direct) || pw.l2b_w[i])) ? 1 : 0;
     pnxt.l3[i].from_dc = pw.wbd_from_dc[i] ? 1 : 0;
     pnxt.l3[i].fp_defer = pw.wbd_fp_defer[i] ? 1 : 0;
+    pnxt.l3[i].int_defer = pw.wbd_int_defer[i] ? 1 : 0;
     pnxt.l3[i].syn_nopa = pw.wbd_syn_nopa[i] ? 1 : 0;
     pnxt.l3[i].syn_ppnh5_mask = pw.wbd_syn_mask[i];
     pq_.ldq.w(pw.wbd_ldq[i]).st = L_WB3;
@@ -765,6 +805,8 @@ void RealLsu::lsu2exe() {
   }
   bool busy[LD] = {};
   int fp_now_bank[FPRF_WR_BANK_NUM] = {};
+  int int_now_bank[PRF_BANK_NUM] = {};
+  const auto &wcfg = int_wbank_exp();
   const DcacheLsuIO &dc = in.top_in->dcache2lsu;
   auto wcb_prev_overlap = [&](uint64_t paddr, uint32_t width) -> bool {
     const auto &dp = pcur.wcb_drain_prev;
@@ -787,6 +829,8 @@ void RealLsu::lsu2exe() {
     if (!pcur.l3[p].from_dc) {
       if (!eq.pf && !eq.ma && eq.uop().dest_preg >= FP_TAG_BASE) {
         fp_now_bank[(eq.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+      } else if (!eq.pf && !eq.ma && eq.uop().dest_preg != 0 && eq.uop().dest_preg < PRF_NUM) {
+        int_now_bank[eq.uop().dest_preg & (PRF_BANK_NUM - 1)]++;
       }
       busy[p] = true;
       lp_emit_load_wb(p, idx, true, pcur.l3[p].sw, -1);
@@ -814,13 +858,16 @@ void RealLsu::lsu2exe() {
                              (((sr.req_id >> LDQ_IDX_WIDTH) & ((1u << EPOCH_W) - 1)) == static_cast<uint32_t>(pcur.l3[p].epoch));
     const bool dc_fail = !dc_s3_match || static_cast<bool>(sr.verify_fail);
     const bool s3_fail = dtlb_pf || dtlb_miss || dtlb_mmio || wcb_prev_hit || (wcb_wh != WCB_MISS) || syn_fail || dc_fail;
-    busy[p] = !static_cast<bool>(pcur.l3[p].fp_defer);  // pure-FF port reservation (decouples WBP/SC from s3_fail!)
+    const bool l3_defer = static_cast<bool>(pcur.l3[p].fp_defer) || static_cast<bool>(pcur.l3[p].int_defer);
+    busy[p] = !l3_defer;  // pure-FF port reservation (decouples WBP/SC from s3_fail!)
     if (!s3_fail) {
-      if (pcur.l3[p].fp_defer) {
+      if (l3_defer) {
         pq_.ldq.w(idx).st = L_WBP;
       } else {
         if (!eq.pf && !eq.ma && eq.uop().dest_preg >= FP_TAG_BASE) {
           fp_now_bank[(eq.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1)]++;
+        } else if (!eq.pf && !eq.ma && eq.uop().dest_preg != 0 && eq.uop().dest_preg < PRF_NUM) {
+          int_now_bank[eq.uop().dest_preg & (PRF_BANK_NUM - 1)]++;
         }
         lp_emit_load_wb(p, idx, true, pcur.l3[p].sw, -1);
       }
@@ -968,16 +1015,26 @@ void RealLsu::lsu2exe() {
     if (pq_.ldq.d(i).st != L_WBP) continue;
     const PLdq &ew = pq_.ldq.d(i);
     const bool is_fp_wr = !ew.pf && !ew.ma && ew.uop().dest_preg >= FP_TAG_BASE;
+    const bool is_int_wr = (wcfg.lsu_cap > 0) && !ew.pf && !ew.ma &&
+                           ew.uop().dest_preg != 0 && ew.uop().dest_preg < PRF_NUM;
     int b = 0;
     if (is_fp_wr) {
       b = (ew.uop().dest_preg - FP_TAG_BASE) & (FPRF_WR_BANK_NUM - 1);
       const int bcap = std::max(0, FPRF_WR_BANK_PORTS - int(fpu_due_now_bank_[b]));
       if (fp_now_bank[b] >= bcap) continue;
+    } else if (is_int_wr) {
+      b = ew.uop().dest_preg & (PRF_BANK_NUM - 1);
+      const int bcap = std::max(0, wcfg.lsu_cap - (wcfg.share_f2i ? int(f2i_due_now_bank_[b]) : 0));
+      if (int_now_bank[b] >= bcap) {
+        g_int_wbank_stats.lsu_int_wbp_defer++;
+        continue;
+      }
     }
     const int p = find_free_ld_port();
     if (p < 0) break;
     busy[p] = true;
     if (is_fp_wr) fp_now_bank[b]++;
+    else if (is_int_wr) int_now_bank[b]++;
     wp_port[wp_n] = p;
     wp_idx[wp_n] = i;
     wp_n++;
@@ -991,14 +1048,41 @@ void RealLsu::lsu2exe() {
   Assert(!(sc_req_live && amo_wb_live) && "SC and AMO_WB must be mutually exclusive");
   bool sc_fire = false;
   if (sc_req_live) {
-    const int p = find_free_ld_port();
+    const PStq &sc_s = pq_.stq.q(pcur.sc_req_idx);
+    const bool sc_int_wr = (wcfg.lsu_cap > 0) && !sc_s.pf && !sc_s.ma &&
+                           sc_s.dest_preg != 0 && sc_s.dest_preg < PRF_NUM;
+    bool sc_bank_ok = true;
+    int sc_b = 0;
+    if (sc_int_wr) {
+      sc_b = sc_s.dest_preg & (PRF_BANK_NUM - 1);
+      const int bcap = std::max(0, wcfg.lsu_cap - (wcfg.share_f2i ? int(f2i_due_now_bank_[sc_b]) : 0));
+      if (int_now_bank[sc_b] >= bcap) {
+        sc_bank_ok = false;
+        g_int_wbank_stats.lsu_int_wbp_defer++;
+      }
+    }
+    const int p = sc_bank_ok ? find_free_ld_port() : -1;
     if (p >= 0) {
+      if (sc_int_wr) int_now_bank[sc_b]++;
       emit_sc_wb(pcur.sc_req_idx, p);
       sc_fire = true;
     }
   } else if (amo_wb_live) {
-    const int p = find_free_ld_port();
+    const bool amo_int_wr = (wcfg.lsu_cap > 0) && !pcur.amo_pf && !pcur.amo_ma &&
+                            pcur.amo_dest != 0 && pcur.amo_dest < PRF_NUM;
+    bool amo_bank_ok = true;
+    int amo_b = 0;
+    if (amo_int_wr) {
+      amo_b = pcur.amo_dest & (PRF_BANK_NUM - 1);
+      const int bcap = std::max(0, wcfg.lsu_cap - (wcfg.share_f2i ? int(f2i_due_now_bank_[amo_b]) : 0));
+      if (int_now_bank[amo_b] >= bcap) {
+        amo_bank_ok = false;
+        g_int_wbank_stats.lsu_int_wbp_defer++;
+      }
+    }
+    const int p = amo_bank_ok ? find_free_ld_port() : -1;
     if (p >= 0) {
+      if (amo_int_wr) int_now_bank[amo_b]++;
       MicroOp wb;
       wb.id = pcur.amo_id;
       wb.op = UOP_LOAD;

@@ -1,4 +1,5 @@
 #include "IssueQueue.h"
+#include "IntWbankExp.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -483,6 +484,15 @@ void IssueQueue::seq() {
 bool IssueQueue::port_uop_allowed(int phys_port, const Uop &u) {
   if (phys_port >= IQ_FP_PORT_BASE && phys_port < ISSUE_WIDTH - 1 && u.dest_en && !u->dest_fp)
     return false;
+  const auto &cfg = int_wbank_exp();
+  if (cfg.iq_mode >= 2 && phys_port >= IQ_ALU_PORT_BASE && phys_port < IQ_ALU_PORT_BASE + 4) {
+    if (u.dest_en && !u->dest_fp && u->dest_preg != 0 && u->dest_preg < PRF_NUM) {
+      const bool exempt = (cfg.ren_bal == 0) &&
+                          (u.op == UOP_CSR || u.op == UOP_DIV || u.op == UOP_MUL);
+      if (!exempt && (static_cast<int>(u->dest_preg) & (PRF_BANK_NUM - 1)) != (phys_port - IQ_ALU_PORT_BASE))
+        return false;
+    }
+  }
   return true;
 }
 
@@ -658,11 +668,21 @@ void IssueQueue::schedule() {
 
     int p2 = -1;
     const bool port_has_br = (ports_[2].capability_mask & OP_MASK_BR) != 0;
+    const bool mode3_1w = (int_wbank_exp().iq_mode == 3) && (id_ == IQ_INT || id_ == IQ_INT1);
+    auto is_1c_int_wb = [&](int idx) -> bool {
+      const auto &u = q_.entry[idx].uop;
+      return u.dest_en && !u->dest_fp && u->dest_preg != 0 && u->dest_preg < PRF_NUM &&
+             u.op != UOP_MUL && u.op != UOP_DIV && u.op != UOP_I2F;
+    };
     if (port_has_br) {
       int best_br = -1;
       for (uint64_t m = cand[2]; m; m &= m - 1) {
         const int idx = __builtin_ctzll(m);
         if (!((1ULL << q_.entry[idx].uop.op) & OP_MASK_BR)) continue;
+        if (mode3_1w && is_1c_int_wb(idx)) {
+          const int bloc = static_cast<int>(q_.entry[idx].uop->dest_preg) & 1;
+          if (in.exu_bank_busy_t1[bloc]) continue;
+        }
         if (best_br < 0) {
           best_br = idx;
         } else {
@@ -674,13 +694,38 @@ void IssueQueue::schedule() {
         }
       }
       p2 = best_br;
+      if (mode3_1w && p2 >= 0 && is_1c_int_wb(p2)) {
+        const int bloc = static_cast<int>(q_.entry[p2].uop->dest_preg) & 1;
+        if (bloc == 0 && p0 >= 0 && is_1c_int_wb(p0)) {
+          p0 = -1;
+          g_int_wbank_stats.isu_p45_wbank_blk++;
+        } else if (bloc == 1 && p1 >= 0 && is_1c_int_wb(p1)) {
+          p1 = -1;
+          g_int_wbank_stats.isu_p45_wbank_blk++;
+        }
+      }
     }
     if (p2 < 0 && cand[2]) {
+      uint64_t cand2_eff = cand[2];
+      if (mode3_1w) {
+        const bool b0_taken = in.exu_bank_busy_t1[0] || (p0 >= 0 && is_1c_int_wb(p0));
+        const bool b1_taken = in.exu_bank_busy_t1[1] || (p1 >= 0 && is_1c_int_wb(p1));
+        if (b0_taken || b1_taken) {
+          for (uint64_t m = cand2_eff; m; m &= m - 1) {
+            const int idx = __builtin_ctzll(m);
+            if (!is_1c_int_wb(idx)) continue;
+            const int bloc = static_cast<int>(q_.entry[idx].uop->dest_preg) & 1;
+            if ((bloc == 0 && b0_taken) || (bloc == 1 && b1_taken)) {
+              cand2_eff &= ~(1ull << idx);
+            }
+          }
+        }
+      }
       int cands[8];
       for (int k = 0; k < 4; k++) {
         uint8_t gm = 0;
         for (int b = 0; b < 8; b++) {
-          if ((cand[2] >> (4 * b + k)) & 1ull) gm |= static_cast<uint8_t>(1u << b);
+          if ((cand2_eff >> (4 * b + k)) & 1ull) gm |= static_cast<uint8_t>(1u << b);
         }
         cands[k]     = gm ? (4 * __builtin_ctz(gm) + k) : -1;
         cands[4 + k] = gm ? (4 * (31 - __builtin_clz(gm)) + k) : -1;
@@ -690,6 +735,12 @@ void IssueQueue::schedule() {
           p2 = cands[j];
           break;
         }
+      }
+      if (mode3_1w && p2 < 0) {
+        uint64_t rem = cand[2];
+        if (p0 >= 0) rem &= ~(1ull << p0);
+        if (p1 >= 0) rem &= ~(1ull << p1);
+        if (rem) g_int_wbank_stats.isu_p45_wbank_blk++;
       }
     }
     const int picks[3] = {p0, p1, p2};

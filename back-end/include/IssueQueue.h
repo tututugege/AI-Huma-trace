@@ -59,6 +59,7 @@ struct IssueQueueIn {
   int ld1_budget = 2;                  // pre-select ReplayQueue credit slice for IQ_LD1 (0..2)
   bool ld_head_bypass = false;         // allow 1 emergency load matching head_incomplete_rob_idx
   uint32_t ld_head_rob_idx = 0;
+  bool exu_bank_busy_t1[2] = {false, false}; // INT_WB_IQ_MODE=3: local bank 0/1 already occupied by completing MUL/DIV at t+2
 };
 
 struct IssueQueueOut {

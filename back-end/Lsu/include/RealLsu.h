@@ -108,11 +108,16 @@ public:
 
   StqEntry get_stq_entry(int idx, bool flag);
   void seq_pipe();  // pcur = pnxt, copying only the live LDQ / STQ entries (see RealLsuPipe.cpp)
-  // Pure-FF snapshot of FPU/I2F FP writes completing in current & next cycle per write bank (updated only in BackTop::seq)
-  void set_fpu_wb_due(const uint8_t bank_now[FPRF_WR_BANK_NUM], const uint8_t bank_next[FPRF_WR_BANK_NUM]) {
+  // Pure-FF snapshot of FPU/I2F FP writes (and optional FP2 F2I INT writes) completing in current & next cycle per write bank
+  void set_fpu_wb_due(const uint8_t bank_now[FPRF_WR_BANK_NUM], const uint8_t bank_next[FPRF_WR_BANK_NUM],
+                      const uint8_t f2i_now[PRF_BANK_NUM] = nullptr, const uint8_t f2i_next[PRF_BANK_NUM] = nullptr) {
     for (int b = 0; b < FPRF_WR_BANK_NUM; b++) {
       fpu_due_now_bank_[b] = bank_now[b];
       fpu_due_next_bank_[b] = bank_next[b];
+    }
+    for (int b = 0; b < PRF_BANK_NUM; b++) {
+      f2i_due_now_bank_[b] = f2i_now ? f2i_now[b] : 0;
+      f2i_due_next_bank_[b] = f2i_next ? f2i_next[b] : 0;
     }
   }
 
@@ -245,6 +250,8 @@ private:
   struct EvReg { lp::stq_mask_t sta = 0, data = 0; } ev_q_, ev_d_;   // registered wake events (STAEV_REG)
   uint8_t fpu_due_now_bank_[FPRF_WR_BANK_NUM] = {};
   uint8_t fpu_due_next_bank_[FPRF_WR_BANK_NUM] = {};
+  uint8_t f2i_due_now_bank_[PRF_BANK_NUM] = {};
+  uint8_t f2i_due_next_bank_[PRF_BANK_NUM] = {};
   MemDepPred mdp_;
   LsuState cur_;
   lp::LsuPipeState pcur_;

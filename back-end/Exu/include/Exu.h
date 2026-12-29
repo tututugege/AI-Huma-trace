@@ -54,9 +54,11 @@ public:
 
   void init();
   void seq();           // the write-back register; the FU state is updated in place (each phase runs once per cycle, in order)
-  // Pure-FF snapshot of scheduled FPU/I2F FP writes completing at next_cyc and next_cyc+1 (called from BackTop::seq)
+  // Pure-FF snapshot of scheduled FPU/I2F FP writes (and optional FP2 F2I INT writes) completing at next_cyc and next_cyc+1
   void compute_fpu_wb_due(int64_t next_cyc, uint8_t bank_now[FPRF_WR_BANK_NUM],
-                          uint8_t bank_next[FPRF_WR_BANK_NUM]) const;
+                          uint8_t bank_next[FPRF_WR_BANK_NUM],
+                          uint8_t f2i_now[PRF_BANK_NUM] = nullptr,
+                          uint8_t f2i_next[PRF_BANK_NUM] = nullptr) const;
 
   // Outputs: the signals this module drives (it alone).
   struct Out {

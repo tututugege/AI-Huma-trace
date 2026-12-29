@@ -243,6 +243,13 @@ void Isu::issue() {
   for (int qi : ORDER) {
     auto &q = iqs[qi];
     q.set_cancel(cn_pregs, n_cn, cn_port_mask, rf_cn);
+    if (qi == IQ_INT) {
+      q.in.exu_bank_busy_t1[0] = !wb_busy_.free(0, 1);
+      q.in.exu_bank_busy_t1[1] = static_cast<bool>(in.exe2iss->div_wb_in2);
+    } else if (qi == IQ_INT1) {
+      q.in.exu_bank_busy_t1[0] = !wb_busy_.free(2, 1);
+      q.in.exu_bank_busy_t1[1] = false;
+    }
     if (qi == IQ_MEM) {
       const int demand = in.lsu_awake->rq_active + in.exe2iss->inflight_loads;
       const int ld_bgt = std::max(0, std::min(LSU_LDU_COUNT, (LSU_RQ_SIZE - 1) - demand));
