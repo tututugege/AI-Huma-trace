@@ -143,4 +143,5 @@ private:
   bool elim_[DECODE_WIDTH];                       // move elimination: renamed away, takes no free tag
   bool fire_[DECODE_WIDTH];                       // the slot went to dispatch
   bool s2_ready_ = false;                         // Stage 2 ready to accept next group from Stage 1
+  bool csr_rr_flip_ = false;                      // ren_bal=11: rank-0 CSR/DIV hit B2/B3 -> align rr_all[1]=0 next cycle
 };

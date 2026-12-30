@@ -5,8 +5,9 @@
 // Environment variables:
 //   INT_WB_REN_BAL   : 0 = off (single unified FIFO freelist)
 //                      1 = 4-bank INT freelist, global round-robin + fallback
-//                      2 = 4-bank INT freelist, split ALU/LD round-robin + fallback (recommended)
+//                      2 = 4-bank INT freelist, split ALU/LD round-robin + fallback
 //                      3 = 4-bank INT freelist, max-free-bank tie-broken by split ALU/LD RR
+//                     11 = single 8-entry pre-interleaved list from 4 bank freelists (0/1/2 pop/bank, B0/B1 CSR/DIV align)
 //   INT_WB_IQ_MODE   : 0 = off (unrestricted)
 //                      1 = 2+2 half-binding (IQ_INT -> B0/B1, IQ_INT1 -> B2/B3; 3W EXU/bank)
 //                      2 = 1:1 full-binding (P0->B0, P1->B1, P2->B2, P3->B3, P4->{B0,B1}, P5->{B2,B3}; 2W EXU/bank)
