@@ -510,7 +510,6 @@ void RealLsu::stq_retire() {
   while (ret < RETIRE_PORTS && pnxt.stq_ccount > 0 && pnxt.stq_count > 0 &&
          (uint32_t)ret < pcur.stq_ccount && (uint32_t)ret < pcur.stq_count &&
          (pq_.stq.q(pnxt.stq_head).done || ((pw.wcb_enq_pop >> ret) & 1u))) {
-    pw.ev_ret |= (stq_mask_t)1 << pnxt.stq_head;
     pnxt.stq_count--;
     pnxt.stq_ccount--;
     pnxt.stq_head = (pnxt.stq_head + 1) % STQ_SIZE;
@@ -645,10 +644,9 @@ void RealLsu::wake_loads() {
       break;
     }
     case RC_ADDR: {
-      const stq_mask_t ev_ret_eff = sim_env().wcb_1c ? stq_mask_t(0) : pw.ev_ret;
-      if ((ev_sta | ev_ret_eff) & b) {  // STA broadcast: confirm against the store now (same decision as L2)
+      if (ev_sta & b) {  // STA broadcast: confirm against the store now (same decision as L2)
         const PStq &s = pq_.stq.q(er.blk_idx);   // registered store (no same-cycle bypass)
-        const Conf c = stlf_confirm(er, s, alive_b && !(ev_ret_eff & b));  // B
+        const Conf c = stlf_confirm(er, s, alive_b);  // B
         PLdq &e = pq_.ldq.w(i);
         if (e.mdp_blk && c != CF_NOADDR) {
           if (c == CF_REPLAY) g_pmu_back.mdp_false_wait++;
@@ -676,17 +674,15 @@ void RealLsu::wake_loads() {
     case RC_HOLD: {
       const PStq &s = pq_.stq.q(er.blk_idx);
       const bool sc_ok = s.lrsc && (s.sc_pass || s.suppress);
-      const stq_mask_t ev_ret_eff = sim_env().wcb_1c ? stq_mask_t(0) : pw.ev_ret;
-      if (((ev_ret_eff | pw.ev_sc) & b) || !alive_b || sc_ok) pq_.ldq.w(i).st = L_RDY;
+      if ((pw.ev_sc & b) || !alive_b || sc_ok) pq_.ldq.w(i).st = L_RDY;
       break;
     }
     case RC_DATA: {
-      const stq_mask_t ev_ret_eff = sim_env().wcb_1c ? stq_mask_t(0) : pw.ev_ret;
       if (ev_data & b) {
         const PStq &s = pq_.stq.q(er.blk_idx);
         ms_capture_forward(ms_ldq_[i], er, s, ms_stq_[er.blk_idx]);
         pq_.ldq.w(i).st = L_WBP;  // the STD write is forwarded straight to the write-back (decision was already made at L2)
-      } else if ((ev_ret_eff & b) || !alive_b || pq_.stq.q(er.blk_idx).data_v)
+      } else if (!alive_b || pq_.stq.q(er.blk_idx).data_v)
         pq_.ldq.w(i).st = L_RDY;
       break;
     }

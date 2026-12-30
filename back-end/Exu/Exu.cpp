@@ -5,7 +5,6 @@
 #include "util.h"
 #include "config.h"
 #include "env.h"
-#include "IntWbankExp.h"
 #include <cstring>
 
 namespace {
@@ -198,10 +197,6 @@ void Exu::ready() {
         rf_cn |= (1u << reqs[r].owner_port);
       }
     }
-    if (rf_cn != 0 && int_wbank_exp().stats) {
-      g_int_wbank_stats.int_rf_cancel_cyc++;
-      g_int_wbank_stats.int_rf_cancel_uops += static_cast<uint64_t>(__builtin_popcount(rf_cn));
-    }
 
     // EXP-121 flagship: 2-Bank x 4R/bank FP PRF bank arbitration (10R: dead Port 15 fsrc3 pruned; zero collector
     // since K=4 >= 3). Cycle-equivalent to ISS pre-arbitration registered into iss_rr_reg:
@@ -352,58 +347,30 @@ void Exu::seq() {
     q_.wb_pipe_q[ALU_NUM + k] = {wen, preg};
   }
   q_.wb_pipe_q[ALU_NUM + LSU_LOAD_WB_WIDTH] = in.rob_bcast->flush ? WbPipeEntry{} : wb_exu_cur_[ALU_NUM];
-  // INT write-bank instrumentation & invariant verification
+  // INT 4B x 5W (3W EXU per half-bank + 2W shared LSU/F2I per bank) write-port invariant checks
   {
-    const auto &wcfg = int_wbank_exp();
-    if (wcfg.stats || wcfg.any_on()) {
-      uint32_t exu_b[PRF_BANK_NUM] = {}, lsu_b[PRF_BANK_NUM] = {}, f2i_b[PRF_BANK_NUM] = {};
-      for (int l = 0; l < INT_WB_LANES; l++) {
-        const auto &w = q_.wb_pipe_q[l];
-        if (!w.wen || w.preg == 0 || w.preg >= PRF_NUM) continue;
-        const int b = w.preg & (PRF_BANK_NUM - 1);
-        g_int_wbank_stats.bank_wr_tot[b]++;
-        if (l < ALU_NUM) {
-          exu_b[b]++;
-          if (wcfg.ren_bal > 0) {
-            if (wcfg.iq_mode == 1) {
-              if (l == 0 || l == 1 || l == 4) Assert((b == 0 || b == 1) && "INT 2+2: IQ_INT wrote bank 2/3");
-              else Assert((b == 2 || b == 3) && "INT 2+2: IQ_INT1 wrote bank 0/1");
-            } else if (wcfg.iq_mode >= 2) {
-              if (l < 4) Assert(b == l && "INT 1:1: ALU port wrote wrong bank");
-              else if (l == 4) Assert((b == 0 || b == 1) && "INT 1:1: Port 4 wrote bank 2/3");
-              else Assert((b == 2 || b == 3) && "INT 1:1: Port 5 wrote bank 0/1");
-            }
-          }
-        } else if (l < ALU_NUM + LSU_LOAD_WB_WIDTH) {
-          lsu_b[b]++;
-        } else {
-          f2i_b[b]++;
-        }
+    uint32_t exu_b[PRF_BANK_NUM] = {}, lsu_b[PRF_BANK_NUM] = {}, f2i_b[PRF_BANK_NUM] = {};
+    for (int l = 0; l < INT_WB_LANES; l++) {
+      const auto &w = q_.wb_pipe_q[l];
+      if (!w.wen || w.preg == 0 || w.preg >= PRF_NUM) continue;
+      const int b = w.preg & (PRF_BANK_NUM - 1);
+      if (l < ALU_NUM) {
+        exu_b[b]++;
+        if (l == 0 || l == 1 || l == 4) Assert((b == 0 || b == 1) && "INT 2+2: IQ_INT wrote bank 2/3");
+        else Assert((b == 2 || b == 3) && "INT 2+2: IQ_INT1 wrote bank 0/1");
+      } else if (l < ALU_NUM + LSU_LOAD_WB_WIDTH) {
+        lsu_b[b]++;
+      } else {
+        f2i_b[b]++;
       }
-      uint32_t mx_exu = 0, mx_lsu = 0, mx_tot = 0;
-      for (int b = 0; b < PRF_BANK_NUM; b++) {
-        const uint32_t lsu_eff = lsu_b[b] + (wcfg.share_f2i ? f2i_b[b] : 0u);
-        const uint32_t tot_b = exu_b[b] + lsu_b[b] + f2i_b[b];
-        if (exu_b[b] > mx_exu) mx_exu = exu_b[b];
-        if (lsu_eff > mx_lsu) mx_lsu = lsu_eff;
-        if (tot_b > mx_tot) mx_tot = tot_b;
-        if (wcfg.ren_bal > 0) {
-          if (wcfg.iq_mode == 1) Assert(exu_b[b] <= 3 && "INT 2+2: EXU bank writes > 3");
-          else if (wcfg.iq_mode == 2) Assert(exu_b[b] <= 2 && "INT 1:1: EXU bank writes > 2");
-          else if (wcfg.iq_mode == 3) Assert(exu_b[b] <= 1 && "INT 1:1+1W: EXU bank writes > 1");
-        }
-        if (wcfg.lsu_cap > 0) {
-          Assert(int(lsu_eff) <= wcfg.lsu_cap && "INT LSU per-bank write-port cap exceeded");
-        }
-      }
-      g_int_wbank_stats.cycles++;
-      g_int_wbank_stats.max_exu_w_hist[mx_exu < 7 ? mx_exu : 7]++;
-      g_int_wbank_stats.max_lsu_w_hist[mx_lsu < 5 ? mx_lsu : 5]++;
-      g_int_wbank_stats.max_tot_w_hist[mx_tot < 11 ? mx_tot : 11]++;
-      if (mx_exu > g_int_wbank_stats.peak_exu_w) g_int_wbank_stats.peak_exu_w = mx_exu;
-      if (mx_lsu > g_int_wbank_stats.peak_lsu_w) g_int_wbank_stats.peak_lsu_w = mx_lsu;
-      if (mx_tot > g_int_wbank_stats.peak_tot_w) g_int_wbank_stats.peak_tot_w = mx_tot;
     }
+    for (int b = 0; b < PRF_BANK_NUM; b++) {
+      const uint32_t lsu_eff = lsu_b[b] + f2i_b[b];
+      Assert(exu_b[b] <= 3 && "INT 2+2: EXU bank writes > 3");
+      Assert(lsu_eff <= 2 && "INT LSU per-bank write-port cap exceeded");
+      (void)lsu_eff;
+    }
+    (void)exu_b;
   }
   // FP WB pipeline register (5 FPU/I2F ports + 4 LSU LD ports) + 4B x 2W_sh_2fpu write-port invariant checks
   int fp_wr_fpu = 0, fp_wr_ld = 0;
@@ -447,31 +414,6 @@ void Exu::seq() {
     const auto &re = q_.rr_q.iss_entry[p];
     if (!re.valid || (re.spec_mask & cn_mask) || (out.exe2iss.rf_cancel_mask & (1u << p))) continue;
     if (is_br_killed(re.uop, (*in.dec_bcast))) continue;
-    if (sim_env().lsu_byp_chk) {
-      struct LsuBypStat {
-        uint64_t l3_hits = 0, wbp_hits = 0, fail_hits = 0;
-        ~LsuBypStat() {
-          std::fprintf(stderr, "[LSU_BYP_CHK] l3_hits=%llu wbp_sc_amo_hits=%llu l3_fail_hits=%llu\n",
-                       (unsigned long long)l3_hits, (unsigned long long)wbp_hits, (unsigned long long)fail_hits);
-        }
-      };
-      static LsuBypStat st;
-      const UopS &us = *re.uop.operator->();
-      auto chk_src = [&](bool en, uint32_t preg) {
-        if (!en || preg == 0) return;
-        for (int k = 0; k < LSU_LOAD_WB_WIDTH; k++) {
-          const auto &w = in.lsu2exe->wb_req[k];
-          if (w.valid && w.uop.dest_en && w.uop->dest_preg == preg) {
-            if (w.from_l3) st.l3_hits++;
-            else st.wbp_hits++;
-          }
-          if (in.lsu2exe->l3_busy_fail[k] && in.lsu2exe->l3_fail_preg[k] == preg) st.fail_hits++;
-        }
-      };
-      chk_src(static_cast<bool>(us.src1_en), us.src1_preg);
-      chk_src(static_cast<bool>(us.src2_en), us.src2_preg);
-      chk_src(static_cast<bool>(us.src3_en), us.src3_preg);
-    }
     port_slot_valid[p] = true;
     ExuInst &slot = port_slot[p];
     slot = ExuInst(re.uop);   // (there is no register file: the operand values are facts of the trace)

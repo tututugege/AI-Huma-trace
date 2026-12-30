@@ -1,5 +1,4 @@
 #include "DseCap.h"
-#include "IntWbankExp.h"
 #include "PfStats.h"
 #include <vector>
 #include "Pmu.h"
@@ -43,7 +42,6 @@ void Pmu::init_from_env() {
 void Pmu::reset() {
   std::memset(total, 0, sizeof(total));
   g_pf_stats.diag_reset();   // EXP-048: the prefetch diagnostics cover the measurement window only
-  g_int_wbank_stats.reset();
   if (g_measure_reset_hook) g_measure_reset_hook();
   cur = PmuVec{};
   recovering = false;
@@ -224,7 +222,6 @@ void Pmu::report(uint64_t instructions) {
                 (unsigned long long)g_pf_walk.pushed, (unsigned long long)g_pf_walk.sent, (unsigned long long)g_pf_walk.hit,
                 (unsigned long long)g_pf_walk.walk, (unsigned long long)g_pf_walk.fault);
   if (g_pf_extra_report) g_pf_extra_report();   // EXP-048
-  g_int_wbank_stats.report();
 
   // ---- CSV ----
   if (FILE *f = std::fopen((out_prefix + "_events.csv").c_str(), "w")) {

@@ -3,7 +3,6 @@
 #include "Rob.h"
 #include "BackPorts.h"
 #include "config.h"
-#include "IntWbankExp.h"
 #include "util.h"
 
 namespace {
@@ -215,7 +214,7 @@ void Dispatch::comb_dispatch() {
     // SC and AMO.RMW return their result (0/1 or old_val) through the load-like write-back (G0) and still complete STD (G2)
     if (type == AMO && (u->func7 >> 2) != AmoOp::LR) expect = ROB_CPLT_G0 | ROB_CPLT_G2;
     auto steer_iq = [&](const UopPacket &pkt) -> int {
-      if (int_wbank_exp().iq_mode > 0 && (pkt.kind == UK_INT || pkt.kind == UK_BR)) {
+      if (pkt.kind == UK_INT || pkt.kind == UK_BR) {
         if (pkt.uop.op == UOP_CSR || pkt.uop.op == UOP_DIV) return IQ_INT;
         if (pkt.uop.op == UOP_I2F) return IQ_INT1;
         if (pkt.uop.dest_en && !pkt.uop->dest_fp && pkt.uop->dest_preg != 0) {

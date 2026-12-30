@@ -113,7 +113,7 @@ public:
     IntDomain x;
     FpDomain f;
     RenBankFl<PRF_NUM / PRF_BANK_NUM> xb[PRF_BANK_NUM];
-    uint8_t rr_all = 0, rr_alu = 0, rr_ld = 0;
+    uint8_t rr_all = 0;
     int arch_cnt[PRF_NUM];      // move elimination: number of x.arch entries that name each integer tag (freed at 0)
     reg<1> cnt_pipe_valid[COMMIT_WIDTH];            // 1-cycle pipelined commit -> ren_arch_cnt (cuts u_rob -> u_ren/u_cnt)
     reg<PRF_IDX_WIDTH> cnt_pipe_dest[COMMIT_WIDTH];
@@ -143,5 +143,5 @@ private:
   bool elim_[DECODE_WIDTH];                       // move elimination: renamed away, takes no free tag
   bool fire_[DECODE_WIDTH];                       // the slot went to dispatch
   bool s2_ready_ = false;                         // Stage 2 ready to accept next group from Stage 1
-  bool csr_rr_flip_ = false;                      // ren_bal=11: rank-0 CSR/DIV hit B2/B3 -> align rr_all[1]=0 next cycle
+  bool csr_rr_flip_ = false;                      // rank-0 CSR/DIV hit B2/B3 -> align rr_all[1]=0 next cycle
 };

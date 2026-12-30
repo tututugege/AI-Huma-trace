@@ -4,7 +4,6 @@
 #include "MsData.h"
 #include "config.h"
 #include "DseCap.h"
-#include "IntWbankExp.h"
 #include <algorithm>
 #include <cstring>
 
@@ -24,7 +23,7 @@ void Ren::init() {
   r.x.reset(0);
   r.f.reset(FP_TAG_BASE);
   for (int b = 0; b < PRF_BANK_NUM; b++) r.xb[b].reset(b, ARF_NUM, PRF_NUM);
-  r.rr_all = r.rr_alu = r.rr_ld = 0;
+  r.rr_all = 0;
   for (int i = 0; i < PRF_NUM; i++) r.arch_cnt[i] = i < ARF_NUM ? 1 : 0;
   fp_freelist_sanity(r);
 }
@@ -37,32 +36,27 @@ void Ren::comb_rename() {
   const Regs &q = q_;
   fp_freelist_sanity(q);
   out.ren2rob.walking = q.walk_active;
-  const auto &wb_cfg = int_wbank_exp();
-  const bool use_bank_fl = (wb_cfg.ren_bal > 0);
-  const bool use_prelist = (wb_cfg.ren_bal == 11);
-  int left[2] = {dse_free(q.x.free_count() - (PRF_NUM - g_dse.prf), 0), dse_free(q.f.free_count() - (FPRF_NUM - g_dse.fprf), 0)};
-  int next[2] = {q.x.head, q.f.head};
+  int fp_left = dse_free(q.f.free_count() - (FPRF_NUM - g_dse.fprf), 0);
+  int fp_next = q.f.head;
   int b_left[PRF_BANK_NUM] = {};
   int b_next[PRF_BANK_NUM] = {};
-  uint8_t rr_all = q.rr_all, rr_alu = q.rr_alu, rr_ld = q.rr_ld;
+  const uint8_t rr_all = q.rr_all;
   wire<PRF_IDX_WIDTH> pre_list[DECODE_WIDTH] = {};
   bool pre_free_ge[DECODE_WIDTH + 1] = {};
   pre_free_ge[0] = true;
-  if (use_bank_fl) {
-    for (int b = 0; b < PRF_BANK_NUM; b++) {
-      b_left[b] = q.xb[b].free_count();
-      b_next[b] = q.xb[b].head;
-    }
-    if (use_prelist) {
-      constexpr int kBMask = (PRF_NUM / PRF_BANK_NUM) - 1;
-      bool ok = true;
-      for (int m = 0; m < DECODE_WIDTH; m++) {
-        const int b = (rr_all + m) & (PRF_BANK_NUM - 1);
-        const int off = m >> 2;  // 0 for m=0..3, 1 for m=4..7
-        pre_list[m] = q.xb[b].free_list[(b_next[b] + off) & kBMask];
-        ok = ok && (b_left[b] >= (off + 1));
-        pre_free_ge[m + 1] = ok;
-      }
+  for (int b = 0; b < PRF_BANK_NUM; b++) {
+    b_left[b] = q.xb[b].free_count();
+    b_next[b] = q.xb[b].head;
+  }
+  {
+    constexpr int kBMask = (PRF_NUM / PRF_BANK_NUM) - 1;
+    bool ok = true;
+    for (int m = 0; m < DECODE_WIDTH; m++) {
+      const int b = (rr_all + m) & (PRF_BANK_NUM - 1);
+      const int off = m >> 2;  // 0 for m=0..3, 1 for m=4..7
+      pre_list[m] = q.xb[b].free_list[(b_next[b] + off) & kBMask];
+      ok = ok && (b_left[b] >= (off + 1));
+      pre_free_ge[m + 1] = ok;
     }
   }
   csr_rr_flip_ = false;
@@ -97,10 +91,9 @@ void Ren::comb_rename() {
     } else if (!u.dest_en) {
       out.ren2dis.valid[i] = !stall;
     } else {
-      const int fp = us.dest_fp ? 1 : 0;
-      if (fp == 0 && use_prelist) {
+      if (!us.dest_fp) {
         const InstType it = decode_inst_type(us.type);
-        const bool is_csr_div = (wb_cfg.iq_mode == 1) && (it == CSR || it == DIV);
+        const bool is_csr_div = (it == CSR || it == DIV);
         const int rank = pre_rank++;
         const int pick_b = (rr_all + rank) & (PRF_BANK_NUM - 1);
         if (rank == 0 && is_csr_div && (pick_b & 2)) csr_rr_flip_ = true;
@@ -111,62 +104,12 @@ void Ren::comb_rename() {
         } else if (!stall) {
           stall = true;
           stall_preg = true;
-          if (!pre_free_ge[rank + 1] && (b_left[0] + b_left[1] + b_left[2] + b_left[3] > 0)) {
-            g_int_wbank_stats.ren_bank_stall++;
-          }
         }
       } else if (!stall) {
-        if (fp == 0 && use_bank_fl) {
-          const InstType it = decode_inst_type(us.type);
-          uint8_t amask = 0xFu;
-          if (wb_cfg.iq_mode == 1) {
-            if (it == CSR || it == DIV) amask = 0x3u;
-          } else if (wb_cfg.iq_mode >= 2) {
-            if (it == CSR) amask = 0x1u;
-            else if (it == DIV) amask = 0x2u;
-            else if (it == MUL) amask = 0x5u;
-          }
-          const bool is_ld = is_load(u) || (it == AMO);
-          const uint8_t start = (wb_cfg.ren_bal == 1) ? rr_all : (is_ld ? rr_ld : rr_alu);
-          int pick_b = -1;
-          if (wb_cfg.ren_bal == 3) {
-            int best_cnt = 0;
-            for (int k = 0; k < PRF_BANK_NUM; k++) {
-              const int cand = (start + k) & (PRF_BANK_NUM - 1);
-              if (((amask >> cand) & 1u) && b_left[cand] > best_cnt) {
-                best_cnt = b_left[cand];
-                pick_b = cand;
-              }
-            }
-          } else {
-            for (int k = 0; k < PRF_BANK_NUM; k++) {
-              const int cand = (start + k) & (PRF_BANK_NUM - 1);
-              if (((amask >> cand) & 1u) && b_left[cand] > 0) {
-                pick_b = cand;
-                break;
-              }
-            }
-          }
-          if (pick_b >= 0) {
-            constexpr int kBMask = (PRF_NUM / PRF_BANK_NUM) - 1;
-            constexpr int kBModMask = 2 * (PRF_NUM / PRF_BANK_NUM) - 1;
-            alloc_reg_[i] = q.xb[pick_b].free_list[b_next[pick_b] & kBMask];
-            Assert((int(alloc_reg_[i]) & (PRF_BANK_NUM - 1)) == pick_b && "RenBankFl: allocated tag bank mismatch");
-            b_next[pick_b] = (b_next[pick_b] + 1) & kBModMask;
-            b_left[pick_b]--;
-            rr_all = static_cast<uint8_t>((pick_b + 1) & (PRF_BANK_NUM - 1));
-            if (is_ld) rr_ld = static_cast<uint8_t>((pick_b + 1) & (PRF_BANK_NUM - 1));
-            else rr_alu = static_cast<uint8_t>((pick_b + 1) & (PRF_BANK_NUM - 1));
-            out.ren2dis.valid[i] = true;
-          } else {
-            stall = true;
-            stall_preg = true;
-            if (b_left[0] + b_left[1] + b_left[2] + b_left[3] > 0) g_int_wbank_stats.ren_bank_stall++;
-          }
-        } else if (left[fp] > 0) {
-          alloc_reg_[i] = fp ? q.f.free_list[next[1]] : q.x.free_list[next[0]];
-          next[fp] = (next[fp] + 1) % (fp ? FPRF_NUM : PRF_NUM);
-          left[fp]--;
+        if (fp_left > 0) {
+          alloc_reg_[i] = q.f.free_list[fp_next];
+          fp_next = (fp_next + 1) % FPRF_NUM;
+          fp_left--;
           out.ren2dis.valid[i] = true;
         } else {
           stall = true;
@@ -239,12 +182,9 @@ void Ren::seq() {
   auto age_of = [&](int idx) { return (idx - old_rob_head + ROB_NUM) % ROB_NUM; };
 
   // 0. Drain 1-cycle pipelined INT & FP free-list reclaims from previous cycle
-  const bool use_bank_fl = (int_wbank_exp().ren_bal > 0);
-  const bool use_prelist = (int_wbank_exp().ren_bal == 11);
   for (int i = 0; i < COMMIT_WIDTH; i++) {
     if (d.reclaim_q_valid[i]) {
-      if (use_bank_fl) d.xb[d.reclaim_q_preg[i] & (PRF_BANK_NUM - 1)].reclaim(d.reclaim_q_preg[i]);
-      else d.x.reclaim(d.reclaim_q_preg[i]);
+      d.xb[d.reclaim_q_preg[i] & (PRF_BANK_NUM - 1)].reclaim(d.reclaim_q_preg[i]);
       d.reclaim_q_valid[i] = 0;
     }
     if (d.fp_reclaim_q_valid[i]) {
@@ -296,14 +236,10 @@ void Ren::seq() {
     } else {
       Assert(!mispred && "Ren(ME): commit together with mispredict");
       if (!e.me_elim) {
-        if (use_bank_fl) {
-          const int b = e.dest_preg & (PRF_BANK_NUM - 1);
-          Assert(int(d.xb[b].free_list[d.xb[b].head_commit & ((PRF_NUM / PRF_BANK_NUM) - 1)]) == int(e.dest_preg) &&
-                 "RenBankFl: commit_alloc order mismatch");
-          d.xb[b].commit_alloc();
-        } else {
-          d.x.commit_alloc();
-        }
+        const int b = e.dest_preg & (PRF_BANK_NUM - 1);
+        Assert(int(d.xb[b].free_list[d.xb[b].head_commit & ((PRF_NUM / PRF_BANK_NUM) - 1)]) == int(e.dest_preg) &&
+               "RenBankFl: commit_alloc order mismatch");
+        d.xb[b].commit_alloc();
       }
       d.cnt_pipe_valid[i] = 1;
       d.cnt_pipe_dest[i] = e.dest_preg;
@@ -324,7 +260,7 @@ void Ren::seq() {
   // 2. Speculative state transition: flush > mispred > walk > normal rename fire
   if (flush) {
     d.x.restore_arch();
-    if (use_bank_fl) for (int b = 0; b < PRF_BANK_NUM; b++) d.xb[b].restore_arch();
+    for (int b = 0; b < PRF_BANK_NUM; b++) d.xb[b].restore_arch();
     d.f.restore_arch();
     d.ren_rob_head = 0;
     d.ren_rob_tail = 0;
@@ -352,7 +288,7 @@ void Ren::seq() {
       std::memcpy(d.f.spec, ck.f_spec, sizeof(d.f.spec));
       d.x.head = ck.x_head;
       d.f.head = ck.f_head;
-      if (use_bank_fl) for (int b = 0; b < PRF_BANK_NUM; b++) d.xb[b].head = ck.x_b_head[b];
+      for (int b = 0; b < PRF_BANK_NUM; b++) d.xb[b].head = ck.x_b_head[b];
       for (int k = best_k + 1; k < d.ckpt_count; k++) d.ckpt[(d.ckpt_head + k) % K].valid = false;
       d.ckpt_count = best_k + 1;
       d.ckpt_tail = (d.ckpt_head + d.ckpt_count) % K;
@@ -367,7 +303,7 @@ void Ren::seq() {
       }
     } else {
       d.x.restore_arch();
-      if (use_bank_fl) for (int b = 0; b < PRF_BANK_NUM; b++) d.xb[b].restore_arch();
+      for (int b = 0; b < PRF_BANK_NUM; b++) d.xb[b].restore_arch();
       d.f.restore_arch();
       for (int i = 0; i < K; i++) d.ckpt[i].valid = false;
       d.ckpt_head = d.ckpt_tail = d.ckpt_count = 0;
@@ -388,14 +324,10 @@ void Ren::seq() {
       } else {
         d.x.spec[e.dest_areg] = e.dest_preg;
         if (!e.me_elim) {
-          if (use_bank_fl) {
-            const int b = e.dest_preg & (PRF_BANK_NUM - 1);
-            Assert(int(d.xb[b].free_list[d.xb[b].head & ((PRF_NUM / PRF_BANK_NUM) - 1)]) == int(e.dest_preg) &&
-                   "RenBankFl: walk take mismatch");
-            d.xb[b].take();
-          } else {
-            d.x.take();
-          }
+          const int b = e.dest_preg & (PRF_BANK_NUM - 1);
+          Assert(int(d.xb[b].free_list[d.xb[b].head & ((PRF_NUM / PRF_BANK_NUM) - 1)]) == int(e.dest_preg) &&
+                 "RenBankFl: walk take mismatch");
+          d.xb[b].take();
         }
       }
     }
@@ -427,22 +359,11 @@ void Ren::seq() {
         } else {
           d.x.spec[r->dest_areg] = r->dest_preg;
           if (!elim_[i]) {
-            if (use_bank_fl) {
-              const int b = r->dest_preg & (PRF_BANK_NUM - 1);
-              Assert(int(d.xb[b].free_list[d.xb[b].head & ((PRF_NUM / PRF_BANK_NUM) - 1)]) == int(r->dest_preg) &&
-                     "RenBankFl: fire take mismatch");
-              d.xb[b].take();
-              fired_int_n++;
-              if (!use_prelist) {
-                const InstType ft = decode_inst_type(r->type);
-                const bool is_ld = is_load(r) || (ft == AMO);
-                d.rr_all = static_cast<uint8_t>((b + 1) & (PRF_BANK_NUM - 1));
-                if (is_ld) d.rr_ld = static_cast<uint8_t>((b + 1) & (PRF_BANK_NUM - 1));
-                else d.rr_alu = static_cast<uint8_t>((b + 1) & (PRF_BANK_NUM - 1));
-              }
-            } else {
-              d.x.take();
-            }
+            const int b = r->dest_preg & (PRF_BANK_NUM - 1);
+            Assert(int(d.xb[b].free_list[d.xb[b].head & ((PRF_NUM / PRF_BANK_NUM) - 1)]) == int(r->dest_preg) &&
+                   "RenBankFl: fire take mismatch");
+            d.xb[b].take();
+            fired_int_n++;
           }
         }
       }
@@ -457,7 +378,7 @@ void Ren::seq() {
           std::memcpy(ck.f_spec, d.f.spec, sizeof(d.f.spec));
           ck.x_head = d.x.head;
           ck.f_head = d.f.head;
-          if (use_bank_fl) for (int b = 0; b < PRF_BANK_NUM; b++) ck.x_b_head[b] = d.xb[b].head;
+          for (int b = 0; b < PRF_BANK_NUM; b++) ck.x_b_head[b] = d.xb[b].head;
           d.ckpt_tail = (d.ckpt_tail + 1) % K;
           d.ckpt_count++;
           ckpt_done = true;
@@ -468,10 +389,8 @@ void Ren::seq() {
     d.ren_rob_tail = (d.ren_rob_tail + fired_n) % ROB_NUM;
     d.ren_log_used += fired_n;
     Assert(d.ren_log_used <= ROB_NUM && "RenLog: overflow at fire");
-    if (use_prelist) {
-      if (fired_int_n > 0) d.rr_all = static_cast<uint8_t>((d.rr_all + fired_int_n) & (PRF_BANK_NUM - 1));
-      else if (csr_rr_flip_ && (d.rr_all & 2)) d.rr_all = static_cast<uint8_t>(d.rr_all & 1);
-    }
+    if (fired_int_n > 0) d.rr_all = static_cast<uint8_t>((d.rr_all + fired_int_n) & (PRF_BANK_NUM - 1));
+    else if (csr_rr_flip_ && (d.rr_all & 2)) d.rr_all = static_cast<uint8_t>(d.rr_all & 1);
   }
   fp_freelist_sanity(d);
 

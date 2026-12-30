@@ -420,7 +420,7 @@ struct PCycle {
   uint8_t spec_ldq[LD] = {};
   uint16_t spec_preg[LD] = {};
   bool l2b_w[LD] = {};           // L2b confirmed STLF wake-up this cycle
-  stq_mask_t ev_sta = 0, ev_data = 0, ev_ret = 0, ev_sc = 0;  // STQ events of this cycle (bit = STQ index)
+  stq_mask_t ev_sta = 0, ev_data = 0, ev_sc = 0;  // STQ events of this cycle (bit = STQ index)
   bool fill = false;
   uint64_t fill_addr = 0;
   int mmio_ld = -1;              // ReplayQueue entry whose MMIO response arrived this cycle
