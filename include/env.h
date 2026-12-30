@@ -26,9 +26,9 @@ struct SimEnv {
   bool fpr_dump = false;             // FPR_DUMP=<from>:<to>: the events of these cycles (FPRRAW)
   unsigned fpr_from = 1, fpr_to = 0;
   bool tb_trace_commit = false;      // TB_TRACE_COMMIT: [COMMIT] per committed instruction
-  // Fast Track 3 LSU 25-lv closure experiments (default OFF)
-  bool wcb_1c = false;               // WCB_1C=1: 1-cycle reg on C3 recovery (c3_act) + drop comb ev_ret in wake_loads
-  bool wbd_busy_rem = false;         // WBD_BUSY_REM=1: lp_wb rem_ge1/rem_ge2 uses pure-FF wbd_busy instead of wbd_v
+  // Wave 11/12 adopted LSU 25-lv closure defaults (override with =0 for A/B)
+  bool wcb_1c = true;                // WCB_1C=1 (default ON): 1-cycle reg on C3 recovery (c3_act) + drop comb ev_ret in wake_loads
+  bool wbd_busy_rem = true;          // WBD_BUSY_REM=1 (default ON): lp_wb rem_ge1/rem_ge2 uses pure-FF wbd_busy instead of wbd_v
   bool lsu_byp_chk = false;          // LSU_BYP_CHK=1: count RR bypass hits on L3 vs WBP/SC/AMO vs failed L3
 
   SimEnv() {

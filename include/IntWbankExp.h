@@ -25,24 +25,24 @@
 #include <cstring>
 
 struct IntWbankCfg {
-  int ren_bal = 0;
-  int iq_mode = 0;
-  int lsu_cap = 0;
-  int share_f2i = 0;
+  int ren_bal = 11;
+  int iq_mode = 1;
+  int lsu_cap = 2;
+  int share_f2i = 1;
   bool stats = false;
 
   bool any_on() const { return ren_bal != 0 || iq_mode != 0 || lsu_cap != 0 || share_f2i != 0; }
 
   IntWbankCfg() {
-    auto rd = [](const char *name) -> int {
+    auto rd = [](const char *name, int def) -> int {
       const char *v = std::getenv(name);
-      return v ? std::atoi(v) : 0;
+      return v ? std::atoi(v) : def;
     };
-    ren_bal = rd("INT_WB_REN_BAL");
-    iq_mode = rd("INT_WB_IQ_MODE");
-    lsu_cap = rd("INT_WB_LSU_CAP");
-    share_f2i = rd("INT_WB_SHARE_F2I");
-    stats = (rd("INT_WB_STATS") != 0) || any_on();
+    ren_bal = rd("INT_WB_REN_BAL", 11);
+    iq_mode = rd("INT_WB_IQ_MODE", 1);
+    lsu_cap = rd("INT_WB_LSU_CAP", 2);
+    share_f2i = rd("INT_WB_SHARE_F2I", 1);
+    stats = (rd("INT_WB_STATS", 0) != 0);
   }
 };
 
