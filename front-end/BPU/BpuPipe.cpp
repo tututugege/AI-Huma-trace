@@ -119,6 +119,8 @@ void BpuPipe::warm_commit(pc_t pc, uint8_t ty, bool dir, pc_t target, bool rvc) 
 
 void BpuPipe::warm_finish() {
   (*stp_).spec = (*stp_).arch;
+  (*stp_).spec.sym_cnt = 0;
+  (*stp_).spec.mask_to_arch_bits();
   (*stp_).sras = RasQ::from_commit((*stp_).aras);
   (*stp_).spec_cghr = (*stp_).arch_cghr;
   (*stp_).spec_bw_hist = (*stp_).arch_bw_hist;
@@ -216,9 +218,10 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
   if (d.valid && !in.refetch && n.s2_ah_m1_v) {
     const Blk &mb = n.R[MAIN_LAT - 1];
     const FtbAhPipe &ah_m1 = n.s2_ah_m1;
-    auto push_ex_fh_sym = [&](uint32_t ck_head, const uint16_t ck_fh[EX_FH_K][EX_TN], uint8_t sym,
+    auto push_ex_fh_sym = [&](uint8_t ck_sym_cnt, const uint16_t ck_fh[EX_FH_K][EX_TN], uint8_t sym,
                               uint16_t out_fh[EX_FH_K][EX_TN]) {
       std::memcpy(out_fh, ck_fh, sizeof(uint16_t) * EX_FH_K * EX_TN);
+      const uint32_t delta = (uint32_t(n.spec.sym_cnt) - uint32_t(ck_sym_cnt)) & HistRing::SYM_CNT_MASK;
       auto rotl_w = [](uint32_t v, uint32_t s, uint32_t w) -> uint32_t {
         const uint32_t m = (1u << w) - 1u;
         v &= m; s %= w;
@@ -235,8 +238,8 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
             const uint32_t len = uint32_t(EX_FH_LEN[k]);
             uint32_t v = rotl_w(out_fh[k][i], uint32_t(hsym_), len);
             for (int m = 0; m < hsym_; m++) {
-              const uint32_t p = (ck_head - gl + uint32_t(m)) & HR_MASK;
-              const uint32_t ob = (n.spec.bits[p >> 6] >> (p & 63)) & 1u;
+              const uint32_t bit_idx = (gl - 1u - uint32_t(m)) + delta * uint32_t(hsym_);
+              const uint32_t ob = n.spec.back(bit_idx) ? 1u : 0u;
               v ^= ob << ((gl - 1u - uint32_t(m) + uint32_t(hsym_)) % len);
             }
             out_fh[k][i] = static_cast<uint16_t>(v ^ uint32_t(sym));
@@ -294,7 +297,7 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
         pc_t tgt = sl.target;
         if (sl.type == BR_RET && mb.ck.ras_cnt > 0) tgt = mb.ck.ras_top;
         uint16_t alt_fh[EX_FH_K][EX_TN];
-        push_ex_fh_sym(mb.ck.head, mb.ck.ex_fh, hist_sym(bpc, tgt), alt_fh);
+        push_ex_fh_sym(mb.ck.sym_cnt, mb.ck.ex_fh, hist_sym(bpc, tgt), alt_fh);
         match_alt_pc(tgt, alt_fh);
       }
     }
@@ -608,7 +611,10 @@ void BpuPipe::comb(const InputPayload &in, const Decision &d, OutputPayload &out
       n.rf_b0_pred_q = rec_[in.rf_blk & (FTB_RF_REC_N - 1)].aat;
     } else {
       hp("RARCH", in.rf_pc, in.refetch_address, 0, 0);
-      n.spec = n.arch; n.sras = RasQ::from_commit(n.aras);
+      n.spec = n.arch;
+      n.spec.sym_cnt = 0;
+      n.spec.mask_to_arch_bits();
+      n.sras = RasQ::from_commit(n.aras);
       n.spec_cghr = n.arch_cghr;
       n.spec_bw_hist = n.arch_bw_hist;
       n.spec_imli = n.arch_imli;
