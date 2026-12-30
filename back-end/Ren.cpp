@@ -44,10 +44,13 @@ void Ren::comb_rename() {
   wire<PRF_IDX_WIDTH> pre_list[DECODE_WIDTH] = {};
   bool pre_free_ge[DECODE_WIDTH + 1] = {};
   pre_free_ge[0] = true;
+  int int_tot_free = 0;
   for (int b = 0; b < PRF_BANK_NUM; b++) {
     b_left[b] = q.xb[b].free_count();
     b_next[b] = q.xb[b].head;
+    int_tot_free += b_left[b];
   }
+  const int int_dse_left = dse_free(int_tot_free, PRF_NUM - g_dse.prf);
   {
     constexpr int kBMask = (PRF_NUM / PRF_BANK_NUM) - 1;
     bool ok = true;
@@ -55,7 +58,7 @@ void Ren::comb_rename() {
       const int b = (rr_all + m) & (PRF_BANK_NUM - 1);
       const int off = m >> 2;  // 0 for m=0..3, 1 for m=4..7
       pre_list[m] = q.xb[b].free_list[(b_next[b] + off) & kBMask];
-      ok = ok && (b_left[b] >= (off + 1));
+      ok = ok && (b_left[b] >= (off + 1)) && (m < int_dse_left);
       pre_free_ge[m + 1] = ok;
     }
   }

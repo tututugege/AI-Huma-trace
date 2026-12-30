@@ -496,7 +496,8 @@ void RealLsu::dcache_load_responses() {
         act.set_park = 1;
         act.rcause = RC_DC;
         act.blk = 0;
-        act.rwait = static_cast<uint8_t>(replay_wait(sr.replay));
+        const uint32_t rw = replay_wait(sr.replay);
+        act.rwait = static_cast<uint8_t>(rw > 0 ? rw - 1 : 0);
       }
       if (act.en) pnxt.c3_s3_act[i] = act;
     } else if (i == 0 && idx == 63u && pcur_.amo_st == AMO_RD_WAIT && !pcur_.amo_mmio && ep == pcur_.amo_ep) {
@@ -974,7 +975,8 @@ void RealLsu::lsu2exe() {
         act.set_park = 1;
         act.rcause = RC_DC;
         act.blk = 0;
-        act.rwait = static_cast<uint8_t>(replay_wait(sr.replay));
+        const uint32_t rw = replay_wait(sr.replay);
+        act.rwait = static_cast<uint8_t>(rw > 0 ? rw - 1 : 0);
       } else {
         act.st = L_RDY;
       }
