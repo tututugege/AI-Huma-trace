@@ -31,30 +31,51 @@ namespace bpuf {
 constexpr int MAIN_LAT = 2;              // S0 -> S1 -> S2 (main eval) -> S3 (pure-FF patch)
 inline int cfg_pair() { return 1; }
 constexpr int PQ = 64;                   // PTAB checkpoint records
-constexpr int HR_BITS = BPU_HR_BITS;     // 512-bit unified circular GHR ring (ExTAGE<=178, SC<=40, BackTAGE<=480)
-constexpr uint32_t HR_MASK = HR_BITS - 1u;
+constexpr int HR_BITS = BPU_HR_BITS;     // 672-bit linear shift register (480 + 64*3; zero wraparound in 64e FTQ)
+constexpr int ARCH_SR_BITS = 480;        // Architectural linear shift register (covers BT_GHR_LEN[3]=480)
 
 struct HistRing {
-  uint64_t bits[HR_BITS / 64] = {};
-  uint32_t head = 0;
+  static constexpr int SR_WORDS = (HR_BITS + 63) / 64;  // 11 words (64*10 + 32 = 672 bits)
+  static constexpr uint64_t SR_TOP_MASK =
+      (HR_BITS % 64 == 0) ? ~0ull : ((1ull << (HR_BITS % 64)) - 1ull);
+  static constexpr uint32_t SYM_CNT_MASK = 63u;         // 6-bit modulo-64 symbol counter
+  static_assert(HR_BITS == 672 && ARCH_SR_BITS == 480, "P0-6 linear SR geometry");
+
+  uint64_t sr[SR_WORDS] = {};            // sr[0] bit 0 = newest (back(0)); linear SR, no circular wraparound
+  uint8_t sym_cnt = 0;                   // 6-bit modulo-64 symbol push counter
   uint16_t ex_fh[EX_FH_K][EX_TN] = {};
   uint16_t sc_fh[SC_GEHL_N] = {};
   uint16_t bt_fh[BT_FH_K][BT_TN] = {};
 
-  bool back(uint32_t k) const { const uint32_t p = (head - 1 - k) & HR_MASK; return (bits[p >> 6] >> (p & 63)) & 1; }
-  uint8_t tail8() const {
-    uint8_t v = 0;
-    for (uint32_t j = 0; j < 8; j++) v |= static_cast<uint8_t>(uint32_t(back(j)) << j);
-    return v;
+  bool back(uint32_t k) const {
+    return (k < uint32_t(HR_BITS)) ? (((sr[k >> 6] >> (k & 63u)) & 1ull) != 0) : false;
   }
-  void set_tail8(uint8_t v) {
-    for (uint32_t j = 0; j < 8; j++) {
-      const uint32_t p = (head - 1u - j) & HR_MASK;
-      const uint64_t b = (uint64_t((v >> j) & 1u)) << (p & 63);
-      bits[p >> 6] = (bits[p >> 6] & ~(1ull << (p & 63))) | b;
+  uint8_t tail8() const { return static_cast<uint8_t>(sr[0] & 0xffu); }
+  void mask_to_arch_bits() {
+    // Keep bits [479:0] (words 0..6 + low 32 bits of word 7); zero bits [671:480] to match RTL 480b arch_sr_q.
+    sr[7] &= 0xffffffffull;
+    for (int w = 8; w < SR_WORDS; w++) sr[w] = 0ull;
+  }
+  void shr_symbols(uint32_t delta, uint8_t phr_tail) {
+    const uint32_t sbits = delta * uint32_t(HSYM_BITS);
+    if (sbits > 0u) {
+      const uint32_t wsh = sbits >> 6;
+      const uint32_t bsh = sbits & 63u;
+      uint64_t nxt[SR_WORDS] = {};
+      for (int w = 0; w < SR_WORDS; w++) {
+        const int src = w + int(wsh);
+        if (src < SR_WORDS) {
+          const uint64_t lo = sr[src] >> bsh;
+          const uint64_t hi = (bsh != 0u && (src + 1) < SR_WORDS) ? (sr[src + 1] << (64u - bsh)) : 0ull;
+          nxt[w] = lo | hi;
+        }
+      }
+      std::memcpy(sr, nxt, sizeof(sr));
+      sr[SR_WORDS - 1] &= SR_TOP_MASK;
     }
+    sr[0] = (sr[0] & ~0xffull) | uint64_t(phr_tail);
   }
-  // Overlapping PHR update (FH13): shift history by `sh=3` bits and XOR 8-bit PC-only linear footprint `fp` into newest 8 bits.
+  // Overlapping PHR update (FH13): shift linear SR left by `sh=3` bits and XOR 8-bit PC-only footprint `fp` into [7:0].
   void push_phr(uint8_t fp, int sh = HSYM_BITS) {
     auto rotl_w = [](uint32_t v, uint32_t s, uint32_t w) -> uint32_t {
       const uint32_t m = (1u << w) - 1u;
@@ -67,43 +88,28 @@ struct HistRing {
     uint32_t bt_ob[BT_TN][4] = {};
     for (int i = 0; i < EX_TN; i++) {
       const uint32_t gl = uint32_t(EX_GHR_LEN[i]);
-      for (int m = 0; m < sh; m++) {
-        const uint32_t p = (head - gl + uint32_t(m)) & HR_MASK;
-        ex_ob[i][m] = (bits[p >> 6] >> (p & 63)) & 1u;
-      }
+      for (int m = 0; m < sh; m++) ex_ob[i][m] = back(gl - 1u - uint32_t(m)) ? 1u : 0u;
     }
     for (int g = 0; g < SC_GEHL_N; g++) {
       const uint32_t gl = uint32_t(SC_GHR_LEN[g]);
-      for (int m = 0; m < sh; m++) {
-        const uint32_t p = (head - gl + uint32_t(m)) & HR_MASK;
-        sc_ob[g][m] = (bits[p >> 6] >> (p & 63)) & 1u;
-      }
+      for (int m = 0; m < sh; m++) sc_ob[g][m] = back(gl - 1u - uint32_t(m)) ? 1u : 0u;
     }
     for (int i = 0; i < BT_TN; i++) {
       const uint32_t gl = uint32_t(BT_GHR_LEN[i]);
-      for (int m = 0; m < sh; m++) {
-        const uint32_t p = (head - gl + uint32_t(m)) & HR_MASK;
-        bt_ob[i][m] = (bits[p >> 6] >> (p & 63)) & 1u;
-      }
+      for (int m = 0; m < sh; m++) bt_ob[i][m] = back(gl - 1u - uint32_t(m)) ? 1u : 0u;
     }
-    // Shift ring by `sh` zero bits, then XOR 8-bit `fp` into newest 8 bits (j=0 -> newest head-1)
-    for (int m = 0; m < sh; m++) {
-      const uint32_t p = (head + uint32_t(m)) & HR_MASK;
-      bits[p >> 6] &= ~(1ull << (p & 63));
+    // Shift linear SR left by `sh` bits, mask to HR_BITS, and XOR 8-bit `fp` into newest 8 bits [7:0]
+    for (int w = SR_WORDS - 1; w > 0; w--) {
+      sr[w] = (sr[w] << sh) | (sr[w - 1] >> (64 - sh));
     }
-    head = (head + uint32_t(sh)) & HR_MASK;
-    for (int j = 0; j < 8; j++) {
-      if ((fp >> j) & 1u) {
-        const uint32_t p = (head - 1u - uint32_t(j)) & HR_MASK;
-        bits[p >> 6] ^= (1ull << (p & 63));
-      }
-    }
+    sr[0] = (sr[0] << sh) ^ uint64_t(fp);
+    sr[SR_WORDS - 1] &= SR_TOP_MASK;
+    sym_cnt = static_cast<uint8_t>((uint32_t(sym_cnt) + 1u) & SYM_CNT_MASK);
     // Exact folded history update (short tables L<8 read newest L bits directly; L>=8 use rotl ^ ob ^ fp)
     for (int i = 0; i < EX_TN; i++) {
       const uint32_t gl = uint32_t(EX_GHR_LEN[i]);
       if (gl < 8u) {
-        uint32_t exact = 0;
-        for (uint32_t j = 0; j < gl; j++) exact |= (uint32_t(back(j)) << j);
+        const uint32_t exact = static_cast<uint32_t>(sr[0] & ((1ull << gl) - 1ull));
         for (int k = 0; k < EX_FH_K; k++) ex_fh[k][i] = static_cast<uint16_t>(exact);
       } else {
         for (int k = 0; k < EX_FH_K; k++) {
@@ -118,9 +124,7 @@ struct HistRing {
     for (int g = 0; g < SC_GEHL_N; g++) {
       const uint32_t gl = uint32_t(SC_GHR_LEN[g]);
       if (gl < 8u) {
-        uint32_t exact = 0;
-        for (uint32_t j = 0; j < gl; j++) exact |= (uint32_t(back(j)) << j);
-        sc_fh[g] = static_cast<uint16_t>(exact);
+        sc_fh[g] = static_cast<uint16_t>(sr[0] & ((1ull << gl) - 1ull));
       } else {
         const uint32_t len = uint32_t(SC_FH_LEN);
         uint32_t v = rotl_w(sc_fh[g], uint32_t(sh), len);
@@ -167,7 +171,7 @@ struct RasQ {
 
 struct Ckpt {
   pc_t base = 0;
-  uint32_t head = 0;
+  uint8_t sym_cnt = 0;                    // 6-bit modulo-64 symbol counter (replaces 9-bit ring head)
   uint16_t ex_fh[EX_FH_K][EX_TN] = {};    // 6x(11+10) = 126b
   uint16_t sc_fh[SC_GEHL_N] = {};         // sc_fh[0] exact 4b + sc_fh[1..2] 2x9b = 22b
   uint16_t bt_fh[BT_FH_K][BT_TN] = {};    // 4x(10+11) = 84b
@@ -632,7 +636,7 @@ class BpuPipe {
 
   static Ckpt take_ckpt(const HistRing &h, const RasQ &r, uint16_t cghr, uint16_t bw_hist, uint8_t imli) {
     Ckpt c;
-    c.head = h.head;
+    c.sym_cnt = h.sym_cnt;
     std::memcpy(c.ex_fh, h.ex_fh, sizeof(c.ex_fh));
     std::memcpy(c.sc_fh, h.sc_fh, sizeof(c.sc_fh));
     std::memcpy(c.bt_fh, h.bt_fh, sizeof(c.bt_fh));
@@ -645,8 +649,9 @@ class BpuPipe {
   }
 
   static void restore(const Ckpt &c, HistRing &h, RasQ &r, uint16_t &cghr, uint16_t &bw_hist, uint8_t &imli) {
-    h.head = c.head;
-    h.set_tail8(c.phr_tail);
+    const uint32_t delta = (uint32_t(h.sym_cnt) - uint32_t(c.sym_cnt)) & HistRing::SYM_CNT_MASK;
+    h.shr_symbols(delta, c.phr_tail);
+    h.sym_cnt = c.sym_cnt;
     std::memcpy(h.ex_fh, c.ex_fh, sizeof(h.ex_fh));
     std::memcpy(h.sc_fh, c.sc_fh, sizeof(h.sc_fh));
     std::memcpy(h.bt_fh, c.bt_fh, sizeof(h.bt_fh));
