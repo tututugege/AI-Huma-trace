@@ -181,7 +181,7 @@ void Rob::commit() {
 
   const bool mispred = in.dec_bcast->mispred;
   const bool ren_walking = static_cast<bool>(in.ren2rob->walking);
-  const bool vio_pend = static_cast<bool>(in.lsu2rob->vio_pending) || static_cast<bool>(in.prf2rob->hi_ovf_vio.valid);
+  const bool vio_pend = static_cast<bool>(in.lsu2rob->vio_pending);
   const bool intr = csr_state().interrupt_req();
   const uint8_t cur_priv = static_cast<uint8_t>(csr_state().status.privilege);
   const xlen_t cur_mstatus = csr_state().status.mstatus;
@@ -278,7 +278,7 @@ void Rob::single_actions(const Uop &u, bool priv_illegal) {
     else if (t == EBREAK && is_semihost_marker(pc)) { bc.breakpoint = true; bc.trap_val = pc; }  // breakpoint exception, cause 3, tval = pc
     else if (t == EBREAK) ctx->exit_reason = ExitReason::EBREAK;
     else if (wfi) { /* retires without leaving the simulator */ }
-    else if (u.flush_self) {  // LSU_RAWQ / S6a Hi-pool overflow: refetch from own pc without committing
+    else if (u.flush_self) {  // LSU_RAWQ: refetch from own pc without committing
       bc.flush_self = true;
       bc.pc = pc;
     }
@@ -341,12 +341,6 @@ void Rob::complete() {
   for (int i = 0; i < LSU_STA_COUNT; i++) {
     const auto &v = in.exu2rob->vio_req[i];
     if (!v.valid) continue;
-    const int bank = get_rob_bank(v.rob_idx), line = get_rob_line(v.rob_idx);
-    auto &e = q_.entry[bank][line];
-    if (e.valid && e.uop->rob_flag == v.rob_flag) e.uop.flush_self = true;
-  }
-  if (in.prf2rob->hi_ovf_vio.valid) {
-    const auto &v = in.prf2rob->hi_ovf_vio;
     const int bank = get_rob_bank(v.rob_idx), line = get_rob_line(v.rob_idx);
     auto &e = q_.entry[bank][line];
     if (e.valid && e.uop->rob_flag == v.rob_flag) e.uop.flush_self = true;
@@ -424,8 +418,6 @@ void Rob::seq() {
     q_.head_incomplete_rob_idx_q = (head_incomplete_ >= 0) ? head_incomplete_ : 0;
   }
   bc_prev_ = out.rob_bcast;
-  q_.hi_ovf_flush_q = out.rob_bcast.flush && out.rob_bcast.flush_self && q_.hi_ovf_seen_q;
-  q_.hi_ovf_seen_q = out.rob_bcast.flush ? false : (q_.hi_ovf_seen_q || static_cast<bool>(in.prf2rob->hi_ovf_vio.valid));
   pend_ = pend_nxt_;
 }
 
@@ -459,7 +451,6 @@ void Rob::comb_commit() {
     d.interrupt = bc.interrupt;   // (qualifies this cycle's commit: an instruction retiring with an interrupt does not commit)
     d.flush_self = bc.flush_self;
     d.flush_now = bc.flush;
-    d.hi_ovf_flush = q_.hi_ovf_flush_q;
     out.rob_bcast_d = d;
   }
 }

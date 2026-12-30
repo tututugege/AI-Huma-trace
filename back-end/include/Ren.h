@@ -58,7 +58,7 @@ template <int NP_B> struct RenBankFl {
 
 // Rename. Contract (checked by scripts/comb/comb_graph.py against the code): the signals each phase reads (in) and writes
 // (out), and the outputs only this module drives.
-//   CONTRACT comb_rename  in: in.prf2ren  out: out.ren2dis out.ren2prf out.ren2rob
+//   CONTRACT comb_rename  in:  out: out.ren2dis out.ren2rob
 //   CONTRACT comb_fire  in: in.dec_bcast in.dis2ren in.rob_bcast  out: out.ren2dec
 class Ren {
 public:
@@ -88,7 +88,6 @@ public:
   struct Out {
     RenDisIO ren2dis;
     RenDecIO ren2dec;
-    RenPrfIO ren2prf;
     RenRobIO ren2rob;
   } out;
   // Inputs: the signals this module reads (const: it cannot write them), bound by BackTop::init.
@@ -96,7 +95,6 @@ public:
     const DecRenIO *dec2ren = nullptr;
     const DecBroadcastIO *dec_bcast = nullptr;
     const DisRenIO *dis2ren = nullptr;
-    const PrfRenIO *prf2ren = nullptr;
     const RobBroadcastIO *rob_bcast = nullptr;
     const RobCommitIO *rob_commit = nullptr;   // (seq: the committed destinations)
   } in;
@@ -136,7 +134,6 @@ public:
     bool walk_active = false;
     int walk_ptr = 0;
     int walk_rem = 0;
-    bool hi_replay_1 = false;  // S6a: serialize 1 uop into empty backend after Hi-pool overflow flush_self (zero livelock)
   };
 
 private:

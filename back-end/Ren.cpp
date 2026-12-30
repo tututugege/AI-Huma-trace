@@ -36,10 +36,6 @@ void Ren::init() {
 void Ren::comb_rename() {
   const Regs &q = q_;
   fp_freelist_sanity(q);
-  for (int i = 0; i < COMMIT_WIDTH; i++) {
-    out.ren2prf.reclaim_valid[i] = q.reclaim_q_valid[i];
-    out.ren2prf.reclaim_preg[i] = q.reclaim_q_preg[i];
-  }
   out.ren2rob.walking = q.walk_active;
   const auto &wb_cfg = int_wbank_exp();
   const bool use_bank_fl = (wb_cfg.ren_bal > 0);
@@ -55,11 +51,6 @@ void Ren::comb_rename() {
     }
   }
   int log_left = ROB_NUM - q.ren_log_used;
-  const int hi_free = in.prf2ren->hi_free_cnt;
-  int hi_int_budget = DECODE_WIDTH;
-  if (PRF_HI_THRESH > 0 && hi_free < PRF_HI_THRESH) {
-    hi_int_budget = (q.ren_log_used > 0) ? 0 : std::max(0, hi_free);
-  }
   bool stall = q.walk_active;
   bool stall_rob = false, stall_preg = false;
   bool any_valid = false;
@@ -72,8 +63,7 @@ void Ren::comb_rename() {
     if (!q.inst_valid[i]) continue;
     any_valid = true;
     if (!stall) {
-      const bool log_ok_i = q.hi_replay_1 ? (i == 0 && q.ren_log_used == 0) : (log_left > 0);
-      if (log_ok_i) {
+      if (log_left > 0) {
         log_left--;
       } else {
         stall = true;
@@ -92,7 +82,6 @@ void Ren::comb_rename() {
     } else {
       const int fp = us.dest_fp ? 1 : 0;
       if (!stall) {
-        const bool hi_ok = (fp != 0) || (hi_int_budget > 0);
         if (fp == 0 && use_bank_fl) {
           const InstType it = decode_inst_type(us.type);
           uint8_t amask = 0xFu;
@@ -124,14 +113,13 @@ void Ren::comb_rename() {
               }
             }
           }
-          if (pick_b >= 0 && hi_ok) {
+          if (pick_b >= 0) {
             constexpr int kBMask = (PRF_NUM / PRF_BANK_NUM) - 1;
             constexpr int kBModMask = 2 * (PRF_NUM / PRF_BANK_NUM) - 1;
             alloc_reg_[i] = q.xb[pick_b].free_list[b_next[pick_b] & kBMask];
             Assert((int(alloc_reg_[i]) & (PRF_BANK_NUM - 1)) == pick_b && "RenBankFl: allocated tag bank mismatch");
             b_next[pick_b] = (b_next[pick_b] + 1) & kBModMask;
             b_left[pick_b]--;
-            hi_int_budget--;
             rr_all = static_cast<uint8_t>((pick_b + 1) & (PRF_BANK_NUM - 1));
             if (is_ld) rr_ld = static_cast<uint8_t>((pick_b + 1) & (PRF_BANK_NUM - 1));
             else rr_alu = static_cast<uint8_t>((pick_b + 1) & (PRF_BANK_NUM - 1));
@@ -139,13 +127,12 @@ void Ren::comb_rename() {
           } else {
             stall = true;
             stall_preg = true;
-            if (hi_ok && (b_left[0] + b_left[1] + b_left[2] + b_left[3] > 0)) g_int_wbank_stats.ren_bank_stall++;
+            if (b_left[0] + b_left[1] + b_left[2] + b_left[3] > 0) g_int_wbank_stats.ren_bank_stall++;
           }
-        } else if (left[fp] > 0 && hi_ok) {
+        } else if (left[fp] > 0) {
           alloc_reg_[i] = fp ? q.f.free_list[next[1]] : q.x.free_list[next[0]];
           next[fp] = (next[fp] + 1) % (fp ? FPRF_NUM : PRF_NUM);
           left[fp]--;
-          if (fp == 0) hi_int_budget--;
           out.ren2dis.valid[i] = true;
         } else {
           stall = true;
@@ -299,10 +286,6 @@ void Ren::seq() {
       d.ckpt_count--;
     }
   }
-  // S6a: livelock-free 1-uop serialize latch after Hi-pool overflow flush_self
-  if (in.rob_bcast->hi_ovf_flush) d.hi_replay_1 = true;
-  else if (flush || (commit_cnt > 0 && !interrupt)) d.hi_replay_1 = false;
-
   // 2. Speculative state transition: flush > mispred > walk > normal rename fire
   if (flush) {
     d.x.restore_arch();

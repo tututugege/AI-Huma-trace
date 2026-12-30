@@ -19,7 +19,7 @@ struct BackIn;
 
 // Reorder buffer (compact, line-organized). Contract (checked by scripts/comb/comb_graph.py against the code): the signals
 // each phase reads (in) and writes (out), and the outputs only this module drives.
-//   CONTRACT comb_commit  in: in.dec_bcast in.lsu2rob in.prf2rob in.ren2rob  out: out.rob2csr out.rob2dis out.rob_bcast out.rob_bcast_d out.rob_commit
+//   CONTRACT comb_commit  in: in.dec_bcast in.lsu2rob in.ren2rob  out: out.rob2csr out.rob2dis out.rob_bcast out.rob_bcast_d out.rob_commit
 //   CONTRACT comb_redirect  in: in.dec_bcast in.idu_br_latch in.pre2front out.top_out.flush out.top_out.mispred out.top_out.redirect_pc out.top_out.rf_slot out.top_out.rf_valid  out: out.rob2csr out.top_out
 class Rob {
 public:
@@ -51,7 +51,6 @@ public:
     const ExuRobIO *exu2rob = nullptr;
     const BackIn *top_in = nullptr;   // the back end's inputs (SimCpu)
     const LsuRobIO *lsu2rob = nullptr;
-    const PrfRobIO *prf2rob = nullptr;
     const PreFrontIO *pre2front = nullptr;
     const ExuIdIO *idu_br_latch = nullptr;   // the IDU's branch latch (its register): the mispredict target
     const RenRobIO *ren2rob = nullptr;       // Ren walking state (stalls commit in 1R1W RenLog mode)
@@ -67,8 +66,6 @@ public:
     bool head_inst_valid = false;  // ROB_INST_WORD SRAM read valid for current c_head (registered head_q read)
     bool head_incomplete_valid_q = false;  // W4-8B: 1-cycle registered head_incomplete broadcast (clears on flush/mispred)
     int head_incomplete_rob_idx_q = 0;
-    bool hi_ovf_seen_q = false;   // S6a: sticky flag set on prf2rob->hi_ovf_vio.valid, cleared on live rob_bcast.flush
-    bool hi_ovf_flush_q = false;  // S6a: FLUSH_REG mirror of flush && flush_self && hi_ovf_seen_q -> Ren 1-uop replay
     int stall_cycle = 0;   // cycles without a commit (deadlock watchdog)
     RobStoredEntry &cent(int idx) { return entry[idx % ROB_BANK_NUM][idx / ROB_BANK_NUM]; }
     const RobStoredEntry &cent(int idx) const { return entry[idx % ROB_BANK_NUM][idx / ROB_BANK_NUM]; }

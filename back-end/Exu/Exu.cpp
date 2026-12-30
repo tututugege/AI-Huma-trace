@@ -1,52 +1,17 @@
 #include "Exu.h"
 #include "FtqIbuf.h"
 #include "Csr.h"
-#include "Rob.h"
 #include "BackPorts.h"
-#include "MsData.h"
 #include "util.h"
 #include "config.h"
 #include "env.h"
 #include "IntWbankExp.h"
-#include "trace_hook.h"
 #include <cstring>
 
 namespace {
 // A uop whose branch was squashed by this cycle's mispredict is dead.
 inline bool is_br_killed(const ExuInst &uop, const DecBroadcastIO &db) {
   return db.mispred && is_younger_rob(uop->rob_idx, uop->rob_flag, db.redirect_rob_idx, db.redirect_rob_flag);
-}
-
-// S6a helpers: narrow-value sign-extension check, 40-bit sign-extension, INT WB value extraction, and ROB age comparison.
-inline bool s6a_fits_sext(uint64_t v) {
-  const uint64_t upper = v >> (PRF_LO_BITS - 1);
-  const uint64_t all_ones = (~0ULL) >> (PRF_LO_BITS - 1);
-  return upper == 0ULL || upper == all_ones;
-}
-
-inline uint64_t s6a_sext_lo(uint64_t v) {
-  constexpr int sh = 64 - PRF_LO_BITS;
-  return static_cast<uint64_t>(static_cast<int64_t>(v << sh) >> sh);
-}
-
-inline bool s6a_rob_older(uint16_t o_idx, bool o_flag, uint16_t y_idx, bool y_flag) {
-  const uint32_t o_tag = (static_cast<uint32_t>(o_flag) << ROB_IDX_WIDTH) | o_idx;
-  const uint32_t y_tag = (static_cast<uint32_t>(y_flag) << ROB_IDX_WIDTH) | y_idx;
-  const uint32_t gap = (y_tag - o_tag) & ((1u << (ROB_IDX_WIDTH + 1)) - 1u);
-  return ((gap >> ROB_IDX_WIDTH) == 0u) && ((gap & (ROB_NUM - 1u)) != 0u);
-}
-
-inline uint64_t s6a_extract_int_wb_val(const Uop &u) {
-  const uint32_t preg = u->dest_preg;
-  if (preg == 0 || preg >= static_cast<uint32_t>(PRF_NUM)) return 0ULL;
-  if (msd::live(preg)) return static_cast<uint64_t>(msd::view(preg).v);
-  if (u.op == UOP_CSR || u.op == UOP_JUMP) return static_cast<uint64_t>(u.result);
-  if (u.op == UOP_LOAD && (u.is_mmio || u->is_atomic)) return static_cast<uint64_t>(u.result);
-  if (const tb::Fact *f = tbhook::fact_by_rob(u->rob_idx)) {
-    if (f->rd_valid && !f->rd_is_fp) return static_cast<uint64_t>(f->rd_value);
-    if (u->is_atomic && f->has_mem_write) return static_cast<uint64_t>(f->mem_old);
-  }
-  return static_cast<uint64_t>(u.result);
 }
 
 // The issue ports whose uop needs the instruction PC from the FTQ: Ports 4 and 5 (BRU and src1_is_pc ALU uops).
@@ -70,11 +35,6 @@ void Exu::init() {
                                 {FuKind::FMA, OP_MASK_FMA}, {FuKind::FDIV, OP_MASK_FDIV}, {FuKind::FMISC, OP_MASK_FMISC}};
   int agu = 0, sdu = 0;
   q_ = {};
-  for (int b = 0; b < PRF_BANK_NUM; b++) {
-    for (int h = 0; h < PRF_HI_LOCAL_NUM; h++) q_.loc_free[b][h] = true;
-  }
-  for (int h = 0; h < PRF_HI_SHARED_NUM; h++) q_.sh_free[h] = true;
-  q_.hi_free_cnt = PRF_HI_REACH_NUM;
   div_fu_idx = -1;
   active_pipe_iter_mask_ = 0;
   units.clear();
@@ -102,66 +62,6 @@ void Exu::init() {
     }
   }
   Assert(static_cast<int>(units.size()) == TOTAL_FU_COUNT && TOTAL_FU_COUNT <= 64);
-}
-
-// S6a: pure-FF hybrid Hi pool reachable-free count -> Rename, and WB-stage Hi-pool overflow detection -> ROB flush_self.
-void Exu::comb_hi_state() {
-  const Regs &q = q_;
-  out.prf2ren.hi_free_cnt = q.hi_free_cnt;
-  out.prf2rob.hi_ovf_vio = {};
-  if (q.rob_flush_q) return;
-
-  const bool mispred = static_cast<bool>(in.dec_bcast->mispred);
-  const uint32_t redir_idx = in.dec_bcast->redirect_rob_idx;
-  const uint32_t redir_flag = in.dec_bcast->redirect_rob_flag;
-
-  int loc_cap[PRF_BANK_NUM] = {};
-  for (int b = 0; b < PRF_BANK_NUM; b++) {
-    int fc = 0;
-    for (int h = 0; h < PRF_HI_LOCAL_NUM; h++) fc += q.loc_free[b][h] ? 1 : 0;
-    loc_cap[b] = (fc < PRF_HI_BWR_PORTS) ? fc : PRF_HI_BWR_PORTS;
-  }
-  int sh_fc = 0;
-  for (int h = 0; h < PRF_HI_SHARED_NUM; h++) sh_fc += q.sh_free[h] ? 1 : 0;
-  const int sh_cap = (sh_fc < PRF_HI_SWR_PORTS) ? sh_fc : PRF_HI_SWR_PORTS;
-
-  bool wide_req[INT_WB_LANES] = {};
-  bool loc_granted[INT_WB_LANES] = {};
-  int loc_used[PRF_BANK_NUM] = {};
-  for (int l = 0; l < INT_WB_LANES; l++) {
-    const auto &w = q.wb_pipe_q[l];
-    if (!w.wen || !w.is_wide || w.preg == 0 || w.preg >= PRF_NUM) continue;
-    if (mispred && is_younger_rob(w.rob_idx, w.rob_flag, redir_idx, redir_flag)) continue;
-    wide_req[l] = true;
-    const int b = w.preg & (PRF_BANK_NUM - 1);
-    if (loc_used[b] < loc_cap[b]) {
-      loc_used[b]++;
-      loc_granted[l] = true;
-    }
-  }
-
-  int sh_used = 0;
-  bool any_ovf = false;
-  uint16_t best_idx = 0;
-  bool best_flag = false;
-  for (int l = 0; l < INT_WB_LANES; l++) {
-    if (!wide_req[l] || loc_granted[l]) continue;
-    if (sh_used < sh_cap) {
-      sh_used++;
-    } else {
-      const auto &w = q.wb_pipe_q[l];
-      if (!any_ovf || s6a_rob_older(w.rob_idx, w.rob_flag, best_idx, best_flag)) {
-        any_ovf = true;
-        best_idx = w.rob_idx;
-        best_flag = w.rob_flag;
-      }
-    }
-  }
-  if (any_ovf) {
-    out.prf2rob.hi_ovf_vio.valid = true;
-    out.prf2rob.hi_ovf_vio.rob_idx = best_idx;
-    out.prf2rob.hi_ovf_vio.rob_flag = best_flag;
-  }
 }
 
 // Default (idle) outputs.
@@ -440,177 +340,6 @@ void Exu::seq() {
     q_.lsu_vio_rob_q[i].rob_idx = v.rob_idx;
     q_.lsu_vio_rob_q[i].rob_flag = v.rob_flag;
   }
-  // S6a: update hybrid 4B x 20 Local + 12 Shared = 92-entry Hi pool state (exact 1-to-1 match with RTL prf_regfile):
-  //   1) promote committed speculative slots via rob_head_tag_q;
-  //   2) squash speculative slots on rob_flush_q (keeping committing flushing head if rob_flush_keep_head_q) or dec_bcast->mispred;
-  //   3) free committed old_dest_preg Hi slots via Ren's pure-FF reclaim_q (in.ren2prf);
-  //   4) allocate local slots (up to PRF_HI_BWR_PORTS/bank, low-lane priority), then spill remaining wide lanes into shared pool
-  //      (up to PRF_HI_SWR_PORTS, low-lane priority), from pre-update free masks (disjoint from same-cycle frees).
-  {
-    const bool flush_q = q_.rob_flush_q;
-    const bool mispred = static_cast<bool>(in.dec_bcast->mispred);
-    const uint32_t redir_idx = in.dec_bcast->redirect_rob_idx;
-    const uint32_t redir_flag = in.dec_bcast->redirect_rob_flag;
-    const uint16_t rob_head_idx = static_cast<uint16_t>(rob->q().c_head);
-    const bool rob_head_flag = rob->q().c_hflag;
-
-    bool old_loc_free[PRF_BANK_NUM][PRF_HI_LOCAL_NUM];
-    bool old_sh_free[PRF_HI_SHARED_NUM];
-    std::memcpy(old_loc_free, q_.loc_free, sizeof(old_loc_free));
-    std::memcpy(old_sh_free, q_.sh_free, sizeof(old_sh_free));
-
-    auto step_slot = [&](bool old_f, bool &f_ref, bool &spec_ref, uint16_t ridx, bool rflag) {
-      if (old_f || !spec_ref) return;
-      if (flush_q) {
-        const bool keep_head = q_.rob_flush_keep_head_q &&
-                               (ridx == q_.rob_flush_head_idx_q) &&
-                               (rflag == q_.rob_flush_head_flag_q);
-        if (keep_head) {
-          spec_ref = false;
-        } else {
-          f_ref = true;
-          spec_ref = false;
-        }
-      } else if (mispred && is_younger_rob(ridx, rflag, redir_idx, redir_flag)) {
-        f_ref = true;
-        spec_ref = false;
-      } else if (s6a_rob_older(ridx, rflag, rob_head_idx, rob_head_flag)) {
-        spec_ref = false;
-      }
-    };
-
-    // (1) & (2): commit promotion & mispred / global flush squash on speculative slots
-    for (int b = 0; b < PRF_BANK_NUM; b++) {
-      for (int h = 0; h < PRF_HI_LOCAL_NUM; h++) {
-        step_slot(old_loc_free[b][h], q_.loc_free[b][h], q_.loc_spec[b][h], q_.loc_rob_idx[b][h], q_.loc_rob_flag[b][h]);
-      }
-    }
-    for (int h = 0; h < PRF_HI_SHARED_NUM; h++) {
-      step_slot(old_sh_free[h], q_.sh_free[h], q_.sh_spec[h], q_.sh_rob_idx[h], q_.sh_rob_flag[h]);
-    }
-
-    // (3): architectural old_dest_preg reclaim from Ren (runs even during flush_q, matching Ren::reclaim_q)
-    for (int c = 0; c < COMMIT_WIDTH; c++) {
-      if (!in.ren2prf->reclaim_valid[c]) continue;
-      const uint32_t rp = in.ren2prf->reclaim_preg[c];
-      if (rp == 0 || rp >= static_cast<uint32_t>(PRF_NUM)) continue;
-      if (q_.hi_meta_valid[rp]) {
-        const uint8_t idx = q_.hi_meta_idx[rp];
-        const int bk = static_cast<int>(rp & (PRF_BANK_NUM - 1));
-        if (idx < PRF_HI_LOCAL_NUM) {
-          Assert(!old_loc_free[bk][idx] && !q_.loc_spec[bk][idx] && "S6a: invalid/double/spec local Hi reclaim");
-          q_.loc_free[bk][idx] = true;
-        } else {
-          const int sh_i = idx - PRF_HI_LOCAL_NUM;
-          Assert(sh_i < PRF_HI_SHARED_NUM && !old_sh_free[sh_i] && !q_.sh_spec[sh_i] && "S6a: invalid/double/spec shared Hi reclaim");
-          q_.sh_free[sh_i] = true;
-        }
-      }
-    }
-
-    // (4): WB-stage allocation & narrow/overflow metadata update (from pre-update free masks)
-    // Slot selection uses parallel LSB (k=0) + MSB (k=1) pick on free masks (0-XOR in RTL, identical free count).
-    if (!flush_q) {
-      bool surv[INT_WB_LANES] = {};
-      bool loc_granted[INT_WB_LANES] = {};
-      int loc_alloc_cnt[PRF_BANK_NUM] = {};
-      int loc_lo[PRF_BANK_NUM] = {};
-      int loc_hi[PRF_BANK_NUM];
-      for (int b = 0; b < PRF_BANK_NUM; b++) loc_hi[b] = PRF_HI_LOCAL_NUM - 1;
-      for (int l = 0; l < INT_WB_LANES; l++) {
-        const auto &w = q_.wb_pipe_q[l];
-        if (!w.wen || w.preg == 0 || w.preg >= PRF_NUM) continue;
-        if (mispred && is_younger_rob(w.rob_idx, w.rob_flag, redir_idx, redir_flag)) continue;
-        surv[l] = true;
-        if (!w.is_wide) {
-          q_.hi_meta_valid[w.preg] = false;
-          q_.hi_meta_idx[w.preg] = 0;
-          continue;
-        }
-        const int b = w.preg & (PRF_BANK_NUM - 1);
-        int pick = -1;
-        if (loc_alloc_cnt[b] == 0) {
-          while (loc_lo[b] < PRF_HI_LOCAL_NUM && !old_loc_free[b][loc_lo[b]]) loc_lo[b]++;
-          if (loc_lo[b] < PRF_HI_LOCAL_NUM) {
-            pick = loc_lo[b]++;
-            loc_alloc_cnt[b]++;
-          }
-        } else if (loc_alloc_cnt[b] < PRF_HI_BWR_PORTS) {
-          while (loc_hi[b] >= loc_lo[b] && !old_loc_free[b][loc_hi[b]]) loc_hi[b]--;
-          if (loc_hi[b] >= loc_lo[b]) {
-            pick = loc_hi[b]--;
-            loc_alloc_cnt[b]++;
-          }
-        }
-        if (pick >= 0) {
-          loc_granted[l] = true;
-          q_.loc_free[b][pick] = false;
-          q_.loc_spec[b][pick] = true;
-          q_.loc_rob_idx[b][pick] = w.rob_idx;
-          q_.loc_rob_flag[b][pick] = w.rob_flag;
-          q_.hi_meta_valid[w.preg] = true;
-          q_.hi_meta_idx[w.preg] = static_cast<uint8_t>(pick);
-        }
-      }
-
-      int sh_alloc_cnt = 0;
-      int sh_lo = 0;
-      int sh_hi = PRF_HI_SHARED_NUM - 1;
-      for (int l = 0; l < INT_WB_LANES; l++) {
-        if (!surv[l] || !q_.wb_pipe_q[l].is_wide || loc_granted[l]) continue;
-        const auto &w = q_.wb_pipe_q[l];
-        int pick = -1;
-        if (sh_alloc_cnt == 0) {
-          while (sh_lo < PRF_HI_SHARED_NUM && !old_sh_free[sh_lo]) sh_lo++;
-          if (sh_lo < PRF_HI_SHARED_NUM) {
-            pick = sh_lo++;
-            sh_alloc_cnt++;
-          }
-        } else if (sh_alloc_cnt < PRF_HI_SWR_PORTS) {
-          while (sh_hi >= sh_lo && !old_sh_free[sh_hi]) sh_hi--;
-          if (sh_hi >= sh_lo) {
-            pick = sh_hi--;
-            sh_alloc_cnt++;
-          }
-        }
-        if (pick >= 0) {
-          q_.sh_free[pick] = false;
-          q_.sh_spec[pick] = true;
-          q_.sh_rob_idx[pick] = w.rob_idx;
-          q_.sh_rob_flag[pick] = w.rob_flag;
-          q_.hi_meta_valid[w.preg] = true;
-          q_.hi_meta_idx[w.preg] = static_cast<uint8_t>(PRF_HI_LOCAL_NUM + pick);
-        } else {
-          // Hi-pool overflowed: Lo-only sign-extended value stored; flush_self already sent via comb_hi_state.
-          q_.hi_meta_valid[w.preg] = false;
-          q_.hi_meta_idx[w.preg] = 0;
-          const uint64_t trunc_v = s6a_sext_lo(w.val);
-          if (trunc_v != w.val) {
-            msd::set_taint(w.preg, true, static_cast<xlen_t>(trunc_v), 0, /*keep_clean=*/true);
-            msd::taint[w.preg].pwhen = static_cast<long long>(sim_time) + 1;
-          }
-        }
-      }
-    }
-
-    // Registered conservative throttle count from pre-update free masks (matches RTL hi_low_q/hi_ge_q from loc_free_q/sh_free_q)
-    int min_loc_fc = PRF_HI_LOCAL_NUM;
-    for (int b = 0; b < PRF_BANK_NUM; b++) {
-      int fc = 0;
-      for (int h = 0; h < PRF_HI_LOCAL_NUM; h++) fc += old_loc_free[b][h] ? 1 : 0;
-      if (fc < min_loc_fc) min_loc_fc = fc;
-    }
-    int sh_fc = 0;
-    for (int h = 0; h < PRF_HI_SHARED_NUM; h++) sh_fc += old_sh_free[h] ? 1 : 0;
-    q_.hi_free_cnt = min_loc_fc + sh_fc;
-
-    // Latch FLUSH_REG mirror for next cycle's comb_hi_state / seq (exact match to back_top FLUSH_REG)
-    const auto &rbc = rob->out.rob_bcast;
-    q_.rob_flush_q = static_cast<bool>(rbc.flush);
-    q_.rob_flush_keep_head_q = rbc.flush && !rbc.exception && !rbc.interrupt && !rbc.flush_self;
-    q_.rob_flush_head_idx_q = rob_head_idx;
-    q_.rob_flush_head_flag_q = rob_head_flag;
-  }
 
   // INT WB pipeline register (matches rtl prf_wb_pipe INT_WL = ALU_NUM + LSU_LOAD_WB_WIDTH + 1 lanes)
   for (int k = 0; k < ALU_NUM; k++) {
@@ -620,9 +349,7 @@ void Exu::seq() {
     const auto &e = in.lsu2exe->wb_req[k];
     const bool wen = !in.rob_bcast->flush && e.valid && e.uop.dest_en && !is_br_killed(e.uop, (*in.dec_bcast));
     const uint16_t preg = static_cast<uint16_t>(wen ? e.uop->dest_preg : 0);
-    const uint64_t val = (wen && preg != 0 && preg < PRF_NUM) ? s6a_extract_int_wb_val(e.uop) : 0ULL;
-    const bool wide = wen && preg != 0 && preg < PRF_NUM && !s6a_fits_sext(val);
-    q_.wb_pipe_q[ALU_NUM + k] = {wen, preg, wide, static_cast<uint16_t>(e.uop->rob_idx), static_cast<bool>(e.uop->rob_flag), val};
+    q_.wb_pipe_q[ALU_NUM + k] = {wen, preg};
   }
   q_.wb_pipe_q[ALU_NUM + LSU_LOAD_WB_WIDTH] = in.rob_bcast->flush ? WbPipeEntry{} : wb_exu_cur_[ALU_NUM];
   // INT write-bank instrumentation & invariant verification
@@ -899,16 +626,13 @@ void Exu::exec() {
     if (!dead) {
       if (u.dest_en) {
         const uint16_t dpreg = static_cast<uint16_t>(u->dest_preg);
-        const bool is_int_dest = dpreg != 0 && dpreg < PRF_NUM && u.op != UOP_LOAD && u.op != UOP_STA;
-        const uint64_t val = is_int_dest ? s6a_extract_int_wb_val(u) : 0ULL;
-        const bool wide = is_int_dest && !s6a_fits_sext(val);
         if (p >= IQ_ALU_PORT_BASE && p < IQ_ALU_PORT_BASE + ALU_NUM) {
-          wb_exu_cur_[p - IQ_ALU_PORT_BASE] = {true, dpreg, wide, static_cast<uint16_t>(u->rob_idx), static_cast<bool>(u->rob_flag), val};
+          wb_exu_cur_[p - IQ_ALU_PORT_BASE] = {true, dpreg};
           if ((p == IQ_ALU_PORT_BASE + 2 || p == IQ_ALU_PORT_BASE + 3) && u->dest_preg >= FP_TAG_BASE) {
             wb_fp_exu_cur_[p - (IQ_ALU_PORT_BASE + 2)] = {true, dpreg};
           }
         } else if (p == ISSUE_WIDTH - 1) {
-          wb_exu_cur_[ALU_NUM] = {true, dpreg, wide, static_cast<uint16_t>(u->rob_idx), static_cast<bool>(u->rob_flag), val};
+          wb_exu_cur_[ALU_NUM] = {true, dpreg};
         }
         if (p >= IQ_FP_PORT_BASE && p < ISSUE_WIDTH && u->dest_preg >= FP_TAG_BASE) {
           wb_fp_exu_cur_[2 + (p - IQ_FP_PORT_BASE)] = {true, static_cast<uint16_t>(u->dest_preg)};
